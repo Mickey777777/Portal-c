@@ -52,6 +52,7 @@ int g_view_detail = 0;
 bool g_view_hd = false;
 bool g_view_motion = false;
 bool g_view_minimap = true;
+bool g_view_still = false;
 float g_view_steer = 0.0f;
 
 typedef struct {
@@ -1259,7 +1260,9 @@ static void draw_gun(const Game *g, int anim)
     if (g->dead)
         return;
     float spd = hypotf(g->vx, g->vy);
-    float bob = g->ground ? sinf(g->walk * 3.0f) * 0.010f * fminf(spd / 3.0f, 1.0f) : 0.0f;
+    /* it sways with your steps - unless the link is the limit: a caster that moves
+     * has to be sent again every frame (measured: a sixth of a walking frame) */
+    float bob = g->ground && !g_view_still ? sinf(g->walk * 3.0f) * 0.010f * fminf(spd / 3.0f, 1.0f) : 0.0f;
     float rec = g->shot_life > 0 ? (float)g->shot_life / 14.0f * 0.08f : 0.0f;
     float a = 0.44f, tilt = 0.17f; /* turned towards the crosshair and slightly up */
     GunJob j;
@@ -1598,7 +1601,7 @@ void view_render(const Game *g, int anim)
     F.anim = anim;
     F.dirx = cosf(g->yaw);
     F.diry = sinf(g->yaw);
-    float bob = g->ground ? sinf(g->walk * 3.0f) * 0.025f : 0.0f;
+    float bob = g->ground && !g_view_still ? sinf(g->walk * 3.0f) * 0.025f : 0.0f;
     F.eye = EYE_H + g->pz + bob;
     for (int k = 0; k < MAX_PORTALS; k++)
         F.link[k] = game_linked(g, k);

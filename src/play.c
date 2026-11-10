@@ -80,9 +80,11 @@ static void set_load(int level) /* -1: leave the fixed settings of PORTAL_C_QUAL
     if (level < 0) {
         g_div = 1;
         g_view_motion = false;
+        g_view_still = false;
         return;
     }
     g_load = level;
+    g_view_still = level > 0; /* a link that is the limit: the view and the caster stop bobbing as you walk */
     g_div = LOAD[level].div;
     g_view_detail = LOAD[level].detail;
     g_view_motion = LOAD[level].motion;
