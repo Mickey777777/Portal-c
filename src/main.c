@@ -66,45 +66,39 @@ static void campaign_menu(void)
             msg1("CAMPAIGN", m);
             return;
         }
-        char (*lab)[96] = calloc((size_t)n, sizeof *lab);
-        char (*det)[64] = calloc((size_t)n, sizeof *det);
         char (*ids)[96] = calloc((size_t)n, sizeof *ids);
-        const char **labels = calloc((size_t)n, sizeof *labels);
-        const char **details = calloc((size_t)n, sizeof *details);
-        bool *locked = calloc((size_t)n, sizeof *locked);
+        UiItem *items = calloc((size_t)n, sizeof *items);
         bool prev_clear = true;
         int cleared = 0;
-        for (int i = 0; lab && det && ids && labels && details && locked && i < n; i++) {
+        for (int i = 0; ids && items && i < n; i++) {
             char base[96];
             strip_ext(ents[i].file, base, sizeof base);
             snprintf(ids[i], sizeof ids[i], "campaign/%s", base);
             Record r;
             bool clr = rec_get(ids[i], &r) && r.best_ticks > 0;
-            snprintf(lab[i], sizeof lab[i], "%2d  %s", i + 1, ents[i].name);
+            snprintf(items[i].label, 96, "%2d  %s", i + 1, ents[i].name);
             if (clr) {
                 char tb[16];
                 fmt_time(r.best_ticks, tb, sizeof tb);
                 Level tmp;
                 char e[8];
                 int par = level_load(ents[i].path, &tmp, e, sizeof e) == 0 ? tmp.par : 0;
-                snprintf(det[i], sizeof det[i], "best %s %s", tb, r.best_ticks <= (uint32_t)par * TICK_HZ ? "*" : " ");
+                snprintf(items[i].detail, 64, "best %s %s", tb, r.best_ticks <= (uint32_t)par * TICK_HZ ? "*" : " ");
                 cleared++;
             } else {
-                snprintf(det[i], sizeof det[i], "--:--  ");
+                snprintf(items[i].detail, 64, "--:--  ");
             }
-            labels[i] = lab[i];
-            details[i] = det[i];
-            locked[i] = !g_unlock_all && !prev_clear;
+            items[i].locked = !g_unlock_all && !prev_clear;
             prev_clear = clr;
         }
         char sub[96];
         snprintf(sub, sizeof sub, "%d / %d chambers cleared   ( * = under par )", cleared, n);
-        UiList L = { .title = "CAMPAIGN", .subtitle = sub, .labels = labels, .details = details,
-                     .locked = locked, .n = n, .sel = sel,
+        UiList L = { .title = "CAMPAIGN", .subtitle = sub, .items = items,
+                     .n = n, .sel = sel,
                      .footer = "Enter play   Esc back   (a level unlocks when the previous one is cleared)" };
-        int s = (labels && details && locked) ? ui_list(&L) : -1;
+        int s = (items && ids) ? ui_list(&L) : -1;
         sel = s >= 0 ? s : sel;
-        if (s >= 0 && locked[s]) {
+        if (s >= 0 && items[s].locked) {
             msg1("LOCKED", "Clear the previous chamber first.");
         } else if (s >= 0) {
             for (int i = s; i < n; i++) {
@@ -114,12 +108,8 @@ static void campaign_menu(void)
                 sel = i + 1;
             }
         }
-        free(lab);
-        free(det);
         free(ids);
-        free(labels);
-        free(details);
-        free(locked);
+        free(items);
         free(ents);
         if (s < 0)
             return;
@@ -135,30 +125,23 @@ static void custom_menu(void)
         LevelEntry *ents;
         int n = level_list(custom_dir(), &ents);
         int total = n + 1;
-        char (*lab)[96] = calloc((size_t)total, sizeof *lab);
-        char (*det)[64] = calloc((size_t)total, sizeof *det);
-        const char **labels = calloc((size_t)total, sizeof *labels);
-        const char **details = calloc((size_t)total, sizeof *details);
-        if (!lab || !det || !labels || !details) {
-            free(lab), free(det), free(labels), free(details), free(ents);
+        UiItem *items = calloc((size_t)total, sizeof *items);
+        if (!items) {
+            free(ents);
             return;
         }
-        snprintf(lab[0], sizeof lab[0], "+ Create a new level");
-        labels[0] = lab[0];
-        details[0] = "";
+        snprintf(items[0].label, 96, "+ Create a new level");
         for (int i = 0; i < n; i++) {
             struct tm tm;
             localtime_r(&ents[i].mtime, &tm);
             char when[32];
             strftime(when, sizeof when, "%Y-%m-%d %H:%M", &tm);
-            snprintf(lab[i + 1], sizeof lab[i + 1], "%s", ents[i].name);
-            snprintf(det[i + 1], sizeof det[i + 1], "%-18.18s %5ldB  %s", ents[i].file, ents[i].size, when);
-            labels[i + 1] = lab[i + 1];
-            details[i + 1] = det[i + 1];
+            snprintf(items[i + 1].label, 96, "%s", ents[i].name);
+            snprintf(items[i + 1].detail, 64, "%-18.18s %5ldB  %s", ents[i].file, ents[i].size, when);
         }
         char sub[PATH_CAP + 16];
         snprintf(sub, sizeof sub, "stored in %s", custom_dir());
-        UiList L = { .title = "CUSTOM LEVELS & EDITOR", .subtitle = sub, .labels = labels, .details = details,
+        UiList L = { .title = "CUSTOM LEVELS & EDITOR", .subtitle = sub, .items = items,
                      .n = total, .sel = sel, .keys = "ed",
                      .footer = "Enter play   E edit   D delete   Esc back" };
         int s = ui_list(&L);
@@ -184,7 +167,7 @@ static void custom_menu(void)
                 msg1("BROKEN LEVEL", e->name);
             }
         }
-        free(lab), free(det), free(labels), free(details), free(ents);
+        free(items), free(ents);
         if (s < 0)
             return;
     }
@@ -248,11 +231,8 @@ static void replays_menu(void)
             closedir(d);
         if (n)
             qsort(files, (size_t)n, sizeof *files, cmp_rp);
-        char (*lab)[128] = calloc((size_t)n + 1, sizeof *lab);
-        char (*det)[96] = calloc((size_t)n + 1, sizeof *det);
-        const char **labels = calloc((size_t)n + 1, sizeof *labels);
-        const char **details = calloc((size_t)n + 1, sizeof *details);
-        for (int i = 0; lab && det && labels && details && i < n; i++) {
+        UiItem *items = calloc((size_t)n + 1, sizeof *items);
+        for (int i = 0; items && i < n; i++) {
             Replay rp;
             if (rp_open(files[i].path, &rp) == 0) {
                 char tb[16];
@@ -260,20 +240,18 @@ static void replays_menu(void)
                 const char *kind = strncmp(files[i].file, "best-", 5) == 0 ? "best"
                                    : strcmp(files[i].file, "last.rpl") == 0 ? "last"
                                                                             : "file";
-                snprintf(lab[i], sizeof lab[i], "[%s] %s", kind, rp.hdr->level_id);
-                snprintf(det[i], sizeof det[i], "%s by %.16s", tb, rp.hdr->player);
+                snprintf(items[i].label, 128, "[%s] %s", kind, rp.hdr->level_id);
+                snprintf(items[i].detail, 96, "%s by %.16s", tb, rp.hdr->player);
                 rp_close(&rp);
             } else {
-                snprintf(lab[i], sizeof lab[i], "%s", files[i].file);
-                snprintf(det[i], sizeof det[i], "damaged");
+                snprintf(items[i].label, 128, "%s", files[i].file);
+                snprintf(items[i].detail, 96, "damaged");
             }
-            labels[i] = lab[i];
-            details[i] = det[i];
         }
         UiList L = { .title = "REPLAYS", .subtitle = "[best] = personal best per level,  [last] = most recent clear",
-                     .labels = labels, .details = details, .n = n, .sel = sel, .keys = "d",
+                     .items = items, .n = n, .sel = sel, .keys = "d",
                      .footer = "Enter watch   D delete   Esc back      (while watching: +/- speed, Space pause)" };
-        int s = (labels && details) ? ui_list(&L) : -1;
+        int s = items ? ui_list(&L) : -1;
         if (s >= 0) {
             sel = s;
             if (L.key == 'd') {
@@ -283,7 +261,7 @@ static void replays_menu(void)
                 watch_replay(files[s].path);
             }
         }
-        free(lab), free(det), free(labels), free(details), free(files);
+        free(items), free(files);
         if (s < 0)
             return;
     }
@@ -302,12 +280,9 @@ static void records_menu(void)
     int n = rec_all(&recs);
     if (n)
         qsort(recs, (size_t)n, sizeof *recs, cmp_rec);
-    char (*lab)[80] = calloc((size_t)n + 1, sizeof *lab);
-    char (*det)[96] = calloc((size_t)n + 1, sizeof *det);
-    const char **labels = calloc((size_t)n + 1, sizeof *labels);
-    const char **details = calloc((size_t)n + 1, sizeof *details);
-    for (int i = 0; lab && det && labels && details && i < n; i++) {
-        snprintf(lab[i], sizeof lab[i], "%s", recs[i].id);
+    UiItem *items = calloc((size_t)n + 1, sizeof *items);
+    for (int i = 0; items && i < n; i++) {
+        snprintf(items[i].label, 80, "%s", recs[i].id);
         if (recs[i].best_ticks) {
             char tb[16], when[16];
             time_t t = (time_t)recs[i].when;
@@ -315,19 +290,17 @@ static void records_menu(void)
             localtime_r(&t, &tm);
             strftime(when, sizeof when, "%m-%d", &tm);
             fmt_time(recs[i].best_ticks, tb, sizeof tb);
-            snprintf(det[i], sizeof det[i], "%s  %-10.10s %2u shots %u/%u clears  %s", tb, recs[i].player,
+            snprintf(items[i].detail, 96, "%s  %-10.10s %2u shots %u/%u clears  %s", tb, recs[i].player,
                      recs[i].best_shots, recs[i].clears, recs[i].attempts, when);
         } else {
-            snprintf(det[i], sizeof det[i], "not cleared yet   0/%u", recs[i].attempts);
+            snprintf(items[i].detail, 96, "not cleared yet   0/%u", recs[i].attempts);
         }
-        labels[i] = lab[i];
-        details[i] = det[i];
     }
     UiList L = { .title = "RECORDS", .subtitle = "best time, holder, shots and clears/attempts per level",
-                 .labels = labels, .details = details, .n = n, .footer = "Esc back" };
-    if (labels && details)
+                 .items = items, .n = n, .footer = "Esc back" };
+    if (items)
         ui_list(&L);
-    free(lab), free(det), free(labels), free(details), free(recs);
+    free(items), free(recs);
 }
 
 /* ---- network race ------------------------------------------------------------ */
@@ -392,19 +365,16 @@ static bool pick_any_level(char *path, size_t pcap, char *id, size_t icap)
         msg1("RACE", "No levels available.");
         return false;
     }
-    char (*lab)[96] = calloc((size_t)n, sizeof *lab);
-    const char **labels = calloc((size_t)n, sizeof *labels);
-    const char **details = calloc((size_t)n, sizeof *details);
+    UiItem *items = calloc((size_t)n, sizeof *items);
     bool ok = false;
-    if (lab && labels && details) {
+    if (items) {
         for (int i = 0; i < n; i++) {
             LevelEntry *e = i < na ? &a[i] : &b[i - na];
-            snprintf(lab[i], sizeof lab[i], "%s", e->name);
-            labels[i] = lab[i];
-            details[i] = i < na ? "campaign" : "custom";
+            snprintf(items[i].label, 96, "%s", e->name);
+            snprintf(items[i].detail, 64, "%s", i < na ? "campaign" : "custom");
         }
         UiList L = { .title = "HOST A RACE", .subtitle = "pick the level to race on - it is sent to your opponent",
-                     .labels = labels, .details = details, .n = n };
+                     .items = items, .n = n };
         int s = ui_list(&L);
         if (s >= 0) {
             LevelEntry *e = s < na ? &a[s] : &b[s - na];
@@ -415,7 +385,7 @@ static bool pick_any_level(char *path, size_t pcap, char *id, size_t icap)
             ok = true;
         }
     }
-    free(lab), free(labels), free(details), free(a), free(b);
+    free(items), free(a), free(b);
     return ok;
 }
 
@@ -527,10 +497,12 @@ static void join_race(void)
 
 static void race_menu(void)
 {
-    const char *labels[] = { "Host a race", "Join a race" };
-    const char *details[] = { "wait for a friend, choose the level", "connect to a host's IP address" };
+    static const UiItem items[] = {
+        { "Host a race", "wait for a friend, choose the level", false },
+        { "Join a race", "connect to a host's IP address", false },
+    };
     UiList L = { .title = "NETWORK RACE", .subtitle = "two players, same level, live ghost of your rival (TCP)",
-                 .labels = labels, .details = details, .n = 2 };
+                 .items = items, .n = 2 };
     for (;;) {
         int s = ui_list(&L);
         if (s < 0)
@@ -546,11 +518,16 @@ static void race_menu(void)
 
 static void main_menu(void)
 {
-    const char *labels[] = { "Campaign", "Custom levels & editor", "Network race", "Replays", "Records",
-                             "How to play", "Quit" };
-    const char *details[] = { "the chambers, in order", "build, save, test, share", "race a friend over TCP",
-                              "watch recorded runs", "best times", "controls and rules", "" };
-    UiList L = { .labels = labels, .details = details, .n = 7 };
+    static const UiItem items[] = {
+        { "Campaign", "the chambers, in order", false },
+        { "Custom levels & editor", "build, save, test, share", false },
+        { "Network race", "race a friend over TCP", false },
+        { "Replays", "watch recorded runs", false },
+        { "Records", "best times", false },
+        { "How to play", "controls and rules", false },
+        { "Quit", "", false },
+    };
+    UiList L = { .items = items, .n = 7 };
     for (;;) {
         char sub[128];
         const char *pad = input_joystick();
