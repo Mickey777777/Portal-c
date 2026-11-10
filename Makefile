@@ -15,7 +15,7 @@ DEPS    := $(OBJS:.o=.d)
 # headless physics tests (no terminal needed)
 TEST_BIN  := $(OBJDIR)/simtest
 TEST_OBJS := $(OBJDIR)/simtest.o $(OBJDIR)/game.o $(OBJDIR)/level.o $(OBJDIR)/util.o \
-             $(OBJDIR)/replay.o $(OBJDIR)/records.o $(OBJDIR)/coop.o
+             $(OBJDIR)/replay.o $(OBJDIR)/records.o $(OBJDIR)/coop.o $(OBJDIR)/look.o
 
 .PHONY: all clean run test e2e lines FORCE
 

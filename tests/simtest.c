@@ -23,6 +23,7 @@
 #include "coop.h"
 #include "game.h"
 #include "level.h"
+#include "look.h"
 #include "records.h"
 #include "replay.h"
 
@@ -404,6 +405,216 @@ static void test_records(void)
         printf("  (could not remove %s)\n", dir);
 }
 
+/* ---- mouse look (look.c): a view that follows it the way the game does ----------------- */
+
+static float LYAW, LPITCH;
+
+static void look_run(Look *L, int ticks)
+{
+    for (int i = 0; i < ticks; i++) {
+        TickInput in;
+        memset(&in, 0, sizeof in);
+        look_tick(L, LYAW, LPITCH, &in);
+        if (in.has_aim) {
+            LYAW = in.aim;
+            LPITCH = fminf(fmaxf(in.pitch, -PITCH_MAX), PITCH_MAX);
+        }
+    }
+}
+
+/* the pointer glides to (x, y), a report per cell and `per` reports per tick */
+static void look_glide(Look *L, int x, int y, int w, int h, int per)
+{
+    int n = 0;
+    while (L->x != x || L->y != y) {
+        int nx = L->x + (x > L->x) - (x < L->x), ny = L->y + (y > L->y) - (y < L->y);
+        look_pointer(L, nx, ny, w, h);
+        if (++n % per == 0)
+            look_run(L, 1);
+    }
+    look_run(L, 20); /* let the view catch up */
+}
+
+static Look look_at_centre(int mode, int w, int h)
+{
+    Look L;
+    memset(&L, 0, sizeof L);
+    L.mode = mode;
+    L.sens = LOOK_SENS_DEF;
+    look_reset(&L);
+    LYAW = LPITCH = 0.0f;
+    look_pointer(&L, w / 2, h / 2, w, h);
+    look_run(&L, 5);
+    return L;
+}
+
+static void test_look(void)
+{
+    const int W = 200, H = 50;
+    const float cell = 4.5f / (float)W, row = 2.2f / (float)H;
+
+    /* moving the mouse turns the view by as much, and a still mouse leaves it alone */
+    Look L = look_at_centre(LOOK_MOVE, W, H);
+    CHECK(LYAW == 0.0f && LPITCH == 0.0f, "the first report must not move the view (%.3f %.3f)", LYAW, LPITCH);
+    look_glide(&L, W / 2 + 20, H / 2, W, H, 2);
+    CHECK(fabsf(LYAW - 20.0f * cell) < 1e-3f, "20 cells right: yaw %.4f, expected %.4f", LYAW, 20.0f * cell);
+    look_glide(&L, W / 2 + 20, H / 2 - 5, W, H, 2);
+    CHECK(fabsf(LPITCH - 5.0f * row) < 1e-3f, "5 rows up: pitch %.4f, expected %.4f", LPITCH, 5.0f * row);
+    float y0 = LYAW, p0 = LPITCH;
+    look_run(&L, 300);
+    CHECK(LYAW == y0 && LPITCH == p0, "a resting pointer in the middle must not turn the view");
+    look_glide(&L, W / 2, H / 2, W, H, 2);
+    CHECK(fabsf(LYAW) < 1e-3f && fabsf(LPITCH) < 1e-3f, "back at the centre: %.4f %.4f", LYAW, LPITCH);
+
+    /* pushed against the right edge of a full-screen window: the view goes on turning */
+    L = look_at_centre(LOOK_MOVE, W, H);
+    look_glide(&L, W - 1, H / 2, W, H, 3);
+    y0 = LYAW;
+    look_run(&L, 60);
+    CHECK(LYAW - y0 > 3.0f && LYAW - y0 < 3.4f, "a second in the last column turned %.2f rad, expected the turn keys' 3.2", LYAW - y0);
+    CHECK(L.steer == 1.0f, "steer %.2f in the last column", L.steer);
+
+    /* ... slowly where the band begins, faster towards the edge, and not at all inside */
+    L = look_at_centre(LOOK_MOVE, W, H);
+    look_glide(&L, W - 21, H / 2, W, H, 3); /* just inside: the band is the outer 20 cells */
+    y0 = LYAW;
+    look_run(&L, 60);
+    CHECK(LYAW == y0, "no turning 21 cells from the edge of a %d wide window", W);
+    look_glide(&L, W - 20, H / 2, W, H, 3);
+    y0 = LYAW;
+    look_run(&L, 60);
+    float slow = LYAW - y0;
+    look_glide(&L, W - 10, H / 2, W, H, 3);
+    y0 = LYAW;
+    look_run(&L, 60);
+    float mid = LYAW - y0;
+    CHECK(slow > 0.0f && slow < 0.1f && mid > 0.8f && mid < 1.6f, "band speeds: %.3f rad/s where it begins, %.3f half way", slow, mid);
+
+    /* the left edge turns the other way */
+    L = look_at_centre(LOOK_MOVE, W, H);
+    look_glide(&L, 0, H / 2, W, H, 3);
+    y0 = LYAW;
+    look_run(&L, 60);
+    CHECK(LYAW - y0 < -3.0f, "a second in the first column turned %.2f rad", LYAW - y0);
+
+    /* a corner does both */
+    L = look_at_centre(LOOK_MOVE, W, H);
+    LPITCH = -0.5f;
+    look_glide(&L, W - 1, 0, W, H, 3);
+    y0 = LYAW;
+    look_run(&L, 60);
+    CHECK(LYAW - y0 > 3.0f && LPITCH == PITCH_MAX, "top right corner: turned %.2f rad, pitch %.2f", LYAW - y0, LPITCH);
+
+    /* the pointer came in at the top of the window: you can still look up, and down again at once */
+    memset(&L, 0, sizeof L);
+    L.sens = LOOK_SENS_DEF;
+    look_reset(&L);
+    LYAW = LPITCH = 0.0f;
+    look_pointer(&L, W / 2, 1, W, H);
+    look_run(&L, 90);
+    CHECK(LPITCH == PITCH_MAX && LYAW == 0.0f, "resting in the top rows: pitch %.2f yaw %.2f", LPITCH, LYAW);
+    look_glide(&L, W / 2, 6, W, H, 2); /* out of the band, which is the outer 6 rows */
+    p0 = LPITCH;
+    look_glide(&L, W / 2, 16, W, H, 2);
+    CHECK(p0 > 0.7f && fabsf(LPITCH - (p0 - 10.0f * row)) < 1e-3f, "10 rows down from %.3f: pitch %.3f", p0, LPITCH);
+    look_glide(&L, W / 2, H - 1, W, H, 2);
+    look_run(&L, 90);
+    CHECK(LPITCH == -PITCH_MAX, "bottom row: pitch %.2f", LPITCH);
+
+    /* nobody may be there: a rest turns the view one and a half times round, any movement starts it again */
+    L = look_at_centre(LOOK_MOVE, W, H);
+    look_glide(&L, W - 1, H / 2, W, H, 3);
+    look_pointer(&L, W - 1, H / 2, W, H); /* the rest begins with the last report */
+    float total = 0.0f;
+    for (int i = 0; i < 20 * TICK_HZ; i++) {
+        float before = LYAW;
+        look_run(&L, 1);
+        total += LYAW - before;
+    }
+    CHECK(L.tired && total > 9.0f && total < 9.8f, "a 20 s rest at the edge turned %.2f rad, expected about 3 pi", total);
+    y0 = LYAW;
+    look_pointer(&L, W - 1, H / 2 + 1, W, H);
+    look_run(&L, 30);
+    CHECK(!L.tired && LYAW - y0 > 1.4f, "moving the mouse along the edge should start the turn again (%.2f)", LYAW - y0);
+
+    /* out on the right, back in near the middle: the view does not jump to the new place */
+    L = look_at_centre(LOOK_MOVE, W, H);
+    look_glide(&L, W - 1, H / 2, W, H, 3);
+    look_run(&L, 30);
+    y0 = LYAW;
+    look_pointer(&L, W / 2 + 10, H / 2 + 8, W, H);
+    look_run(&L, 30);
+    CHECK(LYAW == y0 && LPITCH == 0.0f, "re-entry moved the view by %.3f rad, pitch %.3f", LYAW - y0, LPITCH);
+    look_glide(&L, W / 2, H / 2 + 8, W, H, 2);
+    CHECK(fabsf(LYAW - (y0 - 10.0f * cell)) < 1e-3f, "after re-entry the mouse looks again: %.4f", LYAW - y0);
+
+    /* a burst of reports that arrive together (a slow link) is one big step, not a re-entry */
+    L = look_at_centre(LOOK_MOVE, W, H);
+    look_pointer(&L, W / 2 + 70, H / 2, W, H);
+    look_run(&L, 30);
+    CHECK(fabsf(LYAW - 70.0f * cell) < 1e-3f, "a 70 cell step from the middle turned %.3f, expected %.3f", LYAW, 70.0f * cell);
+
+    /* after a pause the pointer is somewhere else: the next report only says where */
+    look_reset(&L);
+    LYAW = LPITCH = 0.0f;
+    look_run(&L, 30);
+    look_pointer(&L, 30, 30, W, H);
+    look_run(&L, 30);
+    CHECK(LYAW == 0.0f && LPITCH == 0.0f, "the report after a reset moved the view (%.3f %.3f)", LYAW, LPITCH);
+
+    /* looking further than the limit is not owed back */
+    L = look_at_centre(LOOK_MOVE, W, H);
+    L.sens = LOOK_SENS_N - 1;
+    look_glide(&L, W / 2, H / 2 - 15, W, H, 2); /* 15 rows at twice the speed = 1.32 rad, the limit is 1 */
+    look_glide(&L, W / 2, H / 2 - 12, W, H, 2);
+    CHECK(fabsf(LPITCH - (PITCH_MAX - 6.0f * row)) < 1e-3f, "3 rows back from beyond the limit: pitch %.3f", LPITCH);
+    look_glide(&L, W / 2 + 10, H / 2 - 12, W, H, 2);
+    CHECK(fabsf(LYAW - 20.0f * cell) < 1e-3f, "highest sensitivity is twice the middle one: %.4f", LYAW);
+
+    /* joystick: off-centre turns, the centre is still, the last column works, the height is the pitch */
+    L = look_at_centre(LOOK_STICK, W, H);
+    look_run(&L, 60);
+    CHECK(LYAW == 0.0f && fabsf(LPITCH) < 0.05f, "joystick at the centre: %.3f %.3f", LYAW, LPITCH);
+    look_pointer(&L, W - 1, H / 2, W, H);
+    y0 = LYAW;
+    look_run(&L, 60);
+    CHECK(LYAW - y0 > 3.2f, "joystick in the last column turned %.2f rad in a second", LYAW - y0);
+    look_pointer(&L, W / 2, 2, W, H);
+    y0 = LYAW;
+    look_run(&L, 60);
+    CHECK(LYAW == y0 && fabsf(LPITCH - PITCH_MAX) < 1e-4f, "joystick at the top centre: turned %.3f, pitch %.2f", LYAW - y0, LPITCH);
+    look_pointer(&L, W * 3 / 4, H / 2, W, H);
+    total = 0.0f;
+    for (int i = 0; i < 60 * TICK_HZ; i++) {
+        float before = LYAW;
+        look_run(&L, 1);
+        total += LYAW - before;
+    }
+    CHECK(L.tired && total > 9.0f && total < 9.8f, "joystick left alone for a minute turned %.2f rad", total);
+
+    /* whatever arrives - reports from outside the window, resizes, resets, mode changes - the view stays sane */
+    unsigned rnd = 12345u;
+    bool sane = true;
+    L = look_at_centre(LOOK_MOVE, W, H);
+    for (int i = 0; i < 200000 && sane; i++) {
+        rnd = rnd * 1664525u + 1013904223u;
+        unsigned r = rnd >> 8;
+        int w = (r & 1024) ? W : 60 + (int)(r % 240), h = (r & 2048) ? H : 16 + (int)(r % 60);
+        switch (r % 13) {
+        case 0: look_reset(&L); break;
+        case 1: L.mode = L.mode == LOOK_MOVE ? LOOK_STICK : LOOK_MOVE; break;
+        case 2: L.sens = (int)(r >> 4) % LOOK_SENS_N; break;
+        case 3: case 4: case 5: look_pointer(&L, (int)(r >> 3) % (w + 40) - 20, (int)(r >> 5) % (h + 20) - 10, w, h); break;
+        default: look_run(&L, 1 + (int)(r % 7)); break;
+        }
+        sane = isfinite(LYAW) && fabsf(LPITCH) <= PITCH_MAX && fabsf(L.steer) <= 1.0f && fabsf(L.tilt) <= 1.0f &&
+               fabsf(L.dyaw) < 100.0f && L.coast <= 3.0f * (float)M_PI + 0.1f;
+        LYAW = atan2f(sinf(LYAW), cosf(LYAW)); /* as the game does */
+    }
+    CHECK(sane, "random pointer reports broke the view: yaw %f pitch %f steer %f tilt %f", LYAW, LPITCH, L.steer, L.tilt);
+    printf("%-24s edges and corners keep turning, a rest stops after 1.5 turns\n", "mouse look");
+}
+
 int main(int argc, char **argv)
 {
     const char *dir = argc > 1 ? argv[1] : "levels";
@@ -415,6 +626,7 @@ int main(int argc, char **argv)
         test_coop_level(dir, &COOP_SOLUTIONS[i]);
     test_coop_rules();
     test_physics();
+    test_look();
     test_records();
     rp_rec_free(&REC);
     printf("%s (%d failure%s)\n", g_fail ? "FAILED" : "ALL PASSED", g_fail, g_fail == 1 ? "" : "s");
