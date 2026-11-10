@@ -16,8 +16,8 @@
  *   - lighting comes from a light map baked per level (lamps, shadows cast by
  *     walls) and only depends on where a surface is, not on where the camera
  *     looks: turning moves the picture but does not recolour it;
- *   - thin lines are widened to one sample and faded out with distance
- *     instead of flickering.
+ *   - thin lines are widened to what a cell can show (one sample across, two
+ *     up and down) and faded out with distance instead of flickering.
  *
  * Rifts: a ray that enters a linked rift's oval continues out of the partner
  * rift (rotated), up to MAX_DEPTH times.  Cubes, the rival and your own body
@@ -385,9 +385,14 @@ static inline uint32_t add_glow(const Frame *F, uint32_t c, float wx, float wy, 
 
 /* ---- procedural textures --------------------------------------------------------------
  * Every texture gets the size of one sample on the surface ("footprint"):
- * joints are never thinner than a sample (no dotted lines) and lose contrast
- * with distance until they are gone (no shimmer).
+ * joints are never thinner than a sample across the screen and two samples up
+ * and down (no dotted lines), and lose contrast with distance until they are
+ * gone (no shimmer).  Two samples in height, because a cell can only show a
+ * line that reaches its upper or lower edge: a line half a cell tall does so
+ * in three of the four places it can be in, a thinner one in two (see
+ * encode_rows).
  */
+#define LINE_H 1.0f /* half the least height of a line, in samples */
 static inline float line_k(float fp, float nominal)
 {
     return clamp01(1.9f - fp / (nominal * 2.6f * DT.lod));
@@ -405,22 +410,22 @@ static uint32_t tex_wall(int tile, float u, float z, float fu, float fz, int ani
                 return 0x9E9E9Eu;
         }
         float du = u < 0.5f ? u : 1.0f - u, dz = fabsf(z - WALL_H * 0.5f);
-        float hu = fu * 0.55f > 0.02f ? fu * 0.55f : 0.02f, hz = fz * 0.55f > 0.02f ? fz * 0.55f : 0.02f;
-        if (du < hu)
-            c = mix(c, 0x808080u, line_k(fu, 0.02f));
-        else if (dz < hz)
-            c = mix(c, 0x808080u, line_k(fz, 0.02f));
-        return c;
+        float hu = fu * 0.55f > 0.02f ? fu * 0.55f : 0.02f, hz = fz * LINE_H > 0.02f ? fz * LINE_H : 0.02f;
+        /* where two joints cross the clearer one shows: one that has faded
+         * away must not cut a gap into the other */
+        float ku = du < hu ? line_k(fu, 0.02f) : 0.0f, kz = dz < hz ? line_k(fz, 0.02f) : 0.0f;
+        return mix(c, 0x808080u, ku > kz ? ku : kz);
     }
     case T_METAL: { /* dark plates with two grooves */
         uint32_t c = 0x4E4E4Eu;
         float du = u < 0.5f ? u : 1.0f - u;
-        float hu = fu * 0.55f > 0.025f ? fu * 0.55f : 0.025f, hz = fz * 0.55f > 0.03f ? fz * 0.55f : 0.03f;
+        float hu = fu * 0.55f > 0.025f ? fu * 0.55f : 0.025f, hz = fz * LINE_H > 0.03f ? fz * LINE_H : 0.03f;
         float g1 = fabsf(z - WALL_H / 3.0f), g2 = fabsf(z - WALL_H * 2.0f / 3.0f);
-        if (du < hu)
-            c = mix(c, 0x262626u, line_k(fu, 0.025f));
-        else if (g1 < hz || g2 < hz)
-            c = mix(c, 0x303030u, line_k(fz, 0.03f));
+        float ku = du < hu ? line_k(fu, 0.025f) : 0.0f, kz = g1 < hz || g2 < hz ? line_k(fz, 0.03f) : 0.0f;
+        if (ku > 0.0f && ku >= kz)
+            c = mix(c, 0x262626u, ku);
+        else if (kz > 0.0f)
+            c = mix(c, 0x303030u, kz);
         else if (DT.trim && fu < 0.03f && du > 0.07f && du < 0.11f && (fabsf(z - 0.18f) < 0.04f || fabsf(z - WALL_H + 0.18f) < 0.04f))
             c = 0x808080u; /* rivets, close up only */
         return c;
@@ -444,14 +449,25 @@ static uint32_t tex_wall(int tile, float u, float z, float fu, float fz, int ani
     return 0x444444u;
 }
 
+/* The grate: a bar every quarter cell across and every 0.385 up.  Like the
+ * joints, a bar is never thinner than a sample across and two samples up and
+ * down - and where the bars would then come closer together than three times
+ * their width (far away, or seen at a flat angle), every other one is left
+ * out, again and again, so that it stays a grate instead of becoming noise. */
 static bool mesh_opaque(float u, float z, float fu, float fz)
 {
-    float bu = fu * 0.6f > 0.17f / 5.0f ? fu * 0.6f * 5.0f : 0.17f, bz = fz * 0.6f > 0.14f / 2.6f ? fz * 0.6f * 2.6f : 0.14f;
-    return frac(u * 5.0f) < bu || frac(z * 2.6f) < bz;
+    float wu = fu > 0.042f ? fu : 0.042f, wz = fz * 2.0f * LINE_H > 0.054f ? fz * 2.0f * LINE_H : 0.054f;
+    float pu = 0.25f, pz = 1.0f / 2.6f;
+    while (pu < 1.0f && pu < wu * 3.0f)
+        pu *= 2.0f;
+    while (pz < 3.0f && pz < wz * 3.0f)
+        pz *= 2.0f;
+    return frac(u / pu) * pu < wu || frac(z / pz) * pz < wz;
 }
 
-/* fpx / fpy: sample footprint across a line x = const / y = const */
-static uint32_t tex_floor(const Frame *F, float wx, float wy, float fpx, float fpy)
+/* fpx / fpy: sample footprint across a line x = const / y = const;
+ * hx / hy: half the width such a line is drawn with */
+static uint32_t tex_floor(const Frame *F, float wx, float wy, float fpx, float fpy, float hx, float hy)
 {
     const Game *g = F->g;
     int cx = (int)floorf(wx), cy = (int)floorf(wy);
@@ -493,15 +509,11 @@ static uint32_t tex_floor(const Frame *F, float wx, float wy, float fpx, float f
     }
     /* tile joints */
     float dx = fx < 0.5f ? fx : 1.0f - fx, dy = fy < 0.5f ? fy : 1.0f - fy;
-    float hx = fpx * 0.55f > 0.022f ? fpx * 0.55f : 0.022f, hy = fpy * 0.55f > 0.022f ? fpy * 0.55f : 0.022f;
-    if (dx < hx)
-        base = mix(base, 0x303030u, line_k(fpx, 0.03f));
-    else if (dy < hy)
-        base = mix(base, 0x303030u, line_k(fpy, 0.03f));
-    return base;
+    float kx = dx < hx ? line_k(fpx, 0.03f) : 0.0f, ky = dy < hy ? line_k(fpy, 0.03f) : 0.0f;
+    return mix(base, 0x303030u, kx > ky ? kx : ky);
 }
 
-static uint32_t tex_ceil(float wx, float wy, float fpx, float fpy)
+static uint32_t tex_ceil(float wx, float wy, float fpx, float fpy, float hx, float hy)
 {
     int cx = (int)floorf(wx), cy = (int)floorf(wy);
     float fx = wx - (float)cx, fy = wy - (float)cy;
@@ -514,12 +526,8 @@ static uint32_t tex_ceil(float wx, float wy, float fpx, float fpy)
     }
     uint32_t base = 0x444444u;
     float dx = fx < 0.5f ? fx : 1.0f - fx, dy = fy < 0.5f ? fy : 1.0f - fy;
-    float hx = fpx * 0.55f > 0.022f ? fpx * 0.55f : 0.022f, hy = fpy * 0.55f > 0.022f ? fpy * 0.55f : 0.022f;
-    if (dx < hx)
-        base = mix(base, 0x262626u, line_k(fpx, 0.03f));
-    else if (dy < hy)
-        base = mix(base, 0x262626u, line_k(fpy, 0.03f));
-    return base;
+    float kx = dx < hx ? line_k(fpx, 0.03f) : 0.0f, ky = dy < hy ? line_k(fpy, 0.03f) : 0.0f;
+    return mix(base, 0x262626u, kx > ky ? kx : ky);
 }
 
 /* faces of a box: u across, v down (side faces) */
@@ -594,6 +602,7 @@ static void render_column(const Frame *F, int x)
         float tmy = fabsf(dy) < 1e-6f ? 1e30f : (dy > 0 ? ((float)cy + 1.0f - oy) : (oy - (float)cy)) * tdy;
         float s = 60.0f;
         int side = 0, tile = T_METAL;
+        bool in_mesh = false;
         for (int n = 0; n < 160; n++) {
             if (tmx < tmy) {
                 cx += stx;
@@ -608,12 +617,16 @@ static void render_column(const Frame *F, int x)
             }
             tile = game_tile(g, cx, cy);
             if (tile == T_MESH) {
-                if (nlay < MAX_MESH) {
+                /* a run of grate cells is one fence: only the face the ray comes in
+                 * through is drawn, not the borders between the cells behind it */
+                if (!in_mesh && nlay < MAX_MESH) {
                     float mx = ox + dx * s, my = oy + dy * s;
                     lay[nlay++] = (Layer){ .t = s, .kind = 0, .u = side == 0 ? my - floorf(my) : mx - floorf(mx), .side = side };
                 }
+                in_mesh = true;
                 continue;
             }
+            in_mesh = false;
             if (tile == T_WALL || tile == T_METAL || tile == T_EXIT || (tile == T_DOOR && !g->doors_open))
                 break;
         }
@@ -792,16 +805,19 @@ static void render_column(const Frame *F, int x)
                 float wx = ox + dx * (d - t0), wy = oy + dy * (d - t0);
                 float fl = d / FOCAL, fd = d * d * len / (FOCAL * (ceil ? WALL_H - eye : eye));
                 float fpx = fabsf(rdx) * fd + fabsf(rdy) * fl, fpy = fabsf(rdy) * fd + fabsf(rdx) * fl;
+                /* a joint's width: a sample step sideways must not jump over it, nor two steps up or down */
+                float hx = fmaxf(fmaxf(fabsf(rdx) * fd * LINE_H, fabsf(rdy) * fl * 0.55f), 0.022f);
+                float hy = fmaxf(fmaxf(fabsf(rdy) * fd * LINE_H, fabsf(rdx) * fl * 0.55f), 0.022f);
                 dz = d;
                 if (ceil) {
-                    c = tex_ceil(wx, wy, fpx, fpy);
+                    c = tex_ceil(wx, wy, fpx, fpy, hx, hy);
                     if (!(c & EMIT)) {
                         c = shade(c, lstep(0.50f + 0.55f * lm_at(wx, wy)));
                         if (F->any_glow)
                             c = add_glow(F, c, wx, wy, WALL_H, 0.5f);
                     }
                 } else {
-                    c = tex_floor(F, wx, wy, fpx, fpy);
+                    c = tex_floor(F, wx, wy, fpx, fpy, hx, hy);
                     if (!(c & EMIT)) {
                         float l = lm_at(wx, wy);
                         int icx = (int)floorf(wx), icy = (int)floorf(wy);
