@@ -315,7 +315,7 @@ static const char *HELP_LINES[] = {
     "!Move           W A S D",
     "!Look           arrow keys  or  J L (turn) I K (up/down)",
     "!Mouse          move it to look; near the edges of the window the view keeps turning",
-    "~               T switches to joystick mode (pointer offset from centre = turn)",
+    "~               [ ] sensitivity    T joystick mode (pointer offset from centre = turn)",
     "!Run / jump     hold Shift (W A S D in capitals)  /  Space",
     "!Fire blue      Z  or  left click       Fire orange   X  or  right click",
     "!Grab / drop    E  (or F, middle click)  Clear rifts   C",
@@ -622,6 +622,32 @@ static void start_game(Game *g, const PlayOpts *o)
         game_init(g, o->lv);
 }
 
+/* ---- mouse look settings (~/.portal-c/mouse: "mode sensitivity") ------------------------ */
+
+static void look_settings(bool save)
+{
+    static bool loaded;
+    char path[PATH_CAP + 16];
+    snprintf(path, sizeof path, "%s/mouse", data_dir());
+    if (save) {
+        char line[32];
+        int k = snprintf(line, sizeof line, "%d %d\n", g_look.mode, g_look.sens);
+        atomic_write_file(path, line, (size_t)k);
+        return;
+    }
+    if (loaded)
+        return;
+    loaded = true;
+    size_t len;
+    char *txt = read_file(path, &len);
+    int mode, sens;
+    if (txt && sscanf(txt, "%d %d", &mode, &sens) == 2) {
+        g_look.mode = mode == LOOK_STICK ? LOOK_STICK : LOOK_MOVE;
+        g_look.sens = sens < 0 ? 0 : sens >= LOOK_SENS_N ? LOOK_SENS_N - 1 : sens;
+    }
+    free(txt);
+}
+
 /* The pointer is not being followed for a while (a menu, another window, a
  * fresh start): whatever it did so far is over, and its next report only
  * says where it is. */
@@ -663,6 +689,7 @@ PlayResult play_level(const PlayOpts *o)
     int countdown = 2 * TICK_HZ, go_flash = 0;
     bool paused = false, help = false, replay_ended = false, done = false;
     int psel = 0, speed = 1, toast_t = 0;
+    look_settings(false);
     look_away();
     int frames_sec = 0, shown_fps = 0, bytes_sec = 0;
     uint32_t last_anim_drawn = UINT32_MAX;
@@ -953,9 +980,17 @@ PlayResult play_level(const PlayOpts *o)
                 } else if (k == 't' || k == 'T') {
                     g_look.mode = g_look.mode == LOOK_MOVE ? LOOK_STICK : LOOK_MOVE;
                     look_away();
+                    look_settings(true);
                     snprintf(toast, sizeof toast, "%s",
                              g_look.mode == LOOK_STICK ? "mouse: joystick - pointer left/right of the centre turns"
                                                        : "mouse: move it to look - the edges of the window keep turning");
+                    toast_t = 150;
+                } else if (k == '[' || k == ']') {
+                    int sens = g_look.sens + (k == ']' ? 1 : -1);
+                    g_look.sens = sens < 0 ? 0 : sens >= LOOK_SENS_N ? LOOK_SENS_N - 1 : sens;
+                    look_settings(true);
+                    snprintf(toast, sizeof toast, "mouse sensitivity %d of %d - the window's width turns you %.0f degrees",
+                             g_look.sens + 1, LOOK_SENS_N, look_sens(&g_look) * 180.0 / M_PI);
                     toast_t = 150;
                 } else if (st == ST_PLAY) {
                     pend |= tap_bits(k) & (coop ? 0xFFFF : ~IN_PING);
