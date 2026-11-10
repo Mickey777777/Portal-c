@@ -3,6 +3,11 @@
  *
  * The world is a grid of cells seen from above (x to the right, y down).
  * Walls are WALL_H tall.  Rifts (portals) sit on one face of a wall cell.
+ *
+ * In a co-op game every player runs this simulation for their own body; the
+ * partner is a second figure (Peer) whose position, rifts and cubes arrive
+ * over the network (coop.c) and take part in the world: it presses buttons,
+ * keeps doors open and its rifts can be walked through.
  */
 #ifndef RIFT_GAME_H
 #define RIFT_GAME_H
@@ -13,6 +18,8 @@
 #define LV_MAX_H    48
 #define MAX_CUBES   8
 #define MAX_BUTTONS 32
+#define MAX_PORTALS 4 /* 0,1 = yours (blue, orange)   2,3 = your partner's; k ^ 1 is the other end */
+#define NCHAN       3 /* button / door colours */
 
 #define WALL_H   2.0f  /* wall / ceiling height              */
 #define EYE_H    0.6f  /* camera height above the player's z */
@@ -21,20 +28,35 @@
 
 enum {
     T_EMPTY,
-    T_WALL,   /* '#'  rift-able white panels       */
-    T_METAL,  /* 'X'  dark metal, rifts fizzle      */
-    T_MESH,   /* ':'  grate: blocks you, not shots  */
-    T_ACID,   /* '~'  deadly floor                  */
-    T_EXIT,   /* 'E'  exit door (touch it)          */
-    T_BUTTON, /* '_'  floor button                  */
-    T_DOOR,   /* 'D'  opens while all buttons down  */
-    T_PAD_N,  /* '^'  launch pad, flings north      */
-    T_PAD_E,  /* '>'                                */
-    T_PAD_S,  /* 'v'                                */
-    T_PAD_W,  /* '<'                                */
-    T_COIN,   /* '*'  optional collectible          */
+    T_WALL,    /* '#'  rift-able white panels            */
+    T_METAL,   /* 'X'  dark metal, rifts fizzle           */
+    T_MESH,    /* ':'  grate: blocks you, not shots       */
+    T_ACID,    /* '~'  deadly floor                       */
+    T_EXIT,    /* 'E'  exit door (touch it)               */
+    T_BUTTON,  /* '_'  floor button, red                  */
+    T_DOOR,    /* 'D'  orange door: open while every red button is down */
+    T_PAD_N,   /* '^'  launch pad, flings north           */
+    T_PAD_E,   /* '>'                                     */
+    T_PAD_S,   /* 'v'                                     */
+    T_PAD_W,   /* '<'                                     */
+    T_COIN,    /* '*'  optional collectible               */
+    T_BUTTON2, /* 'c'  cyan button                        */
+    T_DOOR2,   /* 'C'  cyan door                          */
+    T_BUTTON3, /* 'y'  yellow button                      */
+    T_DOOR3,   /* 'Y'  yellow door                        */
     T_COUNT
 };
+
+/* colour channel of a button / door tile, or -1 */
+static inline int tile_button(int t)
+{
+    return t == T_BUTTON ? 0 : t == T_BUTTON2 ? 1 : t == T_BUTTON3 ? 2 : -1;
+}
+
+static inline int tile_door(int t)
+{
+    return t == T_DOOR ? 0 : t == T_DOOR2 ? 1 : t == T_DOOR3 ? 2 : -1;
+}
 
 typedef struct {
     char name[64];
@@ -43,6 +65,8 @@ typedef struct {
     int w, h;
     uint8_t t[LV_MAX_H][LV_MAX_W];
     int sx, sy, sface; /* start cell, facing 0=E 1=S 2=W 3=N */
+    bool two;          /* has a start of its own for the second player ('T') */
+    int tx, ty, tface;
     int ncube, cx[MAX_CUBES], cy[MAX_CUBES];
 } Level;
 
@@ -55,8 +79,22 @@ typedef struct {
 typedef struct {
     float x, y, z, vz;
     bool alive, held;
+    bool remote;  /* co-op: the partner moves this cube, we only show it */
+    uint16_t ver; /* co-op: grows with every grab; the newer claim wins   */
     int sx, sy, respawn;
 } Cube;
+
+typedef struct { /* the other player of a co-op game */
+    bool on, dead, at_exit;
+    float x, y, z, yaw;
+    float walk, stride; /* for its walking animation: distance phase, and how much it is striding (0..1) */
+    int deaths, shots;
+} Peer;
+
+typedef struct { /* "look here": 0 = yours, 1 = your partner's */
+    float x, y, z;
+    int life;
+} Ping;
 
 enum {
     IN_FWD = 1 << 0,
@@ -73,6 +111,7 @@ enum {
     IN_LOOK_UP = 1 << 11,
     IN_LOOK_DOWN = 1 << 12,
     IN_SPRINT = 1 << 13,
+    IN_PING = 1 << 14,
 };
 
 typedef struct {
@@ -95,7 +134,10 @@ enum {
     FX_JUMP = 1 << 9,
     FX_PICK = 1 << 10,
     FX_DROP = 1 << 11,
+    FX_PING = 1 << 12,
 };
+
+#define PING_LIFE 240
 
 typedef struct {
     Level lv;
@@ -108,22 +150,34 @@ typedef struct {
     float walk;                    /* head-bob phase */
     Cube cube[MAX_CUBES];
     int ncube, held;
-    Portal p[2];                   /* 0 = blue, 1 = orange */
+    Portal p[MAX_PORTALS];
     uint32_t tick, win_tick;
     int jump_buf, deaths, shots, coins, coins_total;
-    int nbtn, btn_x[MAX_BUTTONS], btn_y[MAX_BUTTONS];
-    bool doors_open, won;
+    int nbtn, btn_x[MAX_BUTTONS], btn_y[MAX_BUTTONS], btn_ch[MAX_BUTTONS];
+    bool open[NCHAN];              /* doors of that colour are open */
+    bool won;
     int dead, fx;
     float shot_x, shot_y, shot_z;  /* last impact point */
     int shot_life, shot_who;
     bool shot_ok;
+    int coin_x, coin_y;            /* the coin picked up this tick (FX_COIN) */
+
+    bool coop;                     /* two players: both have to be at the exit */
+    int who;                       /* 0 = first player (start 'S'), 1 = second ('T') */
+    bool at_exit;
+    Peer peer;
+    Ping ping[2];
 } Game;
 
 void  game_init(Game *g, const Level *lv);
+void  game_init_coop(Game *g, const Level *lv, int who);
 void  game_tick(Game *g, const TickInput *in);
 int   game_tile(const Game *g, int x, int y);
 bool  game_solid(const Game *g, int x, int y);
-bool  game_linked(const Game *g);
+bool  game_blocks_view(const Game *g, int t); /* wall, metal, exit or a closed door */
+bool  game_linked(const Game *g, int k);      /* rift k and its other end are both open */
+bool  game_any_link(const Game *g);
+int   game_door_mask(const Game *g);
 int   game_portal_face(const Game *g, int x, int y, int nx, int ny);
 void  game_face_center(const Portal *p, float *cx, float *cy);
 void  game_portal_xform(const Game *g, int from, float *x, float *y, float *dx, float *dy);
@@ -132,5 +186,7 @@ bool  game_button_down(const Game *g, int x, int y);
 bool  game_trace_shot(const Game *g, float ox, float oy, float oz, float yaw, float pitch,
                       int *hx, int *hy, int *nx, int *ny, float *ix, float *iy, float *iz);
 void  game_held_pos(const Game *g, float *x, float *y);
+void  game_finish(Game *g, uint32_t ticks);   /* co-op: the partner reports the chamber cleared */
+bool  game_take_coin(Game *g, int x, int y);  /* co-op: the partner picked this coin up */
 
 #endif
