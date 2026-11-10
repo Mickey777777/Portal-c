@@ -23,7 +23,6 @@
 #define AIR_ACCEL 5.0f
 #define TURN      3.2f
 #define LOOK      1.8f
-#define PITCH_MAX 1.0f
 #define GRAV      11.0f
 #define JUMP_V    4.4f
 #define PAD_V     5.0f

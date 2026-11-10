@@ -23,6 +23,7 @@
 
 #define WALL_H   2.0f  /* wall / ceiling height              */
 #define EYE_H    0.6f  /* camera height above the player's z */
+#define PITCH_MAX 1.0f /* how far you can look up / down, radians */
 #define PLAYER_R 0.22f
 #define CUBE_R   0.22f
 
