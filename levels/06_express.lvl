@@ -1,0 +1,16 @@
+name: Express Delivery
+hint: Take the cube with you when you fly. Through the grate you can see where to land.
+par: 45
+face: E
+map:
+XXXXXXXXXXXXXXXXXXXX
+XXXX#XXXXXXXXXXXXXXX
+X...^..XXXXXXXXXXXXX
+X......XXXXXXXXXXXXX
+XB.S...XXXXXXXXXXXXX
+X......XXXXXXXXXXXXX
+X::::::XXXXXXXXXXXXX
+#~~~~~~.......D....X
+#~~~~~~..._...D....E
+#~~~~~~.......D....X
+XXXXXXXXXXXXXXXXXXXX
