@@ -705,6 +705,7 @@ void scr_flush(void)
     }
     int cat = -1, cx = -1, cy = -1;
     uint32_t cfg = NOCOL, cbg = NOCOL; /* the two colours the terminal has selected right now */
+    bool rev = false;                  /* ... shown the other way round (reverse video)       */
     uint32_t run_ch = 0;               /* last character written, and how often it repeats */
     int run_n = 0;
     bool rep = g_rep == 1;
@@ -815,7 +816,18 @@ void scr_flush(void)
                 out_num(x + 1);
                 out_raw("H", 1);
             }
+            if (sat == cat && fgc && bgc && fg == cbg && bg == cfg) {
+                /* the same two colours the other way round (a glyph that has no
+                 * inverse, like the quarter blocks): reverse video swaps them in
+                 * 4 bytes where selecting both anew takes about 20 */
+                rev = !rev;
+                out_str(rev ? "\x1b[7m" : "\x1b[27m");
+                cfg = fg;
+                cbg = bg;
+                fgc = bgc = false;
+            }
             if (sat != cat) { /* attribute change: reset and set everything */
+                rev = false;
                 out_str("\x1b[0");
                 if (sat & AT_BOLD)
                     out_str(";1");
@@ -832,12 +844,12 @@ void scr_flush(void)
                 cbg = bg;
             } else if (fgc || bgc) { /* only send what changed */
                 out_str("\x1b[");
-                if (fgc)
-                    out_color(true, fg);
+                if (fgc) /* reversed, what shows as foreground is the terminal's background colour */
+                    out_color(!rev, fg);
                 if (fgc && bgc)
                     out_raw(";", 1);
                 if (bgc)
-                    out_color(false, bg);
+                    out_color(rev, bg);
                 out_raw("m", 1);
                 if (fgc)
                     cfg = fg;
@@ -853,6 +865,8 @@ void scr_flush(void)
         }
     }
     out_run(run_ch, run_n);
+    if (rev)
+        out_str("\x1b[27m");
     if (g_outlen == header)
         g_outlen = 0; /* nothing changed: send nothing */
     g_frame_bytes = (int)g_outlen;
