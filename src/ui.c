@@ -76,11 +76,8 @@ void ui_logo(int y, int anim)
             bool left = col < 23;
             int shade = ((col + anim / 4) % 12) < 2;
             uint32_t fg = left ? (shade ? 117 : C_BLUE2) : (shade ? 223 : C_ORANGE2);
-            if (g_ascii) {
-                bool top = c == 0x2580 || c == 0x2588, bot = c == 0x2584 || c == 0x2588;
-                (void)bot;
-                c = (c == ' ') ? ' ' : (top ? '#' : '#');
-            }
+            if (g_ascii)
+                c = c == ' ' ? ' ' : '#';
             scr_put(x0 + col * 2, y + r, c, fg, C_BG, AT_BOLD);
             scr_put(x0 + col * 2 + 1, y + r, c, fg, C_BG, AT_BOLD);
             col++;
