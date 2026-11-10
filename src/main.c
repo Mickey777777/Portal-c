@@ -1,6 +1,6 @@
 /*
  * main.c - command line, main menu and the menu screens that glue the
- * subsystems together (campaign, custom levels, race lobby, replays, records).
+ * subsystems together (campaign, custom levels, co-op lobby, replays, records).
  */
 #include "editor.h"
 #include "level.h"
@@ -303,7 +303,11 @@ static void records_menu(void)
     free(items), free(recs);
 }
 
-/* ---- network race ------------------------------------------------------------ */
+/* ---- co-op over the network ---------------------------------------------------
+ * The host picks the chamber to start with and listens; the guest connects.
+ * From then on the two stay connected from chamber to chamber: the host sends
+ * each level file, the guest answers READY, the host says GO.
+ */
 
 static void lobby_frame(const char *title, const char *const *lines, int n, int anim)
 {
@@ -323,7 +327,7 @@ static void lobby_frame(const char *title, const char *const *lines, int n, int 
     scr_flush();
 }
 
-/* Waits until want() is true; returns 1 ok, 0 cancelled/timeout, -1 peer lost. */
+/* Waits until want() is true; returns 1 ok, 0 cancelled/timeout, -1 partner lost. */
 static int lobby_wait(Net *n, bool (*want)(Net *), const char *title, const char *const *lines, int nl,
                       int timeout_s)
 {
@@ -345,82 +349,153 @@ static int lobby_wait(Net *n, bool (*want)(Net *), const char *title, const char
     }
 }
 
-static bool want_ready(Net *n) { return n->got_hello && n->peer_ready; }
-static bool want_level(Net *n) { return n->got_hello && n->level_ready; }
+static bool want_hello(Net *n) { return n->got_hello; }
+static bool want_ready(Net *n) { return n->peer_ready; }
+static bool want_level(Net *n) { return n->level_ready; }
 static bool want_go(Net *n) { return n->go; }
 
-static void race(Net *n, const Level *lv)
+/* Both sides say hello first; two different versions would not understand each other. */
+static bool greet(Net *n, const char *title)
 {
-    PlayOpts o = { .lv = lv, .mode = PM_RACE, .net = n };
-    play_level(&o);
-}
-
-static bool pick_any_level(char *path, size_t pcap, char *id, size_t icap)
-{
-    LevelEntry *a, *b;
-    int na = level_list(levels_dir(), &a), nb = level_list(custom_dir(), &b);
-    int n = na + nb;
-    if (n == 0) {
-        free(a), free(b);
-        msg1("RACE", "No levels available.");
+    net_send_hello(n);
+    const char *wl[] = { "Connected - saying hello...", "", "Esc = cancel" };
+    int r = lobby_wait(n, want_hello, title, wl, 3, 10);
+    if (r != 1) {
+        msg1(title, r < 0 ? "The other player disconnected." : "The other player did not answer.");
         return false;
     }
-    UiItem *items = calloc((size_t)n, sizeof *items);
-    bool ok = false;
-    if (items) {
-        for (int i = 0; i < n; i++) {
-            LevelEntry *e = i < na ? &a[i] : &b[i - na];
-            snprintf(items[i].label, 96, "%s", e->name);
-            snprintf(items[i].detail, 64, "%s", i < na ? "campaign" : "custom");
-        }
-        UiList L = { .title = "HOST A RACE", .subtitle = "pick the level to race on - it is sent to your opponent",
-                     .items = items, .n = n };
-        int s = ui_list(&L);
-        if (s >= 0) {
-            LevelEntry *e = s < na ? &a[s] : &b[s - na];
-            char base[96];
-            strip_ext(e->file, base, sizeof base);
-            snprintf(path, pcap, "%s", e->path);
-            snprintf(id, icap, "%s/%s", s < na ? "campaign" : "custom", base);
-            ok = true;
-        }
+    pthread_mutex_lock(&n->mu);
+    int ver = n->peer_version;
+    pthread_mutex_unlock(&n->mu);
+    if (ver != NET_VERSION) {
+        char m[120];
+        snprintf(m, sizeof m, "The other player runs a different version of Portal-c (protocol %d, yours is %d).", ver,
+                 NET_VERSION);
+        msg1(title, m);
+        return false;
     }
-    free(items), free(a), free(b);
-    return ok;
+    return true;
 }
 
-static void host_race(void)
+typedef struct {
+    char path[PATH_CAP];
+    char id[96];
+    char name[64];
+    bool custom;
+} Chamber;
+
+/* The co-op chambers that come with the game (levels/coop), followed by the
+ * player's own levels that have a start for a second player. */
+static int coop_chambers(Chamber **out)
 {
-    char path[PATH_CAP], id[128], portbuf[8] = "4620", err[160];
-    if (!pick_any_level(path, sizeof path, id, sizeof id))
-        return;
-    size_t len;
-    char *text = read_file(path, &len);
+    char dir[PATH_CAP + 8];
+    snprintf(dir, sizeof dir, "%s/coop", levels_dir());
+    LevelEntry *a, *b;
+    int na = level_list(dir, &a), nb = level_list(custom_dir(), &b), n = 0;
+    Chamber *ch = calloc((size_t)(na + nb) + 1, sizeof *ch);
+    for (int i = 0; ch && i < na + nb; i++) {
+        const LevelEntry *e = i < na ? &a[i] : &b[i - na];
+        if (!e->valid || (i >= na && !e->two))
+            continue;
+        char base[96];
+        strip_ext(e->file, base, sizeof base);
+        snprintf(ch[n].path, sizeof ch[n].path, "%s", e->path);
+        snprintf(ch[n].id, sizeof ch[n].id, "%s/%.80s", i < na ? "coop" : "coop-custom", base);
+        snprintf(ch[n].name, sizeof ch[n].name, "%s", e->name);
+        ch[n].custom = i >= na;
+        n++;
+    }
+    free(a), free(b);
+    *out = ch;
+    return ch ? n : 0;
+}
+
+/* Plays the chambers from `first` on with the connected guest. */
+static void host_session(Net *n, const Chamber *ch, int total, int first)
+{
+    uint8_t round = 0;
     Level *lv = malloc(sizeof *lv);
-    if (!text || !lv || level_parse(text, len, lv, err, sizeof err) < 0) {
-        msg1("RACE", "Could not load that level.");
-        free(text), free(lv);
+    for (int i = first; lv && i < total; i++) {
+        size_t len;
+        char err[160];
+        char *text = read_file(ch[i].path, &len);
+        if (!text || level_parse(text, len, lv, err, sizeof err) < 0) {
+            msg1("CO-OP", "Could not load that chamber.");
+            free(text);
+            break;
+        }
+        round++;
+        net_new_round(n);
+        net_send_level(n, round, i, total, ch[i].id, text, len);
+        free(text);
+        const char *wl[] = { "Sending the chamber to your partner...", lv->name, "Esc = cancel" };
+        int r = lobby_wait(n, want_ready, "CO-OP", wl, 3, 20);
+        if (r != 1) {
+            msg1("CO-OP", r < 0 ? "Your partner disconnected." : "Your partner did not get ready.");
+            break;
+        }
+        net_send_go(n);
+        PlayOpts o = { .lv = lv, .level_id = ch[i].id, .mode = PM_COOP, .net = n, .round = &round,
+                       .index = i, .total = total, .has_next = i + 1 < total };
+        if (play_level(&o) != PR_NEXT)
+            break;
+    }
+    free(lv);
+    net_send_bye(n);
+}
+
+static void host_coop(int first, int port)
+{
+    Chamber *ch;
+    int total = coop_chambers(&ch);
+    char portbuf[8], err[160];
+    if (total == 0) {
+        char m[PATH_CAP + 64];
+        snprintf(m, sizeof m, "No co-op chambers found in %s/coop", levels_dir());
+        msg1("CO-OP", m);
+        free(ch);
         return;
     }
-    if (!ui_prompt("HOST A RACE", "TCP port to listen on:", portbuf, sizeof portbuf)) {
-        free(text), free(lv);
-        return;
+    if (first < 0) { /* from the menu: ask */
+        UiItem *items = calloc((size_t)total, sizeof *items);
+        for (int i = 0; items && i < total; i++) {
+            snprintf(items[i].label, 96, "%2d  %s", i + 1, ch[i].name);
+            Record r;
+            if (rec_get(ch[i].id, &r) && r.best_ticks > 0) {
+                char tb[16];
+                fmt_time(r.best_ticks, tb, sizeof tb);
+                snprintf(items[i].detail, 64, "%s best %s", ch[i].custom ? "custom " : "", tb);
+            } else {
+                snprintf(items[i].detail, 64, "%s", ch[i].custom ? "custom" : "--:--");
+            }
+        }
+        UiList L = { .title = "HOST A CO-OP GAME", .subtitle = "pick the chamber to start with - the next ones follow",
+                     .items = items, .n = total, .footer = "Enter choose   Esc back" };
+        first = items ? ui_list(&L) : -1;
+        free(items);
+        snprintf(portbuf, sizeof portbuf, "%d", NET_DEFAULT_PORT);
+        if (first < 0 || !ui_prompt("HOST A CO-OP GAME", "TCP port to listen on:", portbuf, sizeof portbuf)) {
+            free(ch);
+            return;
+        }
+        port = atoi(portbuf);
     }
-    int port = atoi(portbuf);
+    if (first >= total)
+        first = total - 1;
     int lfd = net_listen(port, err, sizeof err);
     if (lfd < 0) {
-        msg1("RACE", err);
-        free(text), free(lv);
+        msg1("CO-OP", err);
+        free(ch);
         return;
     }
     char addrs[128], l1[160], l2[96];
     net_local_addrs(addrs, sizeof addrs);
     snprintf(l1, sizeof l1, "Your address: %s   port %d", addrs, port);
-    snprintf(l2, sizeof l2, "Level: %s", lv->name);
-    const char *lines[] = { "Waiting for an opponent to join...", l1, l2, "", "Esc = cancel" };
+    snprintf(l2, sizeof l2, "First chamber: %s", ch[first].name);
+    const char *lines[] = { "Waiting for your partner to join...", l1, l2, "", "Esc = cancel" };
     int fd = -1;
     for (int anim = 0; fd < 0; anim++) {
-        lobby_frame("HOST A RACE", lines, 5, anim);
+        lobby_frame("HOST A CO-OP GAME", lines, 5, anim);
         Event ev;
         if (ui_get(&ev, 0) && ev.type == EV_KEY && ev.key == K_ESC)
             break;
@@ -432,85 +507,122 @@ static void host_race(void)
     if (fd >= 0) {
         Net n;
         if (net_start(&n, fd, true) == 0) {
-            net_send_hello(&n);
-            net_send_level(&n, id, text, len);
-            const char *wl[] = { "Opponent connected - sending the level...", "", "Esc = cancel" };
-            int r = lobby_wait(&n, want_ready, "HOST A RACE", wl, 3, 20);
-            if (r == 1) {
-                net_send_go(&n);
-                race(&n, lv);
-            } else {
+            if (greet(&n, "HOST A CO-OP GAME"))
+                host_session(&n, ch, total, first);
+            else
                 net_send_bye(&n);
-                msg1("RACE", r < 0 ? "The opponent disconnected." : "The opponent did not get ready.");
-            }
             net_close(&n);
         }
     }
-    free(text), free(lv);
+    free(ch);
 }
 
-static void join_race(void)
+/* The address typed last is offered again, also the next time the game runs. */
+static void last_host(char *host, size_t hcap, char *port, size_t pcap, bool save)
 {
-    char host[64] = "127.0.0.1", portbuf[8] = "4620", err[160];
-    if (!ui_prompt("JOIN A RACE", "Host address (IP or name):", host, sizeof host))
+    char path[PATH_CAP + 16];
+    snprintf(path, sizeof path, "%s/coop-host", data_dir());
+    if (save) {
+        char line[96];
+        int k = snprintf(line, sizeof line, "%s %s\n", host, port);
+        atomic_write_file(path, line, (size_t)k);
         return;
-    if (!ui_prompt("JOIN A RACE", "Port:", portbuf, sizeof portbuf))
-        return;
+    }
+    size_t len;
+    char *txt = read_file(path, &len), h[64], p[8];
+    if (txt && sscanf(txt, "%63s %7s", h, p) == 2) {
+        snprintf(host, hcap, "%s", h);
+        snprintf(port, pcap, "%s", p);
+    }
+    free(txt);
+}
+
+static void join_coop(const char *addr)
+{
+    char host[64] = "127.0.0.1", portbuf[8], err[160];
+    snprintf(portbuf, sizeof portbuf, "%d", NET_DEFAULT_PORT);
+    if (addr) { /* --join HOST[:PORT] */
+        snprintf(host, sizeof host, "%s", addr);
+        char *colon = strrchr(host, ':');
+        if (colon) {
+            *colon = '\0';
+            snprintf(portbuf, sizeof portbuf, "%s", colon + 1);
+        }
+    } else {
+        last_host(host, sizeof host, portbuf, sizeof portbuf, false);
+        if (!ui_prompt("JOIN A CO-OP GAME", "Host address (IP or name):", host, sizeof host))
+            return;
+        if (!ui_prompt("JOIN A CO-OP GAME", "Port:", portbuf, sizeof portbuf))
+            return;
+    }
     const char *cl[] = { "Connecting...", host };
-    lobby_frame("JOIN A RACE", cl, 2, 0);
+    lobby_frame("JOIN A CO-OP GAME", cl, 2, 0);
     int fd = net_connect(host, atoi(portbuf), 5000, err, sizeof err);
     if (fd < 0) {
-        msg1("JOIN A RACE", err);
+        msg1("JOIN A CO-OP GAME", err);
         return;
     }
     Net n;
     if (net_start(&n, fd, false) < 0) {
-        msg1("JOIN A RACE", "Could not start the network thread.");
+        msg1("JOIN A CO-OP GAME", "Could not start the network thread.");
         return;
     }
-    net_send_hello(&n);
-    const char *wl[] = { "Connected - receiving the level...", "", "Esc = cancel" };
-    int r = lobby_wait(&n, want_level, "JOIN A RACE", wl, 3, 20);
+    if (!addr)
+        last_host(host, sizeof host, portbuf, sizeof portbuf, true);
     Level *lv = malloc(sizeof *lv);
-    if (r == 1 && lv) {
+    bool ok = lv && greet(&n, "JOIN A CO-OP GAME");
+    while (ok) {
+        const char *wl[] = { "Waiting for the host to send the chamber...", "", "Esc = cancel" };
+        int r = lobby_wait(&n, want_level, "JOIN A CO-OP GAME", wl, 3, 30);
+        if (r != 1) {
+            msg1("JOIN A CO-OP GAME", r < 0 ? "The host ended the game." : "Gave up waiting for the host.");
+            break;
+        }
+        char id[64];
         pthread_mutex_lock(&n.mu);
         int pr = level_parse(n.level_text, n.level_len, lv, err, sizeof err);
+        int index = n.level_index, total = n.level_total;
+        uint8_t round = n.level_round;
+        snprintf(id, sizeof id, "%s", n.level_id);
+        n.level_ready = false; /* taken; the next one sets it again */
         pthread_mutex_unlock(&n.mu);
-        if (pr == 0) {
-            net_send_ready(&n);
-            const char *gl[] = { "Level received. Waiting for the host to start...", lv->name, "Esc = cancel" };
-            r = lobby_wait(&n, want_go, "JOIN A RACE", gl, 3, 30);
-            if (r == 1)
-                race(&n, lv);
-        } else {
-            msg1("JOIN A RACE", err);
-            r = 1;
+        if (pr < 0) {
+            msg1("JOIN A CO-OP GAME", err);
+            break;
         }
-    }
-    if (r != 1) {
-        net_send_bye(&n);
-        msg1("JOIN A RACE", r < 0 ? "The host disconnected." : "Gave up waiting for the host.");
+        net_send_ready(&n);
+        const char *gl[] = { "Chamber received. Waiting for the host to start...", lv->name, "Esc = cancel" };
+        r = lobby_wait(&n, want_go, "JOIN A CO-OP GAME", gl, 3, 30);
+        if (r != 1) {
+            msg1("JOIN A CO-OP GAME", r < 0 ? "The host ended the game." : "Gave up waiting for the host.");
+            break;
+        }
+        PlayOpts o = { .lv = lv, .level_id = id, .mode = PM_COOP, .net = &n, .round = &round,
+                       .index = index, .total = total, .has_next = index + 1 < total };
+        if (play_level(&o) != PR_NEXT)
+            break;
     }
     free(lv);
+    net_send_bye(&n);
     net_close(&n);
 }
 
-static void race_menu(void)
+static void coop_menu(void)
 {
     static const UiItem items[] = {
-        { "Host a race", "wait for a friend, choose the level", false },
-        { "Join a race", "connect to a host's IP address", false },
+        { "Host a game", "choose the chamber, wait for your partner", false },
+        { "Join a game", "connect to the host's IP address", false },
     };
-    UiList L = { .title = "NETWORK RACE", .subtitle = "two players, same level, live ghost of your rival (TCP)",
+    UiList L = { .title = "CO-OP ESCAPE", .subtitle = "two players, one way out: shared rifts, cubes, buttons and doors (TCP)",
                  .items = items, .n = 2 };
     for (;;) {
         int s = ui_list(&L);
         if (s < 0)
             return;
         if (s == 0)
-            host_race();
+            host_coop(-1, 0);
         else
-            join_race();
+            join_coop(NULL);
     }
 }
 
@@ -521,7 +633,7 @@ static void main_menu(void)
     static const UiItem items[] = {
         { "Campaign", "the chambers, in order", false },
         { "Custom levels & editor", "build, save, test, share", false },
-        { "Network race", "race a friend over TCP", false },
+        { "Co-op escape", "two players, one way out (TCP)", false },
         { "Replays", "watch recorded runs", false },
         { "Records", "best times", false },
         { "How to play", "controls and rules", false },
@@ -546,7 +658,7 @@ static void main_menu(void)
         switch (s) {
         case 0: campaign_menu(); break;
         case 1: custom_menu(); break;
-        case 2: race_menu(); break;
+        case 2: coop_menu(); break;
         case 3: replays_menu(); break;
         case 4: records_menu(); break;
         case 5: play_help(); break;
@@ -563,7 +675,10 @@ static void usage(const char *argv0)
            "  --no-mouse       disable mouse reporting (mouse look / click to fire)\n"
            "  --truecolor      force 24-bit colour   (default: from $COLORTERM)\n"
            "  --256            force 256-colour output\n"
-           "  --name NAME      player name used for records and races\n"
+           "  --name NAME      player name used for records and co-op\n"
+           "  --host [PORT]    host a co-op game right away (first chamber, port 4620)\n"
+           "  --chamber N      with --host: the chamber to start with\n"
+           "  --join HOST[:PORT]  join a co-op game right away\n"
            "  --levels DIR     campaign level directory (default: <exe dir>/levels)\n"
            "  --play FILE      play a single .lvl file and exit\n"
            "  --replay FILE    watch a .rpl replay and exit\n"
@@ -576,7 +691,8 @@ static void usage(const char *argv0)
 
 int main(int argc, char **argv)
 {
-    const char *play_file = NULL, *replay_file = NULL;
+    const char *play_file = NULL, *replay_file = NULL, *join_addr = NULL;
+    int host_port = 0, host_first = 0;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (!strcmp(a, "--tty"))
@@ -599,6 +715,12 @@ int main(int argc, char **argv)
             play_file = argv[++i];
         else if (!strcmp(a, "--replay") && i + 1 < argc)
             replay_file = argv[++i];
+        else if (!strcmp(a, "--host"))
+            host_port = i + 1 < argc && atoi(argv[i + 1]) > 0 ? atoi(argv[++i]) : NET_DEFAULT_PORT;
+        else if (!strcmp(a, "--chamber") && i + 1 < argc)
+            host_first = atoi(argv[++i]) > 0 ? atoi(argv[i]) - 1 : 0;
+        else if (!strcmp(a, "--join") && i + 1 < argc)
+            join_addr = argv[++i];
         else if (!strcmp(a, "--help") || !strcmp(a, "-h")) {
             usage(argv[0]);
             return 0;
@@ -627,6 +749,10 @@ int main(int argc, char **argv)
         play_path(play_file, id, false);
     } else if (replay_file) {
         watch_replay(replay_file);
+    } else if (host_port) {
+        host_coop(host_first, host_port);
+    } else if (join_addr) {
+        join_coop(join_addr);
     } else {
         main_menu();
     }
