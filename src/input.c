@@ -128,6 +128,20 @@ const char *input_joystick(void)
 
 /* ---- escape sequence decoding ----------------------------------------- */
 
+static int cursor_key(unsigned char fin)
+{
+    switch (fin) {
+    case 'A': return K_UP;
+    case 'B': return K_DOWN;
+    case 'C': return K_RIGHT;
+    case 'D': return K_LEFT;
+    case 'H': return K_HOME;
+    case 'F': return K_END;
+    case 'P': return K_F1;
+    }
+    return 0;
+}
+
 /* b starts with ESC '['.  Returns bytes consumed, or 0 with *more = true. */
 static size_t parse_csi(const unsigned char *b, size_t n, bool *more)
 {
@@ -215,16 +229,9 @@ static size_t parse_csi(const unsigned char *b, size_t n, bool *more)
     int act = has_evt ? (prm[1][1] ? prm[1][1] : 1) : 0;
     if (fin == 'u' && !has_evt && np >= 0)
         act = g_kitty_ok ? 1 : 0; /* CSI u without event type = press - if releases will follow */
-    int key = 0;
+    int key = cursor_key(fin);
     switch (fin) {
-    case 'A': key = K_UP; break;
-    case 'B': key = K_DOWN; break;
-    case 'C': key = K_RIGHT; break;
-    case 'D': key = K_LEFT; break;
-    case 'H': key = K_HOME; break;
-    case 'F': key = K_END; break;
     case 'Z': key = K_BTAB; break;
-    case 'P': key = K_F1; break;
     case 'I': key = K_FOCUS_IN; break;
     case 'O': key = K_FOCUS_OUT; break;
     case 'n': /* status report answer: the terminal has shown a frame */
@@ -303,16 +310,7 @@ static void parse(unsigned char *b, size_t *n, bool final)
                     i++;
                     continue;
                 }
-                int key = 0;
-                switch (b[i + 2]) {
-                case 'A': key = K_UP; break;
-                case 'B': key = K_DOWN; break;
-                case 'C': key = K_RIGHT; break;
-                case 'D': key = K_LEFT; break;
-                case 'H': key = K_HOME; break;
-                case 'F': key = K_END; break;
-                case 'P': key = K_F1; break;
-                }
+                int key = cursor_key(b[i + 2]);
                 if (key)
                     push_key(key);
                 i += 3;
@@ -385,6 +383,17 @@ static int axis_dir(int v)
     return v < -16000 ? -1 : v > 16000 ? 1 : 0;
 }
 
+static void js_direction(int *previous, int d, int negative, int positive)
+{
+    if (d == *previous)
+        return;
+    if (*previous)
+        push_key_act(*previous < 0 ? negative : positive, 3);
+    if (d)
+        push_key_act(d < 0 ? negative : positive, 1);
+    *previous = d;
+}
+
 static void js_read(void)
 {
     struct js_event e;
@@ -412,37 +421,13 @@ static void js_read(void)
                 js_axis[e.number] = v;
             int d = axis_dir(v);
             if (e.number == 0 || e.number == 6) { /* strafe */
-                if (d != js_hdir) {
-                    if (js_hdir)
-                        push_key_act(js_hdir < 0 ? K_STRAFE_L : K_STRAFE_R, 3);
-                    if (d)
-                        push_key_act(d < 0 ? K_STRAFE_L : K_STRAFE_R, 1);
-                    js_hdir = d;
-                }
+                js_direction(&js_hdir, d, K_STRAFE_L, K_STRAFE_R);
             } else if (e.number == 1 || e.number == 7) { /* forward / back (menus: up / down) */
-                if (d != js_vdir) {
-                    if (js_vdir)
-                        push_key_act(js_vdir < 0 ? 'w' : 's', 3);
-                    if (d)
-                        push_key_act(d < 0 ? 'w' : 's', 1);
-                    js_vdir = d;
-                }
+                js_direction(&js_vdir, d, 'w', 's');
             } else if (e.number == 4) { /* right stick vertical: look up / down */
-                if (d != js_ldir) {
-                    if (js_ldir)
-                        push_key_act(js_ldir < 0 ? K_UP : K_DOWN, 3);
-                    if (d)
-                        push_key_act(d < 0 ? K_UP : K_DOWN, 1);
-                    js_ldir = d;
-                }
+                js_direction(&js_ldir, d, K_UP, K_DOWN);
             } else if (e.number == 3) { /* right stick: turn */
-                if (d != js_tdir) {
-                    if (js_tdir)
-                        push_key_act(js_tdir < 0 ? K_LEFT : K_RIGHT, 3);
-                    if (d)
-                        push_key_act(d < 0 ? K_LEFT : K_RIGHT, 1);
-                    js_tdir = d;
-                }
+                js_direction(&js_tdir, d, K_LEFT, K_RIGHT);
             }
         }
     }
