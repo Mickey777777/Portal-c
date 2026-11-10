@@ -531,13 +531,6 @@ static float g_rtt_ms;        /* smoothed round trip, for the log */
 static uint64_t g_last_ack;   /* when the previous answer came */
 static int g_busy_ms, g_busy_bytes; /* time the pipe was working through a backlog, and what it delivered then */
 
-static uint64_t now_ms(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
-}
-
 static int g_ack_fd = -1; /* eventfd: lets the game loop wake up on an ack */
 
 int term_ack_fd(void)
@@ -560,7 +553,7 @@ void term_frame_ack(void) /* called from the input thread */
     int tail = __atomic_load_n(&g_ring_tail, __ATOMIC_SEQ_CST);
     if (tail == __atomic_load_n(&g_ring_head, __ATOMIC_SEQ_CST))
         return;
-    uint64_t now = now_ms();
+    uint64_t now = mono_ms();
     float rtt = (float)(now - g_sent_ring[tail]);
     double x = (double)g_load_ring[tail];
     /* This frame reached the terminal before it was done with the one before
@@ -632,7 +625,7 @@ int term_frame_bytes(void)
 
 bool term_frame_ready(void)
 {
-    uint64_t now = now_ms();
+    uint64_t now = mono_ms();
     int queued = 0; /* bytes still sitting in the kernel's tty output queue */
     if (ioctl(STDOUT_FILENO, TIOCOUTQ, &queued) == 0 && queued > 16384)
         return false;
@@ -712,6 +705,7 @@ void scr_flush(void)
     }
     int cat = -1, cx = -1, cy = -1;
     uint32_t cfg = NOCOL, cbg = NOCOL; /* the two colours the terminal has selected right now */
+    bool rev = false;                  /* ... shown the other way round (reverse video)       */
     uint32_t run_ch = 0;               /* last character written, and how often it repeats */
     int run_n = 0;
     bool rep = g_rep == 1;
@@ -822,7 +816,18 @@ void scr_flush(void)
                 out_num(x + 1);
                 out_raw("H", 1);
             }
+            if (sat == cat && fgc && bgc && fg == cbg && bg == cfg) {
+                /* the same two colours the other way round (a glyph that has no
+                 * inverse, like the quarter blocks): reverse video swaps them in
+                 * 4 bytes where selecting both anew takes about 20 */
+                rev = !rev;
+                out_str(rev ? "\x1b[7m" : "\x1b[27m");
+                cfg = fg;
+                cbg = bg;
+                fgc = bgc = false;
+            }
             if (sat != cat) { /* attribute change: reset and set everything */
+                rev = false;
                 out_str("\x1b[0");
                 if (sat & AT_BOLD)
                     out_str(";1");
@@ -839,12 +844,12 @@ void scr_flush(void)
                 cbg = bg;
             } else if (fgc || bgc) { /* only send what changed */
                 out_str("\x1b[");
-                if (fgc)
-                    out_color(true, fg);
+                if (fgc) /* reversed, what shows as foreground is the terminal's background colour */
+                    out_color(!rev, fg);
                 if (fgc && bgc)
                     out_raw(";", 1);
                 if (bgc)
-                    out_color(false, bg);
+                    out_color(rev, bg);
                 out_raw("m", 1);
                 if (fgc)
                     cfg = fg;
@@ -860,13 +865,15 @@ void scr_flush(void)
         }
     }
     out_run(run_ch, run_n);
+    if (rev)
+        out_str("\x1b[27m");
     if (g_outlen == header)
         g_outlen = 0; /* nothing changed: send nothing */
     g_frame_bytes = (int)g_outlen;
     if (g_outlen) {
         out_str("\x1b[?2026l\x1b[?25l\x1b[5n"); /* end of frame; keep cursor hidden; ask for an ack */
         int head = g_ring_head;
-        g_sent_ms = now_ms();
+        g_sent_ms = mono_ms();
         g_sent_ring[head] = g_sent_ms;
         g_size_ring[head] = (int)g_outlen;
         g_load_ring[head] = __atomic_add_fetch(&g_unacked, (int)g_outlen, __ATOMIC_SEQ_CST);

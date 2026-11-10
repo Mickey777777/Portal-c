@@ -23,7 +23,6 @@
 #define AIR_ACCEL 5.0f
 #define TURN      3.2f
 #define LOOK      1.8f
-#define PITCH_MAX 1.0f
 #define GRAV      11.0f
 #define JUMP_V    4.4f
 #define PAD_V     5.0f
@@ -40,27 +39,41 @@ int game_tile(const Game *g, int x, int y)
     return g->t[y][x];
 }
 
+bool game_blocks_view(const Game *g, int t)
+{
+    int d = tile_door(t);
+    return t == T_WALL || t == T_METAL || t == T_EXIT || (d >= 0 && !g->open[d]);
+}
+
 bool game_solid(const Game *g, int x, int y)
 {
     int t = game_tile(g, x, y);
-    return t == T_WALL || t == T_METAL || t == T_MESH || t == T_EXIT || (t == T_DOOR && !g->doors_open);
+    return t == T_MESH || game_blocks_view(g, t);
 }
 
-static bool stops_shot(const Game *g, int t)
+int game_door_mask(const Game *g)
 {
-    return t == T_WALL || t == T_METAL || t == T_EXIT || (t == T_DOOR && !g->doors_open);
+    int m = 0;
+    for (int c = 0; c < NCHAN; c++)
+        m |= g->open[c] ? 1 << c : 0;
+    return m;
 }
 
 /* ---- rift geometry ------------------------------------------------------ */
 
-bool game_linked(const Game *g)
+bool game_linked(const Game *g, int k)
 {
-    return g->p[0].on && g->p[1].on;
+    return g->p[k].on && g->p[k ^ 1].on;
+}
+
+bool game_any_link(const Game *g)
+{
+    return game_linked(g, 0) || game_linked(g, 2);
 }
 
 int game_portal_face(const Game *g, int x, int y, int nx, int ny)
 {
-    for (int k = 0; k < 2; k++) {
+    for (int k = 0; k < MAX_PORTALS; k++) {
         const Portal *p = &g->p[k];
         if (p->on && p->x == x && p->y == y && p->nx == nx && p->ny == ny)
             return k;
@@ -77,7 +90,7 @@ void game_face_center(const Portal *p, float *cx, float *cy)
 /* rotation that maps "into rift `from`" (-n_from) onto "out of the other" (+n_to) */
 static void portal_rot(const Game *g, int from, float *c, float *s)
 {
-    const Portal *a = &g->p[from], *b = &g->p[1 - from];
+    const Portal *a = &g->p[from], *b = &g->p[from ^ 1];
     float ax = (float)-a->nx, ay = (float)-a->ny;
     *c = ax * (float)b->nx + ay * (float)b->ny;
     *s = ax * (float)b->ny - ay * (float)b->nx;
@@ -95,7 +108,7 @@ void game_portal_xform(const Game *g, int from, float *x, float *y, float *dx, f
     float c, s, ax, ay, bx, by;
     portal_rot(g, from, &c, &s);
     game_face_center(&g->p[from], &ax, &ay);
-    game_face_center(&g->p[1 - from], &bx, &by);
+    game_face_center(&g->p[from ^ 1], &bx, &by);
     float rx = *x - ax, ry = *y - ay;
     *x = bx + c * rx - s * ry;
     *y = by + s * rx + c * ry;
@@ -110,11 +123,9 @@ void game_portal_xform(const Game *g, int from, float *x, float *y, float *dx, f
  * the face it is standing in front of opens it? */
 static bool portal_passable(const Game *g, int cx, int cy, float x, float y, float r)
 {
-    if (!game_linked(g))
-        return false;
-    for (int k = 0; k < 2; k++) {
+    for (int k = 0; k < MAX_PORTALS; k++) {
         const Portal *p = &g->p[k];
-        if (p->x != cx || p->y != cy)
+        if (!game_linked(g, k) || p->x != cx || p->y != cy)
             continue;
         float fx, fy;
         game_face_center(p, &fx, &fy);
@@ -162,6 +173,10 @@ static bool circle_hits(const Game *g, float x, float y, float r, int self_cube,
 
 static void win(Game *g)
 {
+    if (g->coop) { /* the chamber is only cleared once both players stand here */
+        g->at_exit = true;
+        return;
+    }
     if (!g->won) {
         g->won = true;
         g->win_tick = g->tick;
@@ -173,13 +188,13 @@ static void win(Game *g)
 static bool try_teleport(Game *g)
 {
     int cx = (int)floorf(g->px), cy = (int)floorf(g->py);
-    if (!game_linked(g) || !game_solid(g, cx, cy))
+    if (!game_solid(g, cx, cy))
         return false;
     int best = -1;
     float best_s = -1e9f;
-    for (int k = 0; k < 2; k++) {
+    for (int k = 0; k < MAX_PORTALS; k++) {
         const Portal *p = &g->p[k];
-        if (p->x != cx || p->y != cy)
+        if (!game_linked(g, k) || p->x != cx || p->y != cy)
             continue;
         float fx, fy;
         game_face_center(p, &fx, &fy);
@@ -202,9 +217,9 @@ static bool try_teleport(Game *g)
 /* Pull the player towards the middle of a rift it is brushing against. */
 static void portal_magnet(Game *g, int cx, int cy)
 {
-    for (int k = 0; k < 2 && game_linked(g); k++) {
+    for (int k = 0; k < MAX_PORTALS; k++) {
         const Portal *p = &g->p[k];
-        if (p->x != cx || p->y != cy)
+        if (!game_linked(g, k) || p->x != cx || p->y != cy)
             continue;
         float fx, fy;
         game_face_center(p, &fx, &fy);
@@ -307,6 +322,9 @@ bool game_button_down(const Game *g, int x, int y)
 {
     if (!g->dead && g->pz < 0.05f && (int)floorf(g->px) == x && (int)floorf(g->py) == y)
         return true;
+    const Peer *q = &g->peer;
+    if (q->on && !q->dead && q->z < 0.05f && (int)floorf(q->x) == x && (int)floorf(q->y) == y)
+        return true;
     for (int i = 0; i < g->ncube; i++) {
         const Cube *c = &g->cube[i];
         if (c->alive && !c->held && c->z < 0.05f && (int)floorf(c->x) == x && (int)floorf(c->y) == y)
@@ -315,34 +333,43 @@ bool game_button_down(const Game *g, int x, int y)
     return false;
 }
 
-static bool overlaps_door(const Game *g, float x, float y, float r)
+static bool overlaps_door(const Game *g, int ch, float x, float y, float r)
 {
     int x0 = (int)floorf(x - r), x1 = (int)floorf(x + r);
     int y0 = (int)floorf(y - r), y1 = (int)floorf(y + r);
     for (int cy = y0; cy <= y1; cy++)
         for (int cx = x0; cx <= x1; cx++)
-            if (game_tile(g, cx, cy) == T_DOOR)
+            if (tile_door(game_tile(g, cx, cy)) == ch)
                 return true;
     return false;
 }
 
+/* The doors of a colour are open while every button of that colour is down. */
 static void update_doors(Game *g)
 {
-    int down = 0;
-    for (int k = 0; k < g->nbtn; k++)
-        if (game_button_down(g, g->btn_x[k], g->btn_y[k]))
-            down++;
-    bool open = g->nbtn > 0 && down == g->nbtn;
-    if (!open && g->doors_open) { /* never close a door on something */
-        if (overlaps_door(g, g->px, g->py, PLAYER_R))
-            open = true;
-        for (int i = 0; i < g->ncube && !open; i++)
-            if (g->cube[i].alive && !g->cube[i].held && overlaps_door(g, g->cube[i].x, g->cube[i].y, CUBE_R))
+    for (int ch = 0; ch < NCHAN; ch++) {
+        int n = 0, down = 0;
+        for (int k = 0; k < g->nbtn; k++) {
+            if (g->btn_ch[k] != ch)
+                continue;
+            n++;
+            if (game_button_down(g, g->btn_x[k], g->btn_y[k]))
+                down++;
+        }
+        bool open = n > 0 && down == n;
+        if (!open && g->open[ch]) { /* never close a door on something */
+            if (overlaps_door(g, ch, g->px, g->py, PLAYER_R))
                 open = true;
-    }
-    if (open != g->doors_open) {
-        g->doors_open = open;
-        g->fx |= FX_DOOR;
+            if (g->peer.on && !g->peer.dead && overlaps_door(g, ch, g->peer.x, g->peer.y, PLAYER_R))
+                open = true;
+            for (int i = 0; i < g->ncube && !open; i++)
+                if (g->cube[i].alive && !g->cube[i].held && overlaps_door(g, ch, g->cube[i].x, g->cube[i].y, CUBE_R))
+                    open = true;
+        }
+        if (open != g->open[ch]) {
+            g->open[ch] = open;
+            g->fx |= FX_DOOR;
+        }
     }
 }
 
@@ -378,7 +405,7 @@ static void use_action(Game *g)
     float fx = cosf(g->yaw), fy = sinf(g->yaw);
     for (int i = 0; i < g->ncube; i++) {
         const Cube *c = &g->cube[i];
-        if (!c->alive)
+        if (!c->alive || c->held) /* held: the partner has it */
             continue;
         float dx = c->x - g->px, dy = c->y - g->py, d = sqrtf(dx * dx + dy * dy);
         if (d < best_d && (d < 0.5f || (dx * fx + dy * fy) / d > 0.55f)) {
@@ -389,6 +416,8 @@ static void use_action(Game *g)
     if (best >= 0) {
         g->held = best;
         g->cube[best].held = true;
+        g->cube[best].remote = false; /* ours to move from now on */
+        g->cube[best].ver++;
         g->fx |= FX_PICK;
     }
 }
@@ -408,6 +437,8 @@ static void update_cubes(Game *g)
 {
     for (int i = 0; i < g->ncube; i++) {
         Cube *c = &g->cube[i];
+        if (c->remote)
+            continue; /* the partner simulates it and tells us where it is */
         if (!c->alive) {
             if (c->respawn > 0 && --c->respawn == 0) {
                 c->x = (float)c->sx + 0.5f;
@@ -416,7 +447,9 @@ static void update_cubes(Game *g)
                 c->vz = 0;
                 c->alive = true;
                 float dx = c->x - g->px, dy = c->y - g->py;
-                if (circle_hits(g, c->x, c->y, CUBE_R, i, false, NULL, NULL) || dx * dx + dy * dy < 0.25f) {
+                float qx = c->x - g->peer.x, qy = c->y - g->peer.y;
+                if (circle_hits(g, c->x, c->y, CUBE_R, i, false, NULL, NULL) || dx * dx + dy * dy < 0.25f ||
+                    (g->peer.on && qx * qx + qy * qy < 0.25f)) {
                     c->alive = false;
                     c->respawn = 20;
                 }
@@ -483,7 +516,7 @@ bool game_trace_shot(const Game *g, float ox, float oy, float oz, float yaw, flo
             if (t > tv)
                 break;
             tile = game_tile(g, cx, cy);
-            if (stops_shot(g, tile)) {
+            if (game_blocks_view(g, tile)) {
                 hit = true;
                 break;
             }
@@ -505,9 +538,9 @@ bool game_trace_shot(const Game *g, float ox, float oy, float oz, float yaw, flo
         *iy = py;
         *iz = pz;
         int k = game_portal_face(g, cx, cy, fnx, fny);
-        if (k >= 0 && game_linked(g)) { /* shots fly through rifts too */
+        if (k >= 0 && game_linked(g, k)) { /* shots fly through rifts too */
             game_portal_xform(g, k, &px, &py, &dx, &dy);
-            const Portal *o = &g->p[1 - k];
+            const Portal *o = &g->p[k ^ 1];
             ox = px + (float)o->nx * 0.001f;
             oy = py + (float)o->ny * 0.001f;
             oz = pz;
@@ -524,9 +557,11 @@ static void fire(Game *g, int which)
     int hx, hy, nx, ny;
     float ix, iy, iz;
     bool ok = game_trace_shot(g, g->px, g->py, g->pz + EYE_H, g->yaw, g->pitch, &hx, &hy, &nx, &ny, &ix, &iy, &iz);
-    const Portal *o = &g->p[1 - which];
-    if (ok && o->on && o->x == hx && o->y == hy && o->nx == nx && o->ny == ny)
-        ok = false;
+    for (int k = 0; ok && k < MAX_PORTALS; k++) { /* one rift per face, whoever it belongs to */
+        const Portal *o = &g->p[k];
+        if (k != which && o->on && o->x == hx && o->y == hy && o->nx == nx && o->ny == ny)
+            ok = false;
+    }
     g->shots++;
     g->shot_x = ix;
     g->shot_y = iy;
@@ -551,10 +586,11 @@ static float face_yaw(int face)
 
 static void respawn(Game *g)
 {
-    g->px = (float)g->lv.sx + 0.5f;
-    g->py = (float)g->lv.sy + 0.5f;
+    bool second = g->who == 1 && g->lv.two;
+    g->px = (float)(second ? g->lv.tx : g->lv.sx) + 0.5f;
+    g->py = (float)(second ? g->lv.ty : g->lv.sy) + 0.5f;
     g->pz = g->vx = g->vy = g->vz = 0;
-    g->yaw = face_yaw(g->lv.sface);
+    g->yaw = face_yaw(second ? g->lv.tface : g->lv.sface);
     g->pitch = 0;
     g->ground = true;
     g->jump_buf = 0;
@@ -573,10 +609,19 @@ static void die(Game *g)
 
 void game_init(Game *g, const Level *lv)
 {
+    game_init_coop(g, lv, -1);
+}
+
+/* who: -1 = alone, 0 / 1 = first / second player of a co-op game.  The first
+ * player moves the cubes until the other one grabs them. */
+void game_init_coop(Game *g, const Level *lv, int who)
+{
     memset(g, 0, sizeof *g);
     g->lv = *lv;
     memcpy(g->t, lv->t, sizeof g->t);
     g->held = -1;
+    g->coop = who >= 0;
+    g->who = who > 0 ? 1 : 0;
     respawn(g);
     for (int i = 0; i < lv->ncube && i < MAX_CUBES; i++) {
         Cube *c = &g->cube[g->ncube++];
@@ -585,14 +630,16 @@ void game_init(Game *g, const Level *lv)
         c->x = (float)c->sx + 0.5f;
         c->y = (float)c->sy + 0.5f;
         c->alive = true;
+        c->remote = g->who == 1;
     }
     for (int y = 0; y < lv->h; y++)
         for (int x = 0; x < lv->w; x++) {
             if (lv->t[y][x] == T_COIN)
                 g->coins_total++;
-            if (lv->t[y][x] == T_BUTTON && g->nbtn < MAX_BUTTONS) {
+            if (tile_button(lv->t[y][x]) >= 0 && g->nbtn < MAX_BUTTONS) {
                 g->btn_x[g->nbtn] = x;
                 g->btn_y[g->nbtn] = y;
+                g->btn_ch[g->nbtn] = tile_button(lv->t[y][x]);
                 g->nbtn++;
             }
         }
@@ -606,14 +653,36 @@ static void pad_dir(int t, float *dx, float *dy)
     *dy = t == T_PAD_S ? 1.0f : t == T_PAD_N ? -1.0f : 0.0f;
 }
 
+void game_finish(Game *g, uint32_t ticks)
+{
+    if (!g->won) {
+        g->won = true;
+        g->win_tick = ticks ? ticks : g->tick;
+        g->fx |= FX_WIN;
+    }
+}
+
+bool game_take_coin(Game *g, int x, int y)
+{
+    if (x < 0 || y < 0 || x >= g->lv.w || y >= g->lv.h || g->t[y][x] != T_COIN)
+        return false;
+    g->t[y][x] = T_EMPTY;
+    g->coins++;
+    return true;
+}
+
 void game_tick(Game *g, const TickInput *in)
 {
     g->fx = 0;
     g->tick++;
     if (g->shot_life > 0)
         g->shot_life--;
+    for (int k = 0; k < 2; k++)
+        if (g->ping[k].life > 0)
+            g->ping[k].life--;
     if (g->won)
         return;
+    g->at_exit = false;
 
     if (g->dead > 0) {
         if (--g->dead == 0)
@@ -647,6 +716,13 @@ void game_tick(Game *g, const TickInput *in)
         use_action(g);
     if (in->btn & IN_CLEAR)
         g->p[0].on = g->p[1].on = false;
+    if (in->btn & IN_PING) { /* mark the spot you are looking at for your partner */
+        int hx, hy, nx, ny;
+        Ping *q = &g->ping[0];
+        game_trace_shot(g, g->px, g->py, g->pz + EYE_H, g->yaw, g->pitch, &hx, &hy, &nx, &ny, &q->x, &q->y, &q->z);
+        q->life = PING_LIFE;
+        g->fx |= FX_PING;
+    }
     if (in->btn & IN_JUMP)
         g->jump_buf = 8;
 
@@ -733,10 +809,13 @@ void game_tick(Game *g, const TickInput *in)
         if (dx * dx + dy * dy < 0.2f) {
             g->t[cy][cx] = T_EMPTY;
             g->coins++;
+            g->coin_x = cx;
+            g->coin_y = cy;
             g->fx |= FX_COIN;
         }
     }
-    /* touching an exit door from any side */
+    /* touching an exit door from any side (co-op: waiting next to it is enough) */
+    float reach = PLAYER_R + (g->coop ? 0.30f : 0.04f);
     for (int oy = -1; oy <= 1; oy++)
         for (int ox = -1; ox <= 1; ox++) {
             if (game_tile(g, cx + ox, cy + oy) != T_EXIT)
@@ -744,9 +823,13 @@ void game_tick(Game *g, const TickInput *in)
             float nx = fmaxf((float)(cx + ox), fminf(g->px, (float)(cx + ox + 1)));
             float ny = fmaxf((float)(cy + oy), fminf(g->py, (float)(cy + oy + 1)));
             float dx = g->px - nx, dy = g->py - ny;
-            if (dx * dx + dy * dy < (PLAYER_R + 0.04f) * (PLAYER_R + 0.04f))
+            if (dx * dx + dy * dy < reach * reach)
                 win(g);
         }
+    if (g->dead)
+        g->at_exit = false;
+    if (g->coop && g->at_exit && g->peer.on && g->peer.at_exit && !g->peer.dead)
+        game_finish(g, 0);
 
     update_cubes(g);
     update_doors(g);

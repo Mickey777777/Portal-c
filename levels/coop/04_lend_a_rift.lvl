@@ -1,0 +1,15 @@
+name: Lend a Rift
+hint: Up in the corridor: look down through each grate and fire a rift into both rooms. Down in the room: walk through your partner's rifts, then hold the button to let them out.
+par: 50
+face: S
+face2: N
+map:
+XXXXXXXXXXXXXXXXXXXXX
+X.........S.........X
+X...................X
+XXX:XXXXXXXXXXXXX:XDX
+X.....XXXXXXXXX.....X
+X..T..XXXXXXXXX.._..X
+X.....XXXXXXXXX.....E
+X.....XXXXXXXXX.....X
+XX###XXXXXXXXXXX###XX

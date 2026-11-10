@@ -12,11 +12,19 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
+#include <time.h>
 
 #define APP_NAME    "Portal-c"
 #define APP_VERSION "1.0"
 #define PATH_CAP    512
 #define TICK_HZ     60
+
+static inline uint64_t mono_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
 
 /* util.c */
 const char *data_dir(void);     /* ~/.portal-c (created on demand)       */

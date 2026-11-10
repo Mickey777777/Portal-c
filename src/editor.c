@@ -16,7 +16,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
-enum { B_PAD = 100, B_START, B_CUBE };
+enum { B_PAD = 100, B_START, B_CUBE, B_START2 };
 
 typedef struct {
     int tile;
@@ -26,10 +26,14 @@ typedef struct {
 static const Brush BRUSHES[] = {
     { T_WALL, "Wall" },   { T_METAL, "Metal" }, { T_MESH, "Grate" }, { T_ACID, "Acid" },
     { T_EXIT, "Exit" },   { T_BUTTON, "Button" }, { T_DOOR, "Door" }, { B_PAD, "Pad" },
-    { T_COIN, "Coin" },   { B_START, "Start" }, { B_CUBE, "Cube" },  { T_EMPTY, "Erase" },
+    { T_COIN, "Coin" },   { B_START, "Start" }, { B_CUBE, "Cube" },
+    /* co-op: more door colours and a start for the second player (keys = their map characters) */
+    { T_BUTTON2, "CyanBtn" }, { T_DOOR2, "CyanDoor" }, { T_BUTTON3, "YelBtn" }, { T_DOOR3, "YelDoor" },
+    { B_START2, "Start2" },
+    { T_EMPTY, "Erase" }, /* stays last */
 };
 #define NBRUSH ((int)(sizeof BRUSHES / sizeof *BRUSHES))
-static const char BRUSH_KEYS[NBRUSH + 1] = "1234567890-=";
+static const char BRUSH_KEYS[NBRUSH + 1] = "1234567890-cCyYT=";
 static const uint32_t ARROW_U[4] = { 0x2192, 0x2193, 0x2190, 0x2191 }; /* E S W N */
 static const char ARROW_A[4] = { '>', 'v', '<', '^' };
 static const int PAD_OF_FACE[4] = { T_PAD_E, T_PAD_S, T_PAD_W, T_PAD_N };
@@ -41,7 +45,7 @@ static int face_of_pad(int t)
 
 static bool is_solid(int t)
 {
-    return t == T_WALL || t == T_METAL || t == T_MESH || t == T_DOOR || t == T_EXIT;
+    return t == T_WALL || t == T_METAL || t == T_MESH || tile_door(t) >= 0 || t == T_EXIT;
 }
 
 static int cube_at(const Level *lv, int x, int y)
@@ -65,6 +69,8 @@ static bool paint(Level *lv, int x, int y, int brush, int pad_face)
         return false;
     int tile = BRUSHES[brush].tile, ci = cube_at(lv, x, y);
     if (tile == B_START) {
+        if (lv->two && x == lv->tx && y == lv->ty)
+            lv->two = false;
         if (ci >= 0)
             remove_cube(lv, ci);
         if (is_solid(lv->t[y][x]))
@@ -73,8 +79,25 @@ static bool paint(Level *lv, int x, int y, int brush, int pad_face)
         lv->sy = y;
         return true;
     }
+    if (tile == B_START2) { /* a second start makes it a co-op chamber; painting it again takes it away */
+        if (x == lv->sx && y == lv->sy)
+            return false;
+        if (lv->two && x == lv->tx && y == lv->ty) {
+            lv->two = false;
+            return true;
+        }
+        if (ci >= 0)
+            remove_cube(lv, ci);
+        if (is_solid(lv->t[y][x]))
+            lv->t[y][x] = T_EMPTY;
+        lv->two = true;
+        lv->tx = x;
+        lv->ty = y;
+        return true;
+    }
     if (tile == B_CUBE) {
-        if (ci >= 0 || (x == lv->sx && y == lv->sy) || lv->ncube >= MAX_CUBES)
+        if (ci >= 0 || (x == lv->sx && y == lv->sy) || (lv->two && x == lv->tx && y == lv->ty) ||
+            lv->ncube >= MAX_CUBES)
             return false;
         if (is_solid(lv->t[y][x]))
             lv->t[y][x] = T_EMPTY;
@@ -87,6 +110,11 @@ static bool paint(Level *lv, int x, int y, int brush, int pad_face)
         tile = PAD_OF_FACE[pad_face & 3];
     if (ci >= 0 && (is_solid(tile) || tile == T_EMPTY))
         remove_cube(lv, ci);
+    if (lv->two && x == lv->tx && y == lv->ty && (is_solid(tile) || tile == T_EMPTY)) {
+        lv->two = false;
+        if (lv->t[y][x] == tile)
+            return true;
+    }
     if (lv->t[y][x] == tile)
         return ci >= 0;
     lv->t[y][x] = (uint8_t)tile;
@@ -105,6 +133,8 @@ static void resize(Level *lv, int w, int h)
         lv->sx = w - 2;
     if (lv->sy >= h)
         lv->sy = h - 2;
+    if (lv->two && (lv->tx >= w || lv->ty >= h))
+        lv->two = false;
     for (int i = lv->ncube - 1; i >= 0; i--)
         if (lv->cx[i] >= w || lv->cy[i] >= h)
             remove_cube(lv, i);
@@ -151,8 +181,10 @@ static void validate(const Level *lv, char *msg, size_t cap)
     msg[0] = '\0';
     if (!exit)
         snprintf(msg, cap, "warning: no exit door (E)");
-    else if (is_solid(lv->t[lv->sy][lv->sx]))
-        snprintf(msg, cap, "warning: the start is inside a wall");
+    else if (is_solid(lv->t[lv->sy][lv->sx]) || (lv->two && is_solid(lv->t[lv->ty][lv->tx])))
+        snprintf(msg, cap, "warning: a start is inside a wall");
+    else if (lv->two)
+        snprintf(msg, cap, "(co-op chamber: listed under Co-op escape > Host a game)");
 }
 
 /* one map cell = two terminal columns */
@@ -169,6 +201,10 @@ static void draw_cell(const Level *lv, int x, int y, int sx, int sy)
     case T_EXIT: bg = 35; fg = 16; at = AT_BOLD; a = 'E'; b = 'X'; break;
     case T_BUTTON: fg = 196; at = AT_BOLD; a = '('; b = ')'; break;
     case T_DOOR: bg = 130; fg = 214; a = b = '|'; break;
+    case T_BUTTON2: fg = 45; at = AT_BOLD; a = '('; b = ')'; break;
+    case T_DOOR2: bg = 31; fg = 51; a = b = '|'; break;
+    case T_BUTTON3: fg = 226; at = AT_BOLD; a = '('; b = ')'; break;
+    case T_DOOR3: bg = 142; fg = 226; a = b = '|'; break;
     case T_COIN: fg = C_GOLD; at = AT_BOLD; a = b = '*'; break;
     case T_PAD_N: case T_PAD_E: case T_PAD_S: case T_PAD_W: {
         int f = face_of_pad(t);
@@ -190,6 +226,11 @@ static void draw_cell(const Level *lv, int x, int y, int sx, int sy)
         a = glyph(0x25CF, '@');
         b = glyph(ARROW_U[lv->sface & 3], (uint32_t)ARROW_A[lv->sface & 3]);
         fg = 231;
+        at = AT_BOLD;
+    } else if (lv->two && x == lv->tx && y == lv->ty) { /* the second player, in its colour */
+        a = glyph(0x25CF, '2');
+        b = glyph(ARROW_U[lv->tface & 3], (uint32_t)ARROW_A[lv->tface & 3]);
+        fg = 177;
         at = AT_BOLD;
     }
     scr_put(sx, sy, a, fg, bg, at);
@@ -320,24 +361,24 @@ void editor_run(const char *path_in)
             if (cx == lv->sx && cy == lv->sy) {
                 lv->sface = (lv->sface + 1) & 3;
                 dirty = true;
+            } else if (lv->two && cx == lv->tx && cy == lv->ty) {
+                lv->tface = (lv->tface + 1) & 3;
+                dirty = true;
             } else if (t >= T_PAD_N && t <= T_PAD_W) {
                 lv->t[cy][cx] = (uint8_t)PAD_OF_FACE[(face_of_pad(t) + 1) & 3];
                 dirty = true;
             } else {
                 pad_face = (pad_face + 1) & 3;
             }
-        } else if (k == 'n') {
-            char buf[64];
-            snprintf(buf, sizeof buf, "%s", lv->name);
-            if (ui_prompt("LEVEL NAME", "Name shown in menus and the HUD:", buf, sizeof buf)) {
-                snprintf(lv->name, sizeof lv->name, "%s", buf);
-                dirty = true;
-            }
-        } else if (k == 'i') {
-            char buf[192];
-            snprintf(buf, sizeof buf, "%s", lv->hint);
-            if (ui_prompt("HINT", "One line of advice for the player:", buf, sizeof buf)) {
-                snprintf(lv->hint, sizeof lv->hint, "%s", buf);
+        } else if (k == 'n' || k == 'i') {
+            bool name = k == 'n';
+            char buf[sizeof lv->hint];
+            char *value = name ? lv->name : lv->hint;
+            size_t cap = name ? sizeof lv->name : sizeof lv->hint;
+            snprintf(buf, cap, "%s", value);
+            if (ui_prompt(name ? "LEVEL NAME" : "HINT",
+                          name ? "Name shown in menus and the HUD:" : "One line of advice for the player:", buf, cap)) {
+                snprintf(value, cap, "%s", buf);
                 dirty = true;
             }
         } else if (k == 'p') {

@@ -12,37 +12,49 @@
  * halved to a steady 30 - an even rhythm looks smoother than frames arriving
  * whenever there is room.  Every frame that is sent is complete and exact.
  *
+ * Co-op (PM_COOP): the same loop, plus the partner.  Once per iteration the
+ * newest snapshot and the events that arrived are taken from the network
+ * thread; every tick the partner's figure, rifts and cubes are moved towards
+ * that snapshot (coop.c), and every other tick our own snapshot goes out.
+ * The chamber never pauses - a menu only stops your own input.
+ *
  * System calls: timerfd_create, timerfd_settime, poll, read, close,
- *               clock_gettime (+ write via term.c)
+ *               clock_gettime, open, flock, ftruncate (+ write via term.c)
  */
 #include "play.h"
+#include "coop.h"
 #include "level.h"
+#include "look.h"
 #include "records.h"
 #include "ui.h"
 #include "view.h"
 
+#include <fcntl.h>
 #include <math.h>
 #include <poll.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
 
-typedef struct {
-    bool connected, has_pos, pdead, finished, quit;
-    float px, py, pz, yaw;
-    uint32_t ticks;
+typedef struct { /* what the HUD and the overlays show about a co-op game */
     char name[24];
-} PeerSnap;
+    bool host, lost;
+    int rtt_ms;
+} CoopHud;
 
-enum { ST_COUNT, ST_PLAY, ST_WON, ST_RACE_WAIT, ST_RACE_DONE };
+enum { ST_COUNT, ST_PLAY, ST_WON };
+
+#define LINK_TIMEOUT_MS 8000 /* silence for this long: the partner is gone */
 
 /* picture settings of terminal mode */
 static bool g_qauto = true; /* adapt detail and frame rate to the link          */
 static int g_div = 1;       /* a frame every g_div ticks: 1 = 60 fps, 2 = 30 fps */
-static int g_mouse_mode;    /* 0 = look by moving the mouse, 1 = joystick       */
+static Look g_look = { .mode = LOOK_MOVE, .sens = LOOK_SENS_DEF }; /* mouse look (look.c) */
 
 /*
  * What to give up when the terminal cannot display 60 full frames a second,
@@ -66,14 +78,16 @@ static uint64_t g_ban_until[NLOAD], g_ban_for[NLOAD]; /* levels that just proved
 static float g_peak;       /* most bytes per second this level needed lately */
 static int g_good_secs;
 
-static void set_load(int level) /* -1: leave the fixed settings chosen with V alone */
+static void set_load(int level) /* -1: leave the fixed settings of PORTAL_C_QUALITY alone */
 {
     if (level < 0) {
         g_div = 1;
         g_view_motion = false;
+        g_view_still = false;
         return;
     }
     g_load = level;
+    g_view_still = level > 0; /* a link that is the limit: the view and the caster stop bobbing as you walk */
     g_div = LOAD[level].div;
     g_view_detail = LOAD[level].detail;
     g_view_motion = LOAD[level].motion;
@@ -87,10 +101,28 @@ static FILE *perf_log(void)
     static FILE *lg;
     static bool tried;
     if (!tried) {
-        char path[PATH_CAP + 16];
+        /* Two games may run under one account - both players of a co-op game on
+         * the same machine.  The log is held with a lock: the first game writes
+         * perf.log, the next one perf-2.log, instead of both into one file. */
+        const char *env = getenv("PORTAL_C_LOG");
         tried = true;
-        snprintf(path, sizeof path, "%s/perf.log", data_dir());
-        lg = fopen(getenv("PORTAL_C_LOG") ? getenv("PORTAL_C_LOG") : path, "w");
+        for (int k = 1; k <= 4 && !lg; k++) {
+            char path[PATH_CAP + 24];
+            if (env)
+                snprintf(path, sizeof path, "%s", env);
+            else if (k == 1)
+                snprintf(path, sizeof path, "%s/perf.log", data_dir());
+            else
+                snprintf(path, sizeof path, "%s/perf-%d.log", data_dir(), k);
+            int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+            if (fd < 0)
+                break;
+            if (flock(fd, LOCK_EX | LOCK_NB) < 0 || ftruncate(fd, 0) < 0 || !(lg = fdopen(fd, "w"))) {
+                close(fd);
+                if (env)
+                    break;
+            }
+        }
         if (lg)
             fprintf(lg, "# %s  terminal %dx%d  TERM=%s\n# fps/target  bytes-per-s  capacity-per-s  round-trip-ms  window  level\n",
                     APP_NAME " " APP_VERSION, scr_w, scr_h, getenv("TERM") ? getenv("TERM") : "?");
@@ -176,7 +208,24 @@ static void adapt_picture(int fps, int bytes, uint64_t now, bool adapt)
 static int g_hud_fps;
 static bool g_told_keys;
 
-static void draw_hud(const Game *g, const PlayOpts *o, const PeerSnap *ps, int speed)
+static void hud_hint(const Game *g, int room)
+{
+    const char *hint = g->lv.hint[0] ? g->lv.hint : "Find the green exit door.";
+    int len = utf8_len(hint);
+    if (room < 4)
+        return;
+    if (len <= room) {
+        scr_text(1, scr_h - 1, hint, C_DIM, C_PANEL, 0);
+    } else {
+        int span = len + 8, off = (int)((g->tick / 8) % (uint32_t)span);
+        for (int i = 0; i < room; i++) {
+            int k = (off + i) % span;
+            scr_put(1 + i, scr_h - 1, k < len ? (uint32_t)(unsigned char)hint[k] : ' ', C_DIM, C_PANEL, 0);
+        }
+    }
+}
+
+static void draw_hud(const Game *g, const PlayOpts *o, const CoopHud *ch, int speed)
 {
     scr_fill(0, 0, scr_w, 1, ' ', C_TEXT, C_PANEL);
     int x = 0;
@@ -191,8 +240,9 @@ static void draw_hud(const Game *g, const PlayOpts *o, const PeerSnap *ps, int s
         char q[4] = { 'Q', (char)('1' + g_view_detail), 0, 0 };
         snprintf(perf, sizeof perf, "%s%s %dfps  ", g_view_hd ? "HD" : q, g_qauto ? "" : "!", g_hud_fps);
     }
-    snprintf(line, sizeof line, "%s%s  deaths %d  shots %d  coins %d/%d", perf, tbuf, g->deaths, g->shots, g->coins,
-             g->coins_total);
+    /* co-op: the two of you share the count */
+    snprintf(line, sizeof line, "%s%s  deaths %d  shots %d  coins %d/%d", perf, tbuf, g->deaths + (ch ? g->peer.deaths : 0),
+             g->shots + (ch ? g->peer.shots : 0), g->coins, g->coins_total);
     scr_text(scr_w - utf8_len(line) - 9, 0, line, C_TEXT, C_PANEL, 0);
     scr_text(scr_w - 8, 0, " Z ", 231, g->p[0].on ? C_BLUE : 240, AT_BOLD);
     scr_text(scr_w - 4, 0, " X ", 231, g->p[1].on ? C_ORANGE : 240, AT_BOLD);
@@ -202,28 +252,18 @@ static void draw_hud(const Game *g, const PlayOpts *o, const PeerSnap *ps, int s
         snprintf(line, sizeof line, " REPLAY  %s  x%d   Space pause   +/- speed   R restart   Esc exit",
                  o->replay->hdr->player, speed);
         scr_text(0, scr_h - 1, line, C_GOLD, C_PANEL, AT_BOLD);
-    } else if (o->mode == PM_RACE && ps) {
-        char pt[16];
-        const char *st = !ps->connected ? "left the race" : ps->finished ? "FINISHED" : ps->pdead ? "dissolved" : "racing";
-        if (ps->finished) {
-            fmt_time(ps->ticks, pt, sizeof pt);
-            snprintf(line, sizeof line, " VS %s: %s in %s", ps->name, st, pt);
-        } else {
-            snprintf(line, sizeof line, " VS %s: %s", ps->name, st);
-        }
-        scr_text(0, scr_h - 1, line, 177, C_PANEL, AT_BOLD);
+    } else if (ch) { /* the hint on the left, your partner on the right */
+        const char *what = ch->lost ? "connection lost" : !g->peer.on ? "connecting..." : g->peer.dead ? "dissolved"
+                           : g->peer.at_exit ? "waiting at the exit" : "in the chamber";
+        char ms[16] = "";
+        if (ch->rtt_ms >= 0 && !ch->lost)
+            snprintf(ms, sizeof ms, "  %d ms", ch->rtt_ms);
+        snprintf(line, sizeof line, " %d/%d  with %s: %s%s ", o->index + 1, o->total, ch->name, what, ms);
+        int w = utf8_len(line);
+        scr_text(scr_w - w, scr_h - 1, line, ch->lost ? C_BAD : g->peer.at_exit ? C_GOOD : 177, C_PANEL, AT_BOLD);
+        hud_hint(g, scr_w - w - 2);
     } else {
-        const char *hint = g->lv.hint[0] ? g->lv.hint : "Find the green exit door.";
-        int len = utf8_len(hint), room = scr_w - 2;
-        if (len <= room) {
-            scr_text(1, scr_h - 1, hint, C_DIM, C_PANEL, 0);
-        } else {
-            int span = len + 8, off = (int)((g->tick / 8) % (uint32_t)span);
-            for (int i = 0; i < room; i++) {
-                int k = (off + i) % span;
-                scr_put(1 + i, scr_h - 1, k < len ? (uint32_t)(unsigned char)hint[k] : ' ', C_DIM, C_PANEL, 0);
-            }
-        }
+        hud_hint(g, scr_w - 2);
     }
 }
 
@@ -274,20 +314,23 @@ static void overlay_lines(const char *title, const char *const *lines, int n, ui
 static const char *HELP_LINES[] = {
     "!Move           W A S D",
     "!Look           arrow keys  or  J L (turn) I K (up/down)",
-    "!Mouse          move it to look; rest at the left/right edge to keep turning",
-    "~               T switches to joystick mode (pointer offset from centre = turn)",
-    "!Run            hold Shift (W A S D in capitals)     Picture  V",
-    "!Jump           Space",
+    "!Mouse          move it to look; near the edges of the window the view keeps turning",
+    "~               [ ] sensitivity    T joystick mode (pointer offset from centre = turn)",
+    "!Run / jump     hold Shift (W A S D in capitals)  /  Space",
     "!Fire blue      Z  or  left click       Fire orange   X  or  right click",
     "!Grab / drop    E  (or F, middle click)  Clear rifts   C",
     "!Restart        R      Minimap  M      Pause  Esc",
+    "!Co-op          Q marks the spot you look at for your partner",
     "~Gamepad: left stick walk/strafe, right stick turn, X/B fire, Y grab.",
     "",
     "Rifts stick to WHITE panels only - dark metal makes them fizzle.",
     "Look through a rift to see where it leads. Walk in to go there.",
     "Speed is kept: a launch pad into a rift flings you out the other.",
     "Shots fly through grates and through rifts.",
-    "Cubes and you press buttons; all buttons down open the doors.",
+    "Cubes and players press buttons. A door opens while EVERY button",
+    "of its colour is down: red - orange door, cyan - cyan, yellow - yellow.",
+    "Co-op: your partner is purple, its rifts violet and pink - walk through",
+    "them like your own. You leave together: both at the green exit.",
 };
 
 void play_help(void)
@@ -360,25 +403,136 @@ static uint16_t tap_bits(int k)
     case 'x': return IN_FIRE_B;
     case 'e': case 'f': return IN_USE;
     case 'c': return IN_CLEAR;
+    case 'q': return IN_PING; /* co-op only */
     }
     return 0;
 }
 
-static void snap_peer(Net *n, PeerSnap *ps)
+/* ---- autopilot (testing) -----------------------------------------------------------
+ * PORTAL_C_AUTOPILOT holds a script in the language of tests/simtest.c that
+ * plays instead of the keyboard, so that two real game processes can be run
+ * through the co-op chambers over a real connection.  One script per chamber,
+ * separated by '|'.  Besides simtest's words (g t f w A B e J):
+ *   d MASK   wait until the doors of these colours are open (1 orange, 2 cyan, 4 yellow)
+ *   p        wait until the partner's rifts are linked
+ *   n X Y    wait until the partner is near (X,Y)        x   ... is at the exit
+ *   q        ping                                        R   restart the chamber (once)
+ * PORTAL_C_AUTOLOG names a file that gets a line per cleared chamber.
+ */
+typedef struct {
+    bool active, first, fresh, restarted;
+    char buf[1536], *save;
+    char op;
+    float a, b;
+    int left, won_ticks;
+} Autopilot;
+
+static void auto_begin(Autopilot *ap, int chamber)
 {
-    pthread_mutex_lock(&n->mu);
-    ps->connected = n->connected && !n->peer_quit;
-    ps->has_pos = n->has_pos;
-    ps->pdead = n->pdead;
-    ps->finished = n->peer_finished;
-    ps->quit = n->peer_quit;
-    ps->px = n->px;
-    ps->py = n->py;
-    ps->pz = n->pz;
-    ps->yaw = n->pyaw;
-    ps->ticks = n->peer_ticks;
-    snprintf(ps->name, sizeof ps->name, "%s", n->peer_name[0] ? n->peer_name : "opponent");
-    pthread_mutex_unlock(&n->mu);
+    const char *s = getenv("PORTAL_C_AUTOPILOT");
+    ap->active = false;
+    for (int i = 0; s && i < chamber; i++) {
+        s = strchr(s, '|');
+        s = s ? s + 1 : NULL;
+    }
+    if (!s)
+        return;
+    size_t n = strcspn(s, "|");
+    if (n >= sizeof ap->buf)
+        n = sizeof ap->buf - 1;
+    memcpy(ap->buf, s, n);
+    ap->buf[n] = '\0';
+    ap->save = NULL;
+    ap->first = ap->active = true;
+    ap->op = 0;
+    ap->won_ticks = 0;
+}
+
+static void auto_log(const char *fmt, ...)
+{
+    const char *path = getenv("PORTAL_C_AUTOLOG");
+    FILE *f = path ? fopen(path, "a") : NULL;
+    if (!f)
+        return;
+    va_list va;
+    va_start(va, fmt);
+    vfprintf(f, fmt, va);
+    va_end(va);
+    fclose(f);
+}
+
+/* the input of one tick; *restart is set when the script asks for a restart */
+static void auto_step(Autopilot *ap, const Game *g, TickInput *in, bool *restart)
+{
+    for (int guard = 0; guard < 6; guard++) { /* words that take no time lead straight on to the next */
+        if (!ap->op) {
+            char *w = strtok_r(ap->first ? ap->buf : NULL, " ", &ap->save), *x = NULL, *y = NULL;
+            ap->first = false;
+            if (!w) {
+                ap->op = '.';
+                return;
+            }
+            ap->op = w[0];
+            if (strchr("gJn", ap->op)) {
+                x = strtok_r(NULL, " ", &ap->save);
+                y = strtok_r(NULL, " ", &ap->save);
+            } else if (strchr("tfwd", ap->op)) {
+                x = strtok_r(NULL, " ", &ap->save);
+            }
+            ap->a = x ? (float)atof(x) : 0.0f;
+            ap->b = y ? (float)atof(y) : 0.0f;
+            ap->left = ap->op == 'f' || ap->op == 'w' ? (int)ap->a : 900;
+            ap->fresh = true;
+        }
+        float dx = ap->a - g->px, dy = ap->b - g->py, qx = ap->a - g->peer.x, qy = ap->b - g->peer.y;
+        bool next = false;
+        switch (ap->op) {
+        case '.': return;
+        case 'g':
+        case 'J':
+            if (dx * dx + dy * dy < 0.12f * 0.12f || ap->left-- <= 0) {
+                next = true;
+                break;
+            }
+            in->btn = (uint16_t)(IN_FWD | (ap->op == 'J' && ap->fresh ? IN_JUMP : 0));
+            in->has_aim = true;
+            in->aim = atan2f(dy, dx);
+            ap->fresh = false;
+            return;
+        case 't':
+            in->has_aim = true;
+            in->aim = ap->a * (float)M_PI / 180.0f;
+            ap->op = 0;
+            return;
+        case 'f':
+        case 'w':
+            if (ap->left-- <= 0) {
+                next = true;
+                break;
+            }
+            in->btn = ap->op == 'f' ? IN_FWD : 0;
+            return;
+        case 'A': in->btn = IN_FIRE_A; ap->op = 0; return;
+        case 'B': in->btn = IN_FIRE_B; ap->op = 0; return;
+        case 'e': in->btn = IN_USE; ap->op = 0; return;
+        case 'q': in->btn = IN_PING; ap->op = 0; return;
+        case 'd': next = (game_door_mask(g) & (int)ap->a) == (int)ap->a; break;
+        case 'p': next = game_linked(g, 2); break;
+        case 'x': next = g->peer.on && g->peer.at_exit; break;
+        case 'n': next = g->peer.on && qx * qx + qy * qy < 0.7f * 0.7f; break;
+        case 'R':
+            ap->op = 0;
+            if (!ap->restarted) {
+                ap->restarted = true;
+                *restart = true;
+            }
+            return;
+        default: next = true; break;
+        }
+        if (!next)
+            return; /* still waiting */
+        ap->op = 0;
+    }
 }
 
 /* ---- results ------------------------------------------------------------------- */
@@ -391,6 +545,13 @@ typedef struct {
 static void save_run(const PlayOpts *o, const Game *g, const RpRecorder *rec, WinInfo *wi)
 {
     memset(wi, 0, sizeof *wi);
+    if (o->mode == PM_COOP && o->level_id) { /* a team result: no replay, one player's input cannot reproduce it */
+        RunStats team = { g->win_tick, (uint32_t)(g->shots + g->peer.shots), (uint32_t)(g->deaths + g->peer.deaths),
+                          (uint32_t)g->coins };
+        if (rec_clear(o->level_id, &team, &wi->new_best, &wi->rec) == 0)
+            wi->have_rec = true;
+        return;
+    }
     if (o->mode != PM_NORMAL || !o->level_id)
         return;
     RunStats rs = { g->win_tick, (uint32_t)g->shots, (uint32_t)g->deaths, (uint32_t)g->coins };
@@ -406,10 +567,10 @@ static void save_run(const PlayOpts *o, const Game *g, const RpRecorder *rec, Wi
     }
 }
 
-static void draw_win(const PlayOpts *o, const Game *g, const WinInfo *wi, bool replay_ended)
+static void draw_win(const PlayOpts *o, const Game *g, const WinInfo *wi, bool replay_ended, const CoopHud *ch)
 {
-    char l[8][96], tb[16], pb[16];
-    const char *lines[8];
+    char l[9][96], tb[16], pb[16];
+    const char *lines[9];
     int n = 0;
     fmt_time(g->win_tick, tb, sizeof tb);
     fmt_time((uint32_t)g->lv.par * TICK_HZ, pb, sizeof pb);
@@ -418,13 +579,18 @@ static void draw_win(const PlayOpts *o, const Game *g, const WinInfo *wi, bool r
     } else {
         bool par = g->win_tick <= (uint32_t)g->lv.par * TICK_HZ;
         snprintf(l[n++], 96, "%sTime     %s   (par %s)%s", par ? "!" : "", tb, pb, par ? "  * under par *" : "");
-        snprintf(l[n++], 96, "Deaths   %d", g->deaths);
-        snprintf(l[n++], 96, "Shots    %d", g->shots);
+        if (ch) {
+            snprintf(l[n++], 96, "Deaths   you %d   %.20s %d", g->deaths, ch->name, g->peer.deaths);
+            snprintf(l[n++], 96, "Shots    you %d   %.20s %d", g->shots, ch->name, g->peer.shots);
+        } else {
+            snprintf(l[n++], 96, "Deaths   %d", g->deaths);
+            snprintf(l[n++], 96, "Shots    %d", g->shots);
+        }
         snprintf(l[n++], 96, "Coins    %d / %d", g->coins, g->coins_total);
     }
     if (wi->have_rec) {
         if (wi->new_best) {
-            snprintf(l[n++], 96, "!NEW PERSONAL BEST!");
+            snprintf(l[n++], 96, ch ? "!NEW BEST TIME FOR THE TWO OF YOU!" : "!NEW PERSONAL BEST!");
         } else {
             char bb[16];
             fmt_time(wi->rec.best_ticks, bb, sizeof bb);
@@ -432,46 +598,72 @@ static void draw_win(const PlayOpts *o, const Game *g, const WinInfo *wi, bool r
         }
     }
     snprintf(l[n++], 96, " ");
-    if (o->mode == PM_NORMAL)
+    if (ch && ch->lost)
+        snprintf(l[n++], 96, "~%.20s has left.   [Enter] back to the menu", ch->name);
+    else if (ch && ch->host)
+        snprintf(l[n++], 96, "~[Enter] %s   [R] play it again   [Esc] leave", o->has_next ? "next chamber" : "finish");
+    else if (ch)
+        snprintf(l[n++], 96, "~%.20s decides what comes next ...   [R] play it again   [Esc] leave", ch->name);
+    else if (o->mode == PM_NORMAL)
         snprintf(l[n++], 96, "~[Enter] %s  [R] retry  [V] watch replay  [Esc] menu", o->has_next ? "next level" : "menu");
     else
         snprintf(l[n++], 96, "~[Enter] continue   [R] %s", o->mode == PM_REPLAY ? "watch again" : "play again");
     for (int i = 0; i < n; i++)
         lines[i] = l[i];
-    overlay_lines(o->mode == PM_REPLAY ? "REPLAY" : "CHAMBER CLEAR", lines, n, C_GOOD);
+    overlay_lines(o->mode == PM_REPLAY ? "REPLAY" : ch && !o->has_next ? "YOU ESCAPED TOGETHER" : "CHAMBER CLEAR", lines, n,
+                  C_GOOD);
 }
 
-static void draw_race_result(const Game *g, const PeerSnap *ps, bool waiting)
+static void start_game(Game *g, const PlayOpts *o)
 {
-    char l[6][96], a[16], b[16];
-    const char *lines[6];
-    int n = 0;
-    fmt_time(g->win_tick, a, sizeof a);
-    if (waiting) {
-        snprintf(l[n++], 96, "You finished in %s.", a);
-        snprintf(l[n++], 96, "~Waiting for %s ...", ps->name);
-        snprintf(l[n++], 96, "~[Esc] leave now");
-    } else {
-        fmt_time(ps->ticks, b, sizeof b);
-        bool won = !ps->finished || g->win_tick <= ps->ticks;
-        snprintf(l[n++], 96, "!%s", won ? "YOU WIN THE RACE!" : "You lost this one.");
-        snprintf(l[n++], 96, "You       %s", a);
-        if (ps->finished)
-            snprintf(l[n++], 96, "%-9.9s %s", ps->name, b);
-        else
-            snprintf(l[n++], 96, "%s left the race", ps->name);
-        snprintf(l[n++], 96, "~[Enter] back to menu");
+    if (o->mode == PM_COOP)
+        game_init_coop(g, o->lv, o->net->is_host ? 0 : 1);
+    else
+        game_init(g, o->lv);
+}
+
+/* ---- mouse look settings (~/.portal-c/mouse: "mode sensitivity") ------------------------ */
+
+static void look_settings(bool save)
+{
+    static bool loaded;
+    char path[PATH_CAP + 16];
+    snprintf(path, sizeof path, "%s/mouse", data_dir());
+    if (save) {
+        char line[32];
+        int k = snprintf(line, sizeof line, "%d %d\n", g_look.mode, g_look.sens);
+        atomic_write_file(path, line, (size_t)k);
+        return;
     }
-    for (int i = 0; i < n; i++)
-        lines[i] = l[i];
-    overlay_lines("RACE", lines, n, 177);
+    if (loaded)
+        return;
+    loaded = true;
+    size_t len;
+    char *txt = read_file(path, &len);
+    int mode, sens;
+    if (txt && sscanf(txt, "%d %d", &mode, &sens) == 2) {
+        g_look.mode = mode == LOOK_STICK ? LOOK_STICK : LOOK_MOVE;
+        g_look.sens = sens < 0 ? 0 : sens >= LOOK_SENS_N ? LOOK_SENS_N - 1 : sens;
+    }
+    free(txt);
 }
 
-static uint64_t mono_ms(void)
+/* The pointer is not being followed for a while (a menu, another window, a
+ * fresh start): whatever it did so far is over, and its next report only
+ * says where it is. */
+static void look_away(void)
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+    look_reset(&g_look);
+    g_view_steer = g_view_tilt = 0.0f;
+}
+
+static void restart_run(Game *g, const PlayOpts *o, RpRecorder *rec)
+{
+    look_away();
+    start_game(g, o);
+    rp_rec_reset(rec);
+    if (o->mode != PM_REPLAY && o->mode != PM_TEST && o->level_id)
+        rec_attempt(o->level_id);
 }
 
 /* ---- the loop ---------------------------------------------------------------------- */
@@ -481,7 +673,7 @@ PlayResult play_level(const PlayOpts *o)
     Game *g = malloc(sizeof *g);
     if (!g)
         return PR_MENU;
-    game_init(g, o->lv);
+    start_game(g, o);
     RpRecorder rec = { 0 };
     int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC);
     if (tfd < 0) {
@@ -492,15 +684,13 @@ PlayResult play_level(const PlayOpts *o)
     timerfd_settime(tfd, 0, &its, NULL);
     term_kitty_keys(true);
 
-    int st = o->mode == PM_RACE ? ST_COUNT : ST_PLAY;
-    int countdown = 3 * TICK_HZ, go_flash = 0;
+    const bool coop = o->mode == PM_COOP;
+    int st = coop ? ST_COUNT : ST_PLAY;
+    int countdown = 2 * TICK_HZ, go_flash = 0;
     bool paused = false, help = false, replay_ended = false, done = false;
-    int psel = 0, speed = 1, toast_t = 0, ptr_x = 0, ptr_y = 0;
-    bool ptr_on = false, ptr_moved = false;
-    int last_mx = -1, last_my = -1, edge = 0; /* look-by-moving state */
-    bool look_on = false;                     /* easing towards look_yaw/pitch */
-    float look_yaw = 0, look_pitch = 0;
-    uint32_t edge_since = 0;
+    int psel = 0, speed = 1, toast_t = 0;
+    look_settings(false);
+    look_away();
     int frames_sec = 0, shown_fps = 0, bytes_sec = 0;
     uint32_t last_anim_drawn = UINT32_MAX;
     uint64_t fps_start = mono_ms();
@@ -519,9 +709,29 @@ PlayResult play_level(const PlayOpts *o)
     uint32_t hold_until[HK_N] = { 0 }, last_evt[HK_N] = { 0 }, seq[HK_N] = { 0 };
     bool sprint_key[HK_N] = { false }; /* pressed with Shift (W A S D in capitals) = run */
     size_t ri = 0;
-    bool peer_was_done = false, peer_was_gone = false;
-    PeerSnap ps;
-    memset(&ps, 0, sizeof ps);
+    /* co-op: the round this chamber is in (a restart begins a new one), the
+     * partner's newest snapshot of that round, and what we already told the player */
+    uint8_t round = coop ? *o->round : 0;
+    CoopSnap peer_snap;
+    bool have_snap = false, said_wait = false, said_partner = false;
+    uint64_t last_echo = 0;
+    bool pending_restart = false;
+    CoopHud ch;
+    NetView *nv = coop ? malloc(sizeof *nv) : NULL;
+    memset(&ch, 0, sizeof ch);
+    ch.rtt_ms = -1;
+    if (coop) {
+        ch.host = o->net->is_host;
+        if (!nv) {
+            close(tfd);
+            free(g);
+            return PR_MENU;
+        }
+    }
+    Autopilot ap;
+    memset(&ap, 0, sizeof ap);
+    if (o->mode == PM_COOP || o->mode == PM_NORMAL)
+        auto_begin(&ap, coop ? o->index : 0);
     WinInfo wi;
     memset(&wi, 0, sizeof wi);
     PlayResult result = PR_MENU;
@@ -531,16 +741,16 @@ PlayResult play_level(const PlayOpts *o)
     if (fps_env && atoi(fps_env) > 0)
         frame_ms = 1000 / atoi(fps_env);
     input_flush();
-    if (o->mode == PM_NORMAL && o->level_id)
+    if ((o->mode == PM_NORMAL || coop) && o->level_id)
         rec_attempt(o->level_id);
     FILE *trace = getenv("PORTAL_C_TRACE") ? fopen(getenv("PORTAL_C_TRACE"), "w") : NULL;
     if (trace)
         setvbuf(trace, NULL, _IOLBF, 0);
 
     const char *menu_n[] = { "Resume", "Restart level", "How to play", "Quit to menu" };
-    const char *menu_r[] = { "Resume", "How to play", "Forfeit race" };
-    const char *const *menu = o->mode == PM_RACE ? menu_r : menu_n;
-    int menu_len = o->mode == PM_RACE ? 3 : 4;
+    const char *menu_c[] = { "Resume", "Restart chamber (both of you)", "How to play", "Leave the game" };
+    const char *const *menu = coop ? menu_c : menu_n;
+    int menu_len = 4;
 
     while (!done) {
         /* wake on the 60 Hz tick, or as soon as the terminal acknowledges a
@@ -553,20 +763,68 @@ PlayResult play_level(const PlayOpts *o)
             if ((pfd[1].revents & POLLIN) && read(pfd[1].fd, &acks, sizeof acks) < 0)
                 acks = 0;
         }
-        if (o->mode == PM_RACE)
-            snap_peer(o->net, &ps);
+        /* ---------- co-op: what the network thread received ---------- */
+        bool coop_restart = pending_restart; /* set by the menu, R on the result screen, or the partner */
+        pending_restart = false;
+        if (coop) {
+            uint64_t now = mono_ms();
+            net_view(o->net, nv);
+            snprintf(ch.name, sizeof ch.name, "%s", nv->name);
+            ch.rtt_ms = nv->rtt_ms;
+            if (!ch.lost && (!nv->connected || now - nv->last_rx > LINK_TIMEOUT_MS)) {
+                ch.lost = true;
+                paused = help = false;
+            }
+            if (now - last_echo >= 1000 && !ch.lost) {
+                net_send_echo(o->net);
+                last_echo = now;
+            }
+            if (nv->level_ready && !ch.host) { /* the host moved on to the next chamber */
+                result = PR_NEXT;
+                break;
+            }
+            for (int i = 0; i < nv->nev; i++) {
+                const NetEvent *e = &nv->ev[i];
+                if (e->type == NE_RESTART) {
+                    if (e->round != round) {
+                        round = e->round;
+                        coop_restart = true;
+                        snprintf(toast, sizeof toast, "%s restarted the chamber.", ch.name);
+                        toast_t = 150;
+                    }
+                    continue;
+                }
+                if (e->round != round)
+                    continue; /* left over from before a restart */
+                if (e->type == NE_COIN) {
+                    game_take_coin(g, e->a, e->b);
+                } else if (e->type == NE_PING) {
+                    g->ping[1] = (Ping){ e->x, e->y, e->z, PING_LIFE };
+                    snprintf(toast, sizeof toast, "%s marked a spot - look for the pink ring.", ch.name);
+                    toast_t = 120;
+                } else if (e->type == NE_FINISH) {
+                    if (!g->won)
+                        game_finish(g, ch.host ? 0 : e->ticks);
+                    else if (!ch.host)
+                        g->win_tick = e->ticks; /* the first player's clock is the official one */
+                }
+            }
+            if (nv->has_snap && nv->snap_round == round) {
+                peer_snap = nv->snap;
+                have_snap = true;
+            }
+        }
 
         /* ---------- events ---------- */
         Event ev;
         while (!done && ui_get_raw(&ev, 0)) {
             bool release = ev.type == EV_KEY && ev.act == 3;
             if (ev.type == EV_KEY && (ev.key == K_FOCUS_OUT || ev.key == K_FOCUS_IN)) {
-                ptr_on = false; /* window lost focus or came back: wait for the pointer */
-                edge = 0;
-                look_on = false;
-                last_mx = last_my = -1;
+                look_away(); /* the window lost the focus or got it back */
                 continue;
             }
+            if (ev.type == EV_MOUSE && (st != ST_PLAY || paused || help || ch.lost || o->mode == PM_REPLAY))
+                look_away(); /* the pointer is busy with something else than looking */
             if (ev.type == EV_KEY) { /* movement keys: held state for the simulation */
                 int hk = hold_key(ev.key);
                 if (hk >= 0) {
@@ -608,6 +866,11 @@ PlayResult play_level(const PlayOpts *o)
             }
             if (release || (ev.type == EV_KEY && ev.act == 2 && tap_bits(ev.key)))
                 continue;
+            if (ch.lost) { /* nothing left to do here without a partner */
+                if (ev.type == EV_KEY && (ev.key == K_ENTER || ev.key == K_ESC))
+                    done = true;
+                continue;
+            }
             if (help) {
                 if (ev.type == EV_KEY || (ev.type == EV_MOUSE && ev.down && !ev.motion))
                     help = false;
@@ -626,18 +889,16 @@ PlayResult play_level(const PlayOpts *o)
                     const char *it = menu[psel];
                     paused = false;
                     if (strcmp(it, "Restart level") == 0) {
-                        game_init(g, o->lv);
-                        rp_rec_reset(&rec);
+                        restart_run(g, o, &rec);
                         st = ST_PLAY;
-                        if (o->mode == PM_NORMAL && o->level_id)
-                            rec_attempt(o->level_id);
+                    } else if (strncmp(it, "Restart chamber", 15) == 0) {
+                        round++;
+                        net_send_restart(o->net, round);
+                        coop_restart = true;
                     } else if (strcmp(it, "How to play") == 0) {
                         help = true;
                         paused = true;
-                    } else if (strcmp(it, "Quit to menu") == 0) {
-                        done = true;
-                    } else if (strcmp(it, "Forfeit race") == 0) {
-                        net_send_bye(o->net);
+                    } else if (strcmp(it, "Quit to menu") == 0 || strcmp(it, "Leave the game") == 0) {
                         done = true;
                     }
                 }
@@ -668,12 +929,22 @@ PlayResult play_level(const PlayOpts *o)
                 if (ev.type != EV_KEY)
                     continue;
                 int k = ev.key;
+                if (coop) {
+                    if (k == 'r' || k == 'R') {
+                        round++;
+                        net_send_restart(o->net, round);
+                        coop_restart = true;
+                    } else if ((k == K_ENTER || k == 'n' || k == 'N') && ch.host) {
+                        result = o->has_next ? PR_NEXT : PR_MENU;
+                        done = true;
+                    } else if (k == K_ESC) {
+                        done = true;
+                    }
+                    continue;
+                }
                 if (k == 'r' || k == 'R') {
-                    game_init(g, o->lv);
-                    rp_rec_reset(&rec);
+                    restart_run(g, o, &rec);
                     st = ST_PLAY;
-                    if (o->mode == PM_NORMAL && o->level_id)
-                        rec_attempt(o->level_id);
                 } else if ((k == 'v' || k == 'V') && o->mode == PM_NORMAL) {
                     char path[PATH_CAP + 32];
                     snprintf(path, sizeof path, "%s/last.rpl", replay_dir());
@@ -692,103 +963,40 @@ PlayResult play_level(const PlayOpts *o)
                 }
                 continue;
             }
-            if (st == ST_RACE_WAIT || st == ST_RACE_DONE) {
-                if (ev.type == EV_KEY && (ev.key == K_ESC || (st == ST_RACE_DONE && ev.key == K_ENTER))) {
-                    if (st == ST_RACE_WAIT)
-                        net_send_bye(o->net);
-                    done = true;
-                }
-                continue;
-            }
             /* ST_PLAY / ST_COUNT */
             if (ev.type == EV_KEY) {
                 int k = ev.key;
                 if (k == K_ESC || k == 'p' || k == 'P') {
                     paused = true;
                     psel = 0;
-                    ptr_on = false;
-                    edge = 0;
-                    look_on = false;
-                    last_mx = last_my = -1;
-                } else if ((k == 'r' || k == 'R') && o->mode != PM_RACE) {
-                    game_init(g, o->lv);
-                    rp_rec_reset(&rec);
-                    if (o->mode == PM_NORMAL && o->level_id)
-                        rec_attempt(o->level_id);
+                    look_away();
+                } else if ((k == 'r' || k == 'R') && !coop) { /* co-op: from the pause menu, it restarts both */
+                    restart_run(g, o, &rec);
                 } else if (k == K_F1 || k == '?' || k == 'h' || k == 'H') {
                     help = true;
+                    look_away();
                 } else if (k == 'm' || k == 'M') {
                     g_view_minimap = !g_view_minimap;
                 } else if (k == 't' || k == 'T') {
-                    g_mouse_mode ^= 1;
-                    ptr_on = false;
-                    edge = 0;
-                    look_on = false;
-                    last_mx = last_my = -1;
-                    snprintf(toast, sizeof toast, "%s", g_mouse_mode ? "mouse: joystick - pointer left/right of the centre turns"
-                                                                     : "mouse: look by moving it - rest at an edge to keep turning");
+                    g_look.mode = g_look.mode == LOOK_MOVE ? LOOK_STICK : LOOK_MOVE;
+                    look_away();
+                    look_settings(true);
+                    snprintf(toast, sizeof toast, "%s",
+                             g_look.mode == LOOK_STICK ? "mouse: joystick - pointer left/right of the centre turns"
+                                                       : "mouse: move it to look - the edges of the window keep turning");
                     toast_t = 150;
-                } else if (k == 'v' || k == 'V') { /* auto -> Q1 -> Q2 -> Q3 -> HD -> auto */
-                    if (g_qauto) {
-                        g_qauto = false;
-                        g_view_detail = 0;
-                    } else if (!g_view_hd && g_view_detail < VIEW_LEVELS - 1) {
-                        g_view_detail++;
-                    } else if (!g_view_hd && g_truecolor) {
-                        g_view_hd = true;
-                        g_view_detail = 0;
-                    } else {
-                        g_qauto = true;
-                        g_view_hd = false;
-                        g_view_detail = 0;
-                    }
-                    set_load(g_qauto ? 0 : -1);
-                    if (g_qauto)
-                        snprintf(toast, sizeof toast, "picture: automatic (follows the connection)");
-                    else if (g_view_hd)
-                        snprintf(toast, sizeof toast, "picture: HD, 24-bit colour - needs a fast connection");
-                    else
-                        snprintf(toast, sizeof toast, "picture: fixed Q%d%s", g_view_detail + 1,
-                                 g_view_detail == 0 ? " (full detail)" : g_view_detail == 1 ? " (lighter)" : " (lightest)");
-                    toast_t = 120;
+                } else if (k == '[' || k == ']') {
+                    int sens = g_look.sens + (k == ']' ? 1 : -1);
+                    g_look.sens = sens < 0 ? 0 : sens >= LOOK_SENS_N ? LOOK_SENS_N - 1 : sens;
+                    look_settings(true);
+                    snprintf(toast, sizeof toast, "mouse sensitivity %d of %d - the window's width turns you %.0f degrees",
+                             g_look.sens + 1, LOOK_SENS_N, look_sens(&g_look) * 180.0 / M_PI);
+                    toast_t = 150;
                 } else if (st == ST_PLAY) {
-                    pend |= tap_bits(k);
+                    pend |= tap_bits(k) & (coop ? 0xFFFF : ~IN_PING);
                 }
             } else if (ev.type == EV_MOUSE && st == ST_PLAY) {
-                if ((ev.motion || ev.down) && g_mouse_mode == 1) {
-                    /* joystick: left/right of the centre turns at a speed that grows
-                     * with the distance, the height sets where you look */
-                    ptr_x = ev.mx;
-                    ptr_y = ev.my;
-                    ptr_moved = true;
-                    ptr_on = ev.mx > 1 && ev.mx < scr_w - 2 && ev.my > 0 && ev.my < scr_h - 1;
-                } else if (ev.motion || ev.down) {
-                    /* look by moving the mouse, like any FPS.  A terminal cannot hold
-                     * the pointer in the window, so resting it near the left/right
-                     * edge keeps turning that way.  The outermost cell means the
-                     * pointer is leaving: stop, and re-anchor when it comes back. */
-                    bool leaving = ev.mx <= 0 || ev.mx >= scr_w - 1 || ev.my <= 0 || ev.my >= scr_h - 1;
-                    int dx = last_mx < 0 ? 0 : ev.mx - last_mx, dy = last_my < 0 ? 0 : ev.my - last_my;
-                    if (abs(dx) > scr_w / 3 || abs(dy) > scr_h / 2) /* re-entered somewhere else */
-                        dx = dy = 0;
-                    if (!leaving && (dx || dy)) {
-                        /* the pointer moves in whole cells; move a target and let the
-                         * view ease towards it over a few ticks (no stair-stepping) */
-                        if (!look_on) {
-                            look_yaw = g->yaw;
-                            look_pitch = g->pitch;
-                            look_on = true;
-                        }
-                        look_yaw += (float)dx * (4.5f / (float)scr_w); /* window width = ~260 deg */
-                        look_pitch = fminf(fmaxf(look_pitch - (float)dy * (2.2f / (float)scr_h), -1.0f), 1.0f);
-                    }
-                    last_mx = leaving ? -1 : ev.mx;
-                    last_my = leaving ? -1 : ev.my;
-                    int e = leaving ? 0 : ev.mx <= 3 ? -1 : ev.mx >= scr_w - 4 ? 1 : 0;
-                    if (e != edge)
-                        edge_since = anim;
-                    edge = e;
-                }
+                look_pointer(&g_look, ev.mx, ev.my, scr_w, scr_h); /* presses and releases say where it is, too */
                 if (ev.down && !ev.motion) {
                     if (ev.mb == MB_LEFT)
                         pend |= IN_FIRE_A;
@@ -801,6 +1009,27 @@ PlayResult play_level(const PlayOpts *o)
         }
         if (done)
             break;
+        if (coop_restart) { /* both sides begin the same round from the start */
+            restart_run(g, o, &rec);
+            st = ST_PLAY;
+            have_snap = said_wait = said_partner = false;
+            memset(&wi, 0, sizeof wi);
+            if (ap.active) {
+                auto_begin(&ap, o->index);
+                auto_log("restart %d round %d\n", o->index + 1, round);
+            }
+        }
+        if (ap.active && (ch.lost || (st == ST_WON && (!coop || ch.host) && ++ap.won_ticks > 40))) {
+            result = st == ST_WON && o->has_next ? PR_NEXT : PR_MENU; /* the script's player would press Enter */
+            break;
+        }
+        if (coop && st == ST_PLAY && g->won) { /* the partner reported it first */
+            st = ST_WON;
+            net_send_finish(o->net, round, g->win_tick);
+            save_run(o, g, &rec, &wi);
+            auto_log("clear %d ticks %u deaths %d (told by the partner)\n", o->index + 1, g->win_tick,
+                     g->deaths + g->peer.deaths);
+        }
 
         if (o->mode != PM_REPLAY && !g_kitty_ok && anim == 90 && !g_told_keys) {
             snprintf(toast, sizeof toast, "Tip: this terminal hides key releases - kitty, WezTerm or Ghostty give exact control");
@@ -816,6 +1045,17 @@ PlayResult play_level(const PlayOpts *o)
                 toast_t--;
             if (go_flash > 0)
                 go_flash--;
+            if (coop && !ch.lost) {
+                if (anim % 2 == 0) { /* 30 snapshots a second, also while counting down or waiting */
+                    CoopSnap mine;
+                    coop_snap(g, &mine);
+                    net_send_snap(o->net, round, &mine);
+                }
+                if (have_snap && coop_apply(g, &peer_snap, ch.host, 0.5f)) {
+                    snprintf(toast, sizeof toast, "Your partner's rift is on that panel - yours closed.");
+                    toast_t = 120;
+                }
+            }
             if (st == ST_COUNT) {
                 if (--countdown <= 0) {
                     st = ST_PLAY;
@@ -823,7 +1063,8 @@ PlayResult play_level(const PlayOpts *o)
                 }
                 continue;
             }
-            if (st != ST_PLAY || help || (paused && o->mode != PM_RACE)) {
+            bool hands_off = help || paused || ch.lost; /* co-op: the chamber runs on, you stand still */
+            if (st != ST_PLAY || (hands_off && !coop)) {
                 pend = 0;
                 continue;
             }
@@ -848,6 +1089,18 @@ PlayResult play_level(const PlayOpts *o)
                         replay_ended = true;
                         break;
                     }
+                } else if (hands_off) {
+                    pend = 0;
+                    look_away();
+                } else if (ap.active) {
+                    bool again = false;
+                    auto_step(&ap, g, &in, &again);
+                    if (again && coop) {
+                        round++;
+                        net_send_restart(o->net, round);
+                        pending_restart = true;
+                    }
+                    pend = 0;
                 } else {
                     in.btn = pend;
                     for (int h = 0; h < HK_N; h++)
@@ -856,49 +1109,34 @@ PlayResult play_level(const PlayOpts *o)
                     for (int h = 0; h <= HK_RIGHT; h++)
                         if (hold_until[h] > anim && sprint_key[h])
                             in.btn |= IN_SPRINT;
-                    g_view_steer = 0.0f;
-                    if (g_mouse_mode == 0 && edge && anim - edge_since < 150) {
-                        in.btn |= edge < 0 ? IN_TURN_L : IN_TURN_R; /* pointer resting at an edge */
-                        g_view_steer = (float)edge * 0.7f;
-                    }
-                    if (in.btn & (IN_TURN_L | IN_TURN_R | IN_LOOK_UP | IN_LOOK_DOWN))
-                        look_on = false; /* keys / edge turning take over */
-                    if (look_on) {
-                        float dyaw = atan2f(sinf(look_yaw - g->yaw), cosf(look_yaw - g->yaw));
-                        float dp = look_pitch - g->pitch;
-                        in.has_aim = true;
-                        in.aim = g->yaw + dyaw * 0.5f;
-                        in.pitch = g->pitch + dp * 0.5f;
-                        if (fabsf(dyaw) < 0.003f && fabsf(dp) < 0.003f) {
-                            in.aim = look_yaw;
-                            in.pitch = look_pitch;
-                            look_on = false;
-                        }
-                    }
-                    if (g_mouse_mode == 1 && ptr_on) { /* mouse joystick */
-                        float dx = ((float)ptr_x + 0.5f - (float)scr_w * 0.5f) / ((float)scr_w * 0.5f);
-                        float ad = fminf(fabsf(dx), 0.95f);
-                        if (ad > 0.12f)
-                            g_view_steer = copysignf(powf((ad - 0.12f) / 0.83f, 1.4f), dx);
-                        float yaw = (in.has_aim ? in.aim : g->yaw) + g_view_steer * 3.4f / (float)TICK_HZ;
-                        float pitch = in.has_aim ? in.pitch : g->pitch;
-                        if (ptr_moved) {
-                            float dy = ((float)ptr_y + 0.5f - (float)scr_h * 0.5f) / ((float)scr_h * 0.42f);
-                            pitch = fminf(fmaxf(-dy, -1.0f), 1.0f);
-                        }
-                        if (g_view_steer != 0.0f || ptr_moved) {
-                            in.has_aim = true;
-                            in.aim = yaw;
-                            in.pitch = pitch;
-                        }
-                        ptr_moved = false;
+                    bool tired = g_look.tired;
+                    look_tick(&g_look, g->yaw, g->pitch, &in);
+                    g_view_steer = g_look.steer;
+                    g_view_tilt = g_look.tilt;
+                    if (g_look.tired && !tired) {
+                        snprintf(toast, sizeof toast, "Move the mouse to go on turning.");
+                        toast_t = 120;
                     }
                     pend = 0;
-                    rp_rec_push(&rec, g->tick, &in);
+                    if (!coop)
+                        rp_rec_push(&rec, g->tick, &in);
                 }
                 game_tick(g, &in);
-                if (g->fx & FX_TELEPORT)
-                    look_on = false; /* the view was just rotated by the rift */
+                if (coop) {
+                    if (g->fx & FX_COIN)
+                        net_send_coin(o->net, round, g->coin_x, g->coin_y);
+                    if (g->fx & FX_PING)
+                        net_send_ping(o->net, round, g->ping[0].x, g->ping[0].y, g->ping[0].z);
+                    if (g->at_exit && !g->peer.at_exit && !said_wait) {
+                        snprintf(toast, sizeof toast, "Wait here for %s - you leave together.", ch.name);
+                        toast_t = 150;
+                    } else if (g->peer.at_exit && !g->at_exit && !said_partner) {
+                        snprintf(toast, sizeof toast, "%s is waiting at the exit.", ch.name);
+                        toast_t = 150;
+                    }
+                    said_wait = g->at_exit;
+                    said_partner = g->peer.at_exit;
+                }
                 if (trace)
                     fprintf(trace, "%u %.3f %.3f %.3f %u\n", g->tick, hypotf(g->vx, g->vy), g->yaw, g->pitch, in.btn);
                 if (g->fx & FX_DIE) {
@@ -910,9 +1148,11 @@ PlayResult play_level(const PlayOpts *o)
                     toast_t = 90;
                 }
                 if (g->won) {
-                    if (o->mode == PM_RACE) {
-                        net_send_finish(o->net, g->win_tick, g->deaths, g->shots);
-                        st = ST_RACE_WAIT;
+                    if (coop) {
+                        net_send_finish(o->net, round, g->win_tick);
+                        st = ST_WON;
+                        save_run(o, g, &rec, &wi);
+                        auto_log("clear %d ticks %u deaths %d\n", o->index + 1, g->win_tick, g->deaths + g->peer.deaths);
                     } else if (o->mode != PM_REPLAY) {
                         st = ST_WON;
                         save_run(o, g, &rec, &wi);
@@ -921,25 +1161,6 @@ PlayResult play_level(const PlayOpts *o)
                     }
                 }
             }
-            if (o->mode == PM_RACE && st == ST_PLAY && g->tick % 3 == 0)
-                net_send_pos(o->net, g);
-        }
-
-        if (o->mode == PM_RACE) {
-            if (ps.finished && !peer_was_done) {
-                char t[16];
-                fmt_time(ps.ticks, t, sizeof t);
-                snprintf(toast, sizeof toast, "%s finished in %s - keep going!", ps.name, t);
-                toast_t = 240;
-                peer_was_done = true;
-            }
-            if (!ps.connected && !peer_was_gone) {
-                snprintf(toast, sizeof toast, "%s left the race.", ps.name);
-                toast_t = 240;
-                peer_was_gone = true;
-            }
-            if (st == ST_RACE_WAIT && (ps.finished || !ps.connected))
-                st = ST_RACE_DONE;
         }
 
         /* ---------- render: one frame per new state the terminal is ready for ---------- */
@@ -964,10 +1185,9 @@ PlayResult play_level(const PlayOpts *o)
                 adapt_picture(shown_fps, bytes_sec, now, g_qauto && !pinned);
             bytes_sec = 0;
         }
-        GhostView gv = { o->mode == PM_RACE && ps.has_pos && ps.connected && !ps.pdead, ps.px, ps.py, ps.pz, ps.yaw };
-        view_render(g, &gv, (int)anim);
+        view_render(g, (int)anim);
         g_hud_fps = shown_fps;
-        draw_hud(g, o, o->mode == PM_RACE ? &ps : NULL, speed);
+        draw_hud(g, o, coop ? &ch : NULL, speed);
         if (toast_t > 0 && toast[0]) {
             int len = utf8_len(toast) + 4, tx = (scr_w - len) / 2;
             scr_fill(tx, 2, len, 1, ' ', 231, 52);
@@ -976,6 +1196,9 @@ PlayResult play_level(const PlayOpts *o)
         if (st == ST_COUNT) {
             int digit = (countdown + TICK_HZ - 1) / TICK_HZ;
             draw_big((digit < 1 ? 1 : digit > 3 ? 3 : digit) - 1, scr_w / 2 - 3, scr_h / 2 - 3, C_ORANGE);
+            char who[96];
+            snprintf(who, sizeof who, "  Chamber %d of %d  -  you and %s  ", o->index + 1, o->total, ch.name);
+            scr_textc(scr_h / 2 + 4, who, 231, C_SEL, AT_BOLD);
         } else if (go_flash > 0) {
             draw_big(3, scr_w / 2 - 7, scr_h / 2 - 3, C_GOOD);
             draw_big(4, scr_w / 2 + 1, scr_h / 2 - 3, C_GOOD);
@@ -983,11 +1206,15 @@ PlayResult play_level(const PlayOpts *o)
         if (o->mode == PM_REPLAY && paused)
             scr_textc(scr_h / 2, "  PAUSED - Space to resume  ", 231, C_SEL, AT_BOLD);
         if (st == ST_WON)
-            draw_win(o, g, &wi, replay_ended);
-        if (st == ST_RACE_WAIT || st == ST_RACE_DONE)
-            draw_race_result(g, &ps, st == ST_RACE_WAIT);
+            draw_win(o, g, &wi, replay_ended, coop ? &ch : NULL);
+        if (ch.lost && st != ST_WON) {
+            char who[96];
+            snprintf(who, sizeof who, "!%s is gone - the connection ended.", ch.name);
+            const char *gone[] = { who, "Nobody escapes alone.", " ", "~[Enter] back to the menu" };
+            overlay_lines("PARTNER LOST", gone, 4, C_BAD);
+        }
         if (paused && o->mode != PM_REPLAY && !help)
-            draw_menu(o->mode == PM_RACE ? "RACE PAUSED (still running)" : "PAUSED", menu, menu_len, psel);
+            draw_menu(coop ? "MENU (the chamber keeps running)" : "PAUSED", menu, menu_len, psel);
         if (help)
             overlay_lines("HOW TO PLAY", HELP_LINES, (int)(sizeof HELP_LINES / sizeof *HELP_LINES), C_BLUE2);
         scr_flush();
@@ -1010,6 +1237,9 @@ PlayResult play_level(const PlayOpts *o)
     term_kitty_keys(false);
     close(tfd);
     rp_rec_free(&rec);
+    if (coop)
+        *o->round = round; /* the next chamber must start a later round than any restart here */
+    free(nv);
     free(g);
     input_flush();
     return result;

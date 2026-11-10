@@ -1,23 +1,35 @@
 /*
- * net.c - TCP race protocol.
+ * net.c - TCP protocol of the two-player co-op game.
  *
- * Each player simulates their own world; only small state messages are
- * exchanged.  Every message is   [type:1][0:1][len:2 big-endian][payload].
+ * Each player simulates their own body; what the other one has to know goes
+ * over one TCP connection.  Every message is
+ *   [type:1][0:1][len:2 big-endian][payload].
  *
- *   HELLO  version:2 name:24        both sides, first message
- *   LEVEL  idlen:1 id  text         host -> guest (the level travels on the wire)
- *   READY                           guest -> host once the level is parsed
- *   GO                              host -> guest, both start the countdown
- *   POS    tick:4 x:4 y:4 z:4 yaw:4 flags:1           ~20 times a second
- *   FINISH ticks:4 deaths:2 shots:2
+ *   HELLO   version:2 name:24                 both sides, first message
+ *   LEVEL   round:1 index:1 total:1 idlen:1 id text    host -> guest
+ *   READY                                     guest -> host once the level is parsed
+ *   GO                                        host -> guest, both start the countdown
+ *   SNAP    round:1 + body, rifts, cubes      ~30 times a second (see pack_snap)
+ *   COIN    round:1 x:1 y:1                   a coin was picked up
+ *   PING    round:1 x:4 y:4 z:4               "look here"
+ *   RESTART round:1                           start this chamber again, as round N
+ *   FINISH  round:1 ticks:4                   the chamber is cleared
+ *   ECHO    t:4 / ECHO_R t:4                  round-trip time, once a second
  *   BYE
  *
- * A receiver thread per connection decodes messages into the shared Net
- * struct (mutex protected); the game thread only reads snapshots of it.
+ * A chamber can be restarted and a new one can begin while old messages are
+ * still under way, so everything about the world carries the number of the
+ * round it belongs to; the receiver ignores what is not from the current one.
  *
- * System calls: socket, setsockopt, bind, listen, accept, connect, poll,
- *               fcntl, getsockopt, send, recv, shutdown, close, getaddrinfo,
- *               getifaddrs
+ * A receiver thread per connection decodes messages into the shared Net
+ * struct (mutex protected); the game thread takes a copy once per loop
+ * (net_view).  Snapshots replace each other, so one is simply left out when
+ * the socket's send queue is filling up; a send that cannot finish within a
+ * few seconds ends the connection instead of freezing the game.
+ *
+ * System calls: socket, setsockopt, bind, listen, accept4, connect, poll,
+ *               fcntl, getsockopt, ioctl, send, recv, shutdown, close,
+ *               getaddrinfo, getifaddrs
  */
 #include "net.h"
 
@@ -33,11 +45,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
-enum { M_HELLO = 1, M_LEVEL, M_READY, M_GO, M_POS, M_FINISH, M_BYE };
-#define NET_VERSION 2
+enum { M_HELLO = 1, M_LEVEL, M_READY, M_GO, M_SNAP, M_COIN, M_PING, M_RESTART, M_FINISH, M_ECHO, M_ECHO_R, M_BYE };
+
+#define SNAP_HEAD   29    /* bytes before the cubes */
+#define SNAP_CUBE   16
+#define SNAP_MAX    (SNAP_HEAD + MAX_CUBES * SNAP_CUBE)
+#define QUEUE_LIMIT 32768 /* unsent bytes above which snapshots are skipped */
 
 static void put16(uint8_t *p, uint16_t v)
 {
@@ -61,6 +79,17 @@ static uint16_t get16(const uint8_t *p)
 static uint32_t get32(const uint8_t *p)
 {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+/* lengths in cells with 10 fractional bits */
+static void putf(uint8_t *p, float v)
+{
+    put32(p, (uint32_t)(int32_t)lroundf(v * 1024.0f));
+}
+
+static float getf(const uint8_t *p)
+{
+    return (float)(int32_t)get32(p) / 1024.0f;
 }
 
 static int send_all(int fd, const void *buf, size_t len)
@@ -104,38 +133,120 @@ static void send_msg(Net *n, int type, const uint8_t *payload, size_t len)
     uint8_t hdr[4] = { (uint8_t)type, 0, 0, 0 };
     put16(hdr + 2, (uint16_t)len);
     pthread_mutex_lock(&n->send_mu);
-    if (send_all(n->fd, hdr, 4) == 0 && len)
-        send_all(n->fd, payload, len);
+    /* a message cut short would leave the stream unreadable: give the connection up */
+    if (send_all(n->fd, hdr, 4) < 0 || (len && send_all(n->fd, payload, len) < 0))
+        shutdown(n->fd, SHUT_RDWR);
     pthread_mutex_unlock(&n->send_mu);
+}
+
+/* ---- snapshots ---------------------------------------------------------- */
+
+static const int DIRS[4][2] = { { 1, 0 }, { 0, 1 }, { -1, 0 }, { 0, -1 } };
+
+static size_t pack_snap(uint8_t *b, uint8_t round, const CoopSnap *s)
+{
+    b[0] = round;
+    b[1] = s->flags;
+    put16(b + 2, s->deaths);
+    put16(b + 4, s->shots);
+    putf(b + 6, s->x);
+    putf(b + 10, s->y);
+    putf(b + 14, s->z);
+    put32(b + 18, (uint32_t)(int32_t)lroundf(s->yaw * 10000.0f));
+    for (int k = 0; k < 2; k++) {
+        const Portal *p = &s->p[k];
+        uint8_t *q = b + 22 + k * 3;
+        int dir = 0;
+        for (int d = 0; d < 4; d++)
+            if (DIRS[d][0] == p->nx && DIRS[d][1] == p->ny)
+                dir = d;
+        q[0] = (uint8_t)((p->on ? 0x80 : 0) | dir);
+        q[1] = (uint8_t)p->x;
+        q[2] = (uint8_t)p->y;
+    }
+    int nc = s->ncube < MAX_CUBES ? s->ncube : MAX_CUBES;
+    b[28] = (uint8_t)nc;
+    for (int i = 0; i < nc; i++) {
+        const CoopCube *c = &s->cube[i];
+        uint8_t *q = b + SNAP_HEAD + i * SNAP_CUBE;
+        q[0] = c->idx;
+        q[1] = c->flags;
+        put16(q + 2, c->ver);
+        putf(q + 4, c->x);
+        putf(q + 8, c->y);
+        putf(q + 12, c->z);
+    }
+    return SNAP_HEAD + (size_t)nc * SNAP_CUBE;
+}
+
+static bool unpack_snap(const uint8_t *b, size_t len, uint8_t *round, CoopSnap *s)
+{
+    if (len < SNAP_HEAD || b[28] > MAX_CUBES || len < SNAP_HEAD + (size_t)b[28] * SNAP_CUBE)
+        return false;
+    memset(s, 0, sizeof *s);
+    *round = b[0];
+    s->flags = b[1];
+    s->deaths = get16(b + 2);
+    s->shots = get16(b + 4);
+    s->x = getf(b + 6);
+    s->y = getf(b + 10);
+    s->z = getf(b + 14);
+    s->yaw = (float)(int32_t)get32(b + 18) / 10000.0f;
+    for (int k = 0; k < 2; k++) {
+        const uint8_t *q = b + 22 + k * 3;
+        s->p[k] = (Portal){ (q[0] & 0x80) != 0, q[1], q[2], DIRS[q[0] & 3][0], DIRS[q[0] & 3][1] };
+    }
+    s->ncube = b[28];
+    for (int i = 0; i < s->ncube; i++) {
+        const uint8_t *q = b + SNAP_HEAD + i * SNAP_CUBE;
+        s->cube[i] = (CoopCube){ q[0], q[1], get16(q + 2), getf(q + 4), getf(q + 8), getf(q + 12) };
+    }
+    return true;
 }
 
 /* ---- receiver thread ---------------------------------------------------- */
 
+static void push_event(Net *n, const NetEvent *e)
+{
+    if (n->nev < NET_MAX_EVENTS)
+        n->ev[n->nev++] = *e;
+}
+
 static void handle(Net *n, int type, const uint8_t *p, size_t len)
 {
+    NetEvent e;
+    memset(&e, 0, sizeof e);
+    n->last_rx = mono_ms();
     switch (type) {
     case M_HELLO:
         if (len >= 26) {
+            n->peer_version = get16(p);
             memcpy(n->peer_name, p + 2, 24);
             n->peer_name[23] = '\0';
             n->got_hello = true;
         }
         break;
     case M_LEVEL:
-        if (len >= 1 && (size_t)p[0] + 1 <= len) {
-            size_t il = p[0];
+        if (len >= 4 && (size_t)p[3] + 4 <= len) {
+            size_t il = p[3];
+            n->level_round = p[0];
+            n->level_index = p[1];
+            n->level_total = p[2];
             if (il >= sizeof n->level_id)
                 il = sizeof n->level_id - 1;
-            memcpy(n->level_id, p + 1, il);
+            memcpy(n->level_id, p + 4, il);
             n->level_id[il] = '\0';
-            size_t tl = len - 1 - p[0];
+            size_t tl = len - 4 - p[3];
             free(n->level_text);
             n->level_text = malloc(tl + 1);
             if (n->level_text) {
-                memcpy(n->level_text, p + 1 + p[0], tl);
+                memcpy(n->level_text, p + 4 + p[3], tl);
                 n->level_text[tl] = '\0';
                 n->level_len = tl;
                 n->level_ready = true;
+                n->go = false; /* a new chamber: nothing of the old one counts any more */
+                n->has_snap = false;
+                n->nev = 0;
             }
         }
         break;
@@ -145,24 +256,55 @@ static void handle(Net *n, int type, const uint8_t *p, size_t len)
     case M_GO:
         n->go = true;
         break;
-    case M_POS:
-        if (len >= 21) {
-            n->ptick = get32(p);
-            n->px = (float)(int32_t)get32(p + 4) / 256.0f;
-            n->py = (float)(int32_t)get32(p + 8) / 256.0f;
-            n->pz = (float)(int32_t)get32(p + 12) / 256.0f;
-            n->pyaw = (float)(int32_t)get32(p + 16) / 10000.0f;
-            n->pdead = p[20] & 1;
-            n->has_pos = true;
+    case M_SNAP: {
+        CoopSnap s;
+        uint8_t round;
+        if (unpack_snap(p, len, &round, &s)) {
+            n->snap = s;
+            n->snap_round = round;
+            n->snap_seq++;
+            n->has_snap = true;
+        }
+        break;
+    }
+    case M_COIN:
+        if (len >= 3) {
+            e.type = NE_COIN;
+            e.round = p[0];
+            e.a = p[1];
+            e.b = p[2];
+            push_event(n, &e);
+        }
+        break;
+    case M_PING:
+        if (len >= 13) {
+            e.type = NE_PING;
+            e.round = p[0];
+            e.x = getf(p + 1);
+            e.y = getf(p + 5);
+            e.z = getf(p + 9);
+            push_event(n, &e);
+        }
+        break;
+    case M_RESTART:
+        if (len >= 1) {
+            e.type = NE_RESTART;
+            e.round = p[0];
+            n->has_snap = false; /* the snapshot we hold is from the round that just ended */
+            push_event(n, &e);
         }
         break;
     case M_FINISH:
-        if (len >= 8) {
-            n->peer_ticks = get32(p);
-            n->peer_deaths = get16(p + 4);
-            n->peer_shots = get16(p + 6);
-            n->peer_finished = true;
+        if (len >= 5) {
+            e.type = NE_FINISH;
+            e.round = p[0];
+            e.ticks = get32(p + 1);
+            push_event(n, &e);
         }
+        break;
+    case M_ECHO_R:
+        if (len >= 4)
+            n->rtt_ms = (int)((uint32_t)mono_ms() - get32(p));
         break;
     case M_BYE:
         n->peer_quit = true;
@@ -184,6 +326,8 @@ static void *net_thread(void *arg)
         pthread_mutex_lock(&n->mu);
         handle(n, hdr[0], buf, len);
         pthread_mutex_unlock(&n->mu);
+        if (hdr[0] == M_ECHO && len >= 4)
+            send_msg(n, M_ECHO_R, buf, 4); /* straight back: the sender measures the round trip */
         if (hdr[0] == M_BYE)
             break;
     }
@@ -326,6 +470,11 @@ int net_start(Net *n, int fd, bool host)
     n->fd = fd;
     n->is_host = host;
     n->connected = true;
+    n->rtt_ms = -1;
+    n->last_rx = mono_ms();
+    /* a partner that stopped reading must not be able to block us for long */
+    struct timeval tv = { 4, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
     pthread_mutex_init(&n->mu, NULL);
     pthread_mutex_init(&n->send_mu, NULL);
     if (pthread_create(&n->th, NULL, net_thread, n) != 0) {
@@ -354,6 +503,34 @@ void net_close(Net *n)
     pthread_mutex_destroy(&n->send_mu);
 }
 
+void net_new_round(Net *n)
+{
+    pthread_mutex_lock(&n->mu);
+    n->has_snap = false;
+    n->nev = 0;
+    n->peer_ready = false;
+    n->go = false;
+    pthread_mutex_unlock(&n->mu);
+}
+
+void net_view(Net *n, NetView *v)
+{
+    pthread_mutex_lock(&n->mu);
+    v->connected = n->connected && !n->peer_quit;
+    v->has_snap = n->has_snap;
+    v->level_ready = n->level_ready;
+    v->snap_round = n->snap_round;
+    v->snap_seq = n->snap_seq;
+    v->snap = n->snap;
+    v->nev = n->nev;
+    memcpy(v->ev, n->ev, (size_t)n->nev * sizeof *n->ev);
+    n->nev = 0;
+    v->rtt_ms = n->rtt_ms;
+    v->last_rx = n->last_rx;
+    snprintf(v->name, sizeof v->name, "%s", n->peer_name[0] ? n->peer_name : "partner");
+    pthread_mutex_unlock(&n->mu);
+}
+
 /* ---- senders -------------------------------------------------------------- */
 
 void net_send_hello(Net *n)
@@ -365,20 +542,23 @@ void net_send_hello(Net *n)
     send_msg(n, M_HELLO, b, sizeof b);
 }
 
-void net_send_level(Net *n, const char *id, const char *text, size_t len)
+void net_send_level(Net *n, uint8_t round, int index, int total, const char *id, const char *text, size_t len)
 {
     size_t il = strlen(id);
     if (il > 63)
         il = 63;
     if (len > 60000)
         len = 60000;
-    uint8_t *b = malloc(1 + il + len);
+    uint8_t *b = malloc(4 + il + len);
     if (!b)
         return;
-    b[0] = (uint8_t)il;
-    memcpy(b + 1, id, il);
-    memcpy(b + 1 + il, text, len);
-    send_msg(n, M_LEVEL, b, 1 + il + len);
+    b[0] = round;
+    b[1] = (uint8_t)index;
+    b[2] = (uint8_t)total;
+    b[3] = (uint8_t)il;
+    memcpy(b + 4, id, il);
+    memcpy(b + 4 + il, text, len);
+    send_msg(n, M_LEVEL, b, 4 + il + len);
     free(b);
 }
 
@@ -392,25 +572,49 @@ void net_send_go(Net *n)
     send_msg(n, M_GO, NULL, 0);
 }
 
-void net_send_pos(Net *n, const Game *g)
+void net_send_snap(Net *n, uint8_t round, const CoopSnap *s)
 {
-    uint8_t b[21];
-    put32(b, g->tick);
-    put32(b + 4, (uint32_t)(int32_t)lroundf(g->px * 256.0f));
-    put32(b + 8, (uint32_t)(int32_t)lroundf(g->py * 256.0f));
-    put32(b + 12, (uint32_t)(int32_t)lroundf(g->pz * 256.0f));
-    put32(b + 16, (uint32_t)(int32_t)lroundf(g->yaw * 10000.0f));
-    b[20] = (uint8_t)(g->dead ? 1 : 0);
-    send_msg(n, M_POS, b, sizeof b);
+    int queued = 0;
+    if (n->fd < 0 || (ioctl(n->fd, TIOCOUTQ, &queued) == 0 && queued > QUEUE_LIMIT))
+        return; /* the link is behind: the next snapshot will do */
+    uint8_t b[SNAP_MAX];
+    send_msg(n, M_SNAP, b, pack_snap(b, round, s));
 }
 
-void net_send_finish(Net *n, uint32_t ticks, int deaths, int shots)
+void net_send_coin(Net *n, uint8_t round, int x, int y)
 {
-    uint8_t b[8];
-    put32(b, ticks);
-    put16(b + 4, (uint16_t)deaths);
-    put16(b + 6, (uint16_t)shots);
+    uint8_t b[3] = { round, (uint8_t)x, (uint8_t)y };
+    send_msg(n, M_COIN, b, sizeof b);
+}
+
+void net_send_ping(Net *n, uint8_t round, float x, float y, float z)
+{
+    uint8_t b[13];
+    b[0] = round;
+    putf(b + 1, x);
+    putf(b + 5, y);
+    putf(b + 9, z);
+    send_msg(n, M_PING, b, sizeof b);
+}
+
+void net_send_restart(Net *n, uint8_t round)
+{
+    send_msg(n, M_RESTART, &round, 1);
+}
+
+void net_send_finish(Net *n, uint8_t round, uint32_t ticks)
+{
+    uint8_t b[5];
+    b[0] = round;
+    put32(b + 1, ticks);
     send_msg(n, M_FINISH, b, sizeof b);
+}
+
+void net_send_echo(Net *n)
+{
+    uint8_t b[4];
+    put32(b, (uint32_t)mono_ms());
+    send_msg(n, M_ECHO, b, sizeof b);
 }
 
 void net_send_bye(Net *n)

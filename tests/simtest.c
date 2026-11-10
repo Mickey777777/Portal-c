@@ -6,17 +6,24 @@
  *   2. replays are deterministic: the recorded inputs reproduce the run
  *   3. rift physics: velocity and view direction rotate through a rift
  *   4. the records file round-trips under fcntl locking
+ *   5. every co-op chamber is solvable by two players: two simulations run
+ *      side by side and exchange snapshots (coop.c) like the network would,
+ *      once directly and once with every snapshot arriving 0.1 s late
+ *   6. the rules that settle a cube or a wall face claimed by both players
  *
  * Script words:
  *   g X Y   walk to (X,Y)          t DEG    face DEG (0=east, 90=south)
  *   f N     walk forward N ticks   w N      wait N ticks
  *   A / B   fire blue / orange     e        grab / drop cube
  *   J X Y   jump, then walk to (X,Y)
+ *   @1 @2   co-op: the words that follow are for this player (the other waits)
  *
  * usage: simtest LEVEL_DIR [REPLAY_OUT_DIR]
  */
+#include "coop.h"
 #include "game.h"
 #include "level.h"
+#include "look.h"
 #include "records.h"
 #include "replay.h"
 
@@ -53,20 +60,81 @@ static const Solution SOLUTIONS[] = {
                         "g 11.4 8.5 t 180 e g 13 8.5 g 19.3 8.5" },
 };
 
+/* co-op chambers: two players take turns acting, the other one stands still */
+static const Solution COOP_SOLUTIONS[] = {
+    { "01_hold_the_door.lvl", "@1 g 4.5 3.5 @2 g 6.5 2.5 g 8.5 2.5 g 10.5 3.5 @1 g 6.5 4.5 g 8.5 4.5 g 14.7 3.5 "
+                              "@2 g 14.7 3.5" },
+    { "02_counterweight.lvl", "@2 g 7.5 3.5 @1 g 6.5 2.5 g 3.4 2.5 t 180 e g 6.5 2.5 g 10.8 4.5 t 0 e w 20 g 10.3 4.5 g 11.5 2.5 "
+                              "@2 g 12.5 2.5 g 14.5 2.5 g 16.5 3.5 @1 g 12.5 4.5 g 14.5 4.5 g 18.7 3.5 @2 g 18.7 3.5" },
+    { "03_leap_of_faith.lvl", "@2 g 4.5 4.5 @1 g 6.5 2.5 t 0 f 12 w 100 g 18.5 2.5 @2 g 6.5 5.5 g 14.5 5.5 g 20.7 3.5 "
+                              "@1 g 20.7 3.5" },
+    { "04_lend_a_rift.lvl", "@1 g 3.5 2.5 t 90 A g 17.5 2.5 t 90 B @2 g 3.5 7.5 t 90 f 30 g 17.5 5.5 "
+                            "@1 g 19.5 2.5 g 19.5 4.5 g 19.7 6.5 @2 g 19.7 6.5" },
+    { "05_courier.lvl", "@2 g 3.5 2.5 t 90 A g 14.5 2.5 t 90 B @1 g 14.5 7.5 t 90 f 14 g 3.5 6.6 t -90 e g 3.5 7.5 t 90 "
+                        "f 14 g 13.1 5.5 t 180 e w 20 g 16.5 5.5 g 18.5 5.5 @2 g 19.5 2.5 g 19.5 4.5 g 20.7 6.5 "
+                        "@1 g 20.7 6.5" },
+    { "06_runway.lvl", "@1 t 0 A g 4.5 5.5 g 11.5 5.5 t -104.04 B g 4.5 5.5 g 4.5 3.5 @2 g 17.5 3.5 t 180 A g 15.5 5.5 "
+                       "g 13.5 5.5 t -75.96 B g 16.5 5.5 @1 t 0 f 12 w 110 g 20.7 3.5 @2 g 20.7 3.5" },
+};
+
 static Game G;
 static RpRecorder REC;
 
+/* two players: P[0] is the first one.  Snapshots travel through a delay line
+ * of LAG ticks, like a network link would add. */
+#define MAX_LAG 16
+static Game P[2];
+static bool COOP;
+static int ACT, LAG;
+static CoopSnap WIRE[2][MAX_LAG + 1];
+static uint32_t WIRE_N;
+
+static Game *cur(void)
+{
+    return COOP ? &P[ACT] : &G;
+}
+
+static bool done(void)
+{
+    return COOP ? P[0].won && P[1].won : G.won;
+}
+
+static void coop_exchange(void)
+{
+    int slot = (int)(WIRE_N % (uint32_t)(LAG + 1));
+    for (int k = 0; k < 2; k++) {
+        if (P[k].fx & FX_COIN)
+            game_take_coin(&P[1 - k], P[k].coin_x, P[k].coin_y);
+        if (P[k].won && !P[1 - k].won)
+            game_finish(&P[1 - k], P[k].win_tick);
+        if (WIRE_N >= (uint32_t)LAG) { /* what this player sent LAG ticks ago arrives now */
+            CoopSnap old = WIRE[k][(slot + 1) % (LAG + 1)];
+            if (LAG == 0)
+                coop_snap(&P[k], &old);
+            coop_apply(&P[1 - k], &old, k == 1, 1.0f);
+        }
+        coop_snap(&P[k], &WIRE[k][slot]);
+    }
+    WIRE_N++;
+}
+
 static void tick(uint16_t btn, bool has_aim, float yaw)
 {
-    TickInput in = { btn, has_aim, yaw, 0.0f };
-    rp_rec_push(&REC, G.tick, &in);
-    game_tick(&G, &in);
+    TickInput in = { btn, has_aim, yaw, 0.0f }, idle = { 0, false, 0.0f, 0.0f };
+    if (!COOP) {
+        rp_rec_push(&REC, G.tick, &in);
+        game_tick(&G, &in);
+        return;
+    }
+    game_tick(&P[ACT], &in);
+    game_tick(&P[1 - ACT], &idle);
+    coop_exchange();
 }
 
 static void walk_to(float tx, float ty)
 {
-    for (int i = 0; i < 900 && !G.won; i++) {
-        float dx = tx - G.px, dy = ty - G.py;
+    for (int i = 0; i < 900 && !done(); i++) {
+        float dx = tx - cur()->px, dy = ty - cur()->py;
         if (dx * dx + dy * dy < 0.12f * 0.12f)
             return;
         tick(IN_FWD, true, atan2f(dy, dx));
@@ -78,7 +146,7 @@ static void run_script(const char *script)
     char buf[1024];
     snprintf(buf, sizeof buf, "%s", script);
     char *save = NULL;
-    for (char *w = strtok_r(buf, " ", &save); w && !G.won; w = strtok_r(NULL, " ", &save)) {
+    for (char *w = strtok_r(buf, " ", &save); w && !done(); w = strtok_r(NULL, " ", &save)) {
         char c = w[0];
         float a = 0, b = 0;
         if (c == 'g' || c == 'J') {
@@ -88,19 +156,139 @@ static void run_script(const char *script)
             a = (float)atof(strtok_r(NULL, " ", &save));
         }
         switch (c) {
+        case '@': ACT = w[1] == '2' ? 1 : 0; break;
         case 'g': walk_to(a, b); break;
         case 'J': tick(IN_JUMP | IN_FWD, false, 0); walk_to(a, b); break;
         case 't': tick(0, true, a * (float)M_PI / 180.0f); break;
-        case 'f': for (int i = 0; i < (int)a && !G.won; i++) tick(IN_FWD, false, 0); break;
-        case 'w': for (int i = 0; i < (int)a && !G.won; i++) tick(0, false, 0); break;
+        case 'f': for (int i = 0; i < (int)a && !done(); i++) tick(IN_FWD, false, 0); break;
+        case 'w': for (int i = 0; i < (int)a && !done(); i++) tick(0, false, 0); break;
         case 'A': tick(IN_FIRE_A, false, 0); break;
         case 'B': tick(IN_FIRE_B, false, 0); break;
         case 'e': tick(IN_USE, false, 0); break;
         default: printf("  bad word %s\n", w); return;
         }
+        if (getenv("SIMTEST_TRACE") && COOP)
+            printf("\n    %-3s P1 %5.2f,%5.2f held %2d  P2 %5.2f,%5.2f held %2d  doors %d  cube %.2f,%.2f,%.2f", w, P[0].px,
+                   P[0].py, P[0].held, P[1].px, P[1].py, P[1].held, game_door_mask(&P[ACT]), P[ACT].cube[0].x,
+                   P[ACT].cube[0].y, P[ACT].cube[0].z);
     }
-    for (int i = 0; i < 300 && !G.won; i++)
+    for (int i = 0; i < 300 && !done(); i++)
         tick(0, false, 0);
+}
+
+static void coop_begin(const Level *lv, int lag)
+{
+    COOP = true;
+    ACT = 0;
+    LAG = lag;
+    WIRE_N = 0;
+    game_init_coop(&P[0], lv, 0);
+    game_init_coop(&P[1], lv, 1);
+}
+
+static void test_coop_level(const char *dir, const Solution *s)
+{
+    char path[1024], err[128];
+    snprintf(path, sizeof path, "%s/coop/%s", dir, s->file);
+    Level lv;
+    printf("coop/%-19s ", s->file);
+    if (level_load(path, &lv, err, sizeof err) < 0) {
+        printf("\n");
+        CHECK(0, "%s: %s", s->file, err);
+        return;
+    }
+    CHECK(lv.two, "%s has no start for the second player", s->file);
+    static const int LAGS[2] = { 0, 6 };
+    for (int v = 0; v < 2; v++) {
+        coop_begin(&lv, LAGS[v]);
+        run_script(s->script);
+        bool ok = P[0].won && P[1].won;
+        if (!ok) {
+            printf("\n");
+            CHECK(0, "%s not solved (lag %d): P1 %.2f,%.2f%s  P2 %.2f,%.2f%s  deaths %d+%d  doors %d", s->file, LAGS[v],
+                  P[0].px, P[0].py, P[0].at_exit ? " at exit" : "", P[1].px, P[1].py, P[1].at_exit ? " at exit" : "",
+                  P[0].deaths, P[1].deaths, game_door_mask(&P[0]));
+            COOP = false;
+            return;
+        }
+        if (v == 0) {
+            char tb[16];
+            fmt_time(P[0].win_tick, tb, sizeof tb);
+            printf("solved in %-8s deaths %d  ", tb, P[0].deaths + P[1].deaths);
+        } else {
+            printf("with 0.1 s lag: solved\n");
+        }
+    }
+    COOP = false;
+}
+
+static void test_coop_rules(void)
+{
+    printf("co-op claims             ");
+    Level lv;
+    level_blank(&lv, 12, 8);
+    lv.sx = 3;
+    lv.sy = 3;
+    lv.two = true;
+    lv.tx = 5;
+    lv.ty = 3;
+    lv.tface = 2;
+    lv.ncube = 1;
+    lv.cx[0] = 4;
+    lv.cy[0] = 3;
+    coop_begin(&lv, 3);
+    /* both grab the cube between them in the same tick */
+    TickInput use = { IN_USE, false, 0.0f, 0.0f }, idle = { 0, false, 0.0f, 0.0f };
+    game_tick(&P[0], &use);
+    game_tick(&P[1], &use);
+    CHECK(P[0].held == 0 && P[1].held == 0, "both should have grabbed it at first");
+    coop_exchange();
+    for (int i = 0; i < 20; i++) {
+        game_tick(&P[0], &idle);
+        game_tick(&P[1], &idle);
+        coop_exchange();
+    }
+    CHECK(P[0].held == 0 && !P[0].cube[0].remote, "the first player keeps a cube grabbed at the same time");
+    CHECK(P[1].held == -1 && P[1].cube[0].remote && P[1].cube[0].held, "the second player lets go and sees it carried");
+    /* the first player drops it, the second one takes it over */
+    game_tick(&P[0], &use);
+    game_tick(&P[1], &idle);
+    coop_exchange();
+    for (int i = 0; i < 40; i++) {
+        game_tick(&P[0], &idle);
+        game_tick(&P[1], &idle);
+        coop_exchange();
+    }
+    CHECK(P[0].held == -1 && !P[1].cube[0].held, "dropped cube should be free on both sides");
+    P[1].px = P[1].cube[0].x + 0.8f; /* step up to it */
+    game_tick(&P[0], &idle);
+    game_tick(&P[1], &use);
+    coop_exchange();
+    for (int i = 0; i < 20; i++) {
+        game_tick(&P[0], &idle);
+        game_tick(&P[1], &idle);
+        coop_exchange();
+    }
+    CHECK(P[1].held == 0 && P[0].cube[0].remote && P[0].cube[0].held, "the second player carries it now");
+    CHECK(fabsf(P[0].cube[0].x - P[1].cube[0].x) < 0.01f, "both sides see the cube in the same place");
+
+    /* both open a rift on the same wall face in the same tick */
+    coop_begin(&lv, 3);
+    TickInput fire = { IN_FIRE_A, true, (float)M_PI, 0.0f };
+    P[1].py = P[0].py; /* same row, both look west at the same panel */
+    game_tick(&P[0], &fire);
+    game_tick(&P[1], &fire);
+    CHECK(P[0].p[0].on && P[1].p[0].on, "both shots should land at first");
+    coop_exchange();
+    for (int i = 0; i < 20; i++) {
+        game_tick(&P[0], &idle);
+        game_tick(&P[1], &idle);
+        coop_exchange();
+    }
+    CHECK(P[0].p[0].on && !P[0].p[2].on, "the first player's rift stays on a face both claimed");
+    CHECK(!P[1].p[0].on && P[1].p[2].on, "the second player's closes and shows the partner's");
+    printf("cube and wall-face ties go to the first player\n");
+    COOP = false;
 }
 
 static void test_level(const char *dir, const char *outdir, const Solution *s)
@@ -114,6 +302,7 @@ static void test_level(const char *dir, const char *outdir, const Solution *s)
         CHECK(0, "%s: %s", s->file, err);
         return;
     }
+    COOP = false;
     game_init(&G, &lv);
     rp_rec_reset(&REC);
     run_script(s->script);
@@ -216,6 +405,216 @@ static void test_records(void)
         printf("  (could not remove %s)\n", dir);
 }
 
+/* ---- mouse look (look.c): a view that follows it the way the game does ----------------- */
+
+static float LYAW, LPITCH;
+
+static void look_run(Look *L, int ticks)
+{
+    for (int i = 0; i < ticks; i++) {
+        TickInput in;
+        memset(&in, 0, sizeof in);
+        look_tick(L, LYAW, LPITCH, &in);
+        if (in.has_aim) {
+            LYAW = in.aim;
+            LPITCH = fminf(fmaxf(in.pitch, -PITCH_MAX), PITCH_MAX);
+        }
+    }
+}
+
+/* the pointer glides to (x, y), a report per cell and `per` reports per tick */
+static void look_glide(Look *L, int x, int y, int w, int h, int per)
+{
+    int n = 0;
+    while (L->x != x || L->y != y) {
+        int nx = L->x + (x > L->x) - (x < L->x), ny = L->y + (y > L->y) - (y < L->y);
+        look_pointer(L, nx, ny, w, h);
+        if (++n % per == 0)
+            look_run(L, 1);
+    }
+    look_run(L, 20); /* let the view catch up */
+}
+
+static Look look_at_centre(int mode, int w, int h)
+{
+    Look L;
+    memset(&L, 0, sizeof L);
+    L.mode = mode;
+    L.sens = LOOK_SENS_DEF;
+    look_reset(&L);
+    LYAW = LPITCH = 0.0f;
+    look_pointer(&L, w / 2, h / 2, w, h);
+    look_run(&L, 5);
+    return L;
+}
+
+static void test_look(void)
+{
+    const int W = 200, H = 50;
+    const float cell = 4.5f / (float)W, row = 2.2f / (float)H;
+
+    /* moving the mouse turns the view by as much, and a still mouse leaves it alone */
+    Look L = look_at_centre(LOOK_MOVE, W, H);
+    CHECK(LYAW == 0.0f && LPITCH == 0.0f, "the first report must not move the view (%.3f %.3f)", LYAW, LPITCH);
+    look_glide(&L, W / 2 + 20, H / 2, W, H, 2);
+    CHECK(fabsf(LYAW - 20.0f * cell) < 1e-3f, "20 cells right: yaw %.4f, expected %.4f", LYAW, 20.0f * cell);
+    look_glide(&L, W / 2 + 20, H / 2 - 5, W, H, 2);
+    CHECK(fabsf(LPITCH - 5.0f * row) < 1e-3f, "5 rows up: pitch %.4f, expected %.4f", LPITCH, 5.0f * row);
+    float y0 = LYAW, p0 = LPITCH;
+    look_run(&L, 300);
+    CHECK(LYAW == y0 && LPITCH == p0, "a resting pointer in the middle must not turn the view");
+    look_glide(&L, W / 2, H / 2, W, H, 2);
+    CHECK(fabsf(LYAW) < 1e-3f && fabsf(LPITCH) < 1e-3f, "back at the centre: %.4f %.4f", LYAW, LPITCH);
+
+    /* pushed against the right edge of a full-screen window: the view goes on turning */
+    L = look_at_centre(LOOK_MOVE, W, H);
+    look_glide(&L, W - 1, H / 2, W, H, 3);
+    y0 = LYAW;
+    look_run(&L, 60);
+    CHECK(LYAW - y0 > 3.0f && LYAW - y0 < 3.4f, "a second in the last column turned %.2f rad, expected the turn keys' 3.2", LYAW - y0);
+    CHECK(L.steer == 1.0f, "steer %.2f in the last column", L.steer);
+
+    /* ... slowly where the band begins, faster towards the edge, and not at all inside */
+    L = look_at_centre(LOOK_MOVE, W, H);
+    look_glide(&L, W - 21, H / 2, W, H, 3); /* just inside: the band is the outer 20 cells */
+    y0 = LYAW;
+    look_run(&L, 60);
+    CHECK(LYAW == y0, "no turning 21 cells from the edge of a %d wide window", W);
+    look_glide(&L, W - 20, H / 2, W, H, 3);
+    y0 = LYAW;
+    look_run(&L, 60);
+    float slow = LYAW - y0;
+    look_glide(&L, W - 10, H / 2, W, H, 3);
+    y0 = LYAW;
+    look_run(&L, 60);
+    float mid = LYAW - y0;
+    CHECK(slow > 0.0f && slow < 0.1f && mid > 0.8f && mid < 1.6f, "band speeds: %.3f rad/s where it begins, %.3f half way", slow, mid);
+
+    /* the left edge turns the other way */
+    L = look_at_centre(LOOK_MOVE, W, H);
+    look_glide(&L, 0, H / 2, W, H, 3);
+    y0 = LYAW;
+    look_run(&L, 60);
+    CHECK(LYAW - y0 < -3.0f, "a second in the first column turned %.2f rad", LYAW - y0);
+
+    /* a corner does both */
+    L = look_at_centre(LOOK_MOVE, W, H);
+    LPITCH = -0.5f;
+    look_glide(&L, W - 1, 0, W, H, 3);
+    y0 = LYAW;
+    look_run(&L, 60);
+    CHECK(LYAW - y0 > 3.0f && LPITCH == PITCH_MAX, "top right corner: turned %.2f rad, pitch %.2f", LYAW - y0, LPITCH);
+
+    /* the pointer came in at the top of the window: you can still look up, and down again at once */
+    memset(&L, 0, sizeof L);
+    L.sens = LOOK_SENS_DEF;
+    look_reset(&L);
+    LYAW = LPITCH = 0.0f;
+    look_pointer(&L, W / 2, 1, W, H);
+    look_run(&L, 90);
+    CHECK(LPITCH == PITCH_MAX && LYAW == 0.0f, "resting in the top rows: pitch %.2f yaw %.2f", LPITCH, LYAW);
+    look_glide(&L, W / 2, 6, W, H, 2); /* out of the band, which is the outer 6 rows */
+    p0 = LPITCH;
+    look_glide(&L, W / 2, 16, W, H, 2);
+    CHECK(p0 > 0.7f && fabsf(LPITCH - (p0 - 10.0f * row)) < 1e-3f, "10 rows down from %.3f: pitch %.3f", p0, LPITCH);
+    look_glide(&L, W / 2, H - 1, W, H, 2);
+    look_run(&L, 90);
+    CHECK(LPITCH == -PITCH_MAX, "bottom row: pitch %.2f", LPITCH);
+
+    /* nobody may be there: a rest turns the view one and a half times round, any movement starts it again */
+    L = look_at_centre(LOOK_MOVE, W, H);
+    look_glide(&L, W - 1, H / 2, W, H, 3);
+    look_pointer(&L, W - 1, H / 2, W, H); /* the rest begins with the last report */
+    float total = 0.0f;
+    for (int i = 0; i < 20 * TICK_HZ; i++) {
+        float before = LYAW;
+        look_run(&L, 1);
+        total += LYAW - before;
+    }
+    CHECK(L.tired && total > 9.0f && total < 9.8f, "a 20 s rest at the edge turned %.2f rad, expected about 3 pi", total);
+    y0 = LYAW;
+    look_pointer(&L, W - 1, H / 2 + 1, W, H);
+    look_run(&L, 30);
+    CHECK(!L.tired && LYAW - y0 > 1.4f, "moving the mouse along the edge should start the turn again (%.2f)", LYAW - y0);
+
+    /* out on the right, back in near the middle: the view does not jump to the new place */
+    L = look_at_centre(LOOK_MOVE, W, H);
+    look_glide(&L, W - 1, H / 2, W, H, 3);
+    look_run(&L, 30);
+    y0 = LYAW;
+    look_pointer(&L, W / 2 + 10, H / 2 + 8, W, H);
+    look_run(&L, 30);
+    CHECK(LYAW == y0 && LPITCH == 0.0f, "re-entry moved the view by %.3f rad, pitch %.3f", LYAW - y0, LPITCH);
+    look_glide(&L, W / 2, H / 2 + 8, W, H, 2);
+    CHECK(fabsf(LYAW - (y0 - 10.0f * cell)) < 1e-3f, "after re-entry the mouse looks again: %.4f", LYAW - y0);
+
+    /* a burst of reports that arrive together (a slow link) is one big step, not a re-entry */
+    L = look_at_centre(LOOK_MOVE, W, H);
+    look_pointer(&L, W / 2 + 70, H / 2, W, H);
+    look_run(&L, 30);
+    CHECK(fabsf(LYAW - 70.0f * cell) < 1e-3f, "a 70 cell step from the middle turned %.3f, expected %.3f", LYAW, 70.0f * cell);
+
+    /* after a pause the pointer is somewhere else: the next report only says where */
+    look_reset(&L);
+    LYAW = LPITCH = 0.0f;
+    look_run(&L, 30);
+    look_pointer(&L, 30, 30, W, H);
+    look_run(&L, 30);
+    CHECK(LYAW == 0.0f && LPITCH == 0.0f, "the report after a reset moved the view (%.3f %.3f)", LYAW, LPITCH);
+
+    /* looking further than the limit is not owed back */
+    L = look_at_centre(LOOK_MOVE, W, H);
+    L.sens = LOOK_SENS_N - 1;
+    look_glide(&L, W / 2, H / 2 - 15, W, H, 2); /* 15 rows at twice the speed = 1.32 rad, the limit is 1 */
+    look_glide(&L, W / 2, H / 2 - 12, W, H, 2);
+    CHECK(fabsf(LPITCH - (PITCH_MAX - 6.0f * row)) < 1e-3f, "3 rows back from beyond the limit: pitch %.3f", LPITCH);
+    look_glide(&L, W / 2 + 10, H / 2 - 12, W, H, 2);
+    CHECK(fabsf(LYAW - 20.0f * cell) < 1e-3f, "highest sensitivity is twice the middle one: %.4f", LYAW);
+
+    /* joystick: off-centre turns, the centre is still, the last column works, the height is the pitch */
+    L = look_at_centre(LOOK_STICK, W, H);
+    look_run(&L, 60);
+    CHECK(LYAW == 0.0f && fabsf(LPITCH) < 0.05f, "joystick at the centre: %.3f %.3f", LYAW, LPITCH);
+    look_pointer(&L, W - 1, H / 2, W, H);
+    y0 = LYAW;
+    look_run(&L, 60);
+    CHECK(LYAW - y0 > 3.2f, "joystick in the last column turned %.2f rad in a second", LYAW - y0);
+    look_pointer(&L, W / 2, 2, W, H);
+    y0 = LYAW;
+    look_run(&L, 60);
+    CHECK(LYAW == y0 && fabsf(LPITCH - PITCH_MAX) < 1e-4f, "joystick at the top centre: turned %.3f, pitch %.2f", LYAW - y0, LPITCH);
+    look_pointer(&L, W * 3 / 4, H / 2, W, H);
+    total = 0.0f;
+    for (int i = 0; i < 60 * TICK_HZ; i++) {
+        float before = LYAW;
+        look_run(&L, 1);
+        total += LYAW - before;
+    }
+    CHECK(L.tired && total > 9.0f && total < 9.8f, "joystick left alone for a minute turned %.2f rad", total);
+
+    /* whatever arrives - reports from outside the window, resizes, resets, mode changes - the view stays sane */
+    unsigned rnd = 12345u;
+    bool sane = true;
+    L = look_at_centre(LOOK_MOVE, W, H);
+    for (int i = 0; i < 200000 && sane; i++) {
+        rnd = rnd * 1664525u + 1013904223u;
+        unsigned r = rnd >> 8;
+        int w = (r & 1024) ? W : 60 + (int)(r % 240), h = (r & 2048) ? H : 16 + (int)(r % 60);
+        switch (r % 13) {
+        case 0: look_reset(&L); break;
+        case 1: L.mode = L.mode == LOOK_MOVE ? LOOK_STICK : LOOK_MOVE; break;
+        case 2: L.sens = (int)(r >> 4) % LOOK_SENS_N; break;
+        case 3: case 4: case 5: look_pointer(&L, (int)(r >> 3) % (w + 40) - 20, (int)(r >> 5) % (h + 20) - 10, w, h); break;
+        default: look_run(&L, 1 + (int)(r % 7)); break;
+        }
+        sane = isfinite(LYAW) && fabsf(LPITCH) <= PITCH_MAX && fabsf(L.steer) <= 1.0f && fabsf(L.tilt) <= 1.0f &&
+               fabsf(L.dyaw) < 100.0f && L.coast <= 3.0f * (float)M_PI + 0.1f;
+        LYAW = atan2f(sinf(LYAW), cosf(LYAW)); /* as the game does */
+    }
+    CHECK(sane, "random pointer reports broke the view: yaw %f pitch %f steer %f tilt %f", LYAW, LPITCH, L.steer, L.tilt);
+    printf("%-24s edges and corners keep turning, a rest stops after 1.5 turns\n", "mouse look");
+}
+
 int main(int argc, char **argv)
 {
     const char *dir = argc > 1 ? argv[1] : "levels";
@@ -223,7 +622,11 @@ int main(int argc, char **argv)
     printf("== Portal-c simulation tests ==\n");
     for (size_t i = 0; i < sizeof SOLUTIONS / sizeof *SOLUTIONS; i++)
         test_level(dir, outdir, &SOLUTIONS[i]);
+    for (size_t i = 0; i < sizeof COOP_SOLUTIONS / sizeof *COOP_SOLUTIONS; i++)
+        test_coop_level(dir, &COOP_SOLUTIONS[i]);
+    test_coop_rules();
     test_physics();
+    test_look();
     test_records();
     rp_rec_free(&REC);
     printf("%s (%d failure%s)\n", g_fail ? "FAILED" : "ALL PASSED", g_fail, g_fail == 1 ? "" : "s");

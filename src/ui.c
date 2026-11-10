@@ -76,11 +76,8 @@ void ui_logo(int y, int anim)
             bool left = col < 23;
             int shade = ((col + anim / 4) % 12) < 2;
             uint32_t fg = left ? (shade ? 117 : C_BLUE2) : (shade ? 223 : C_ORANGE2);
-            if (g_ascii) {
-                bool top = c == 0x2580 || c == 0x2588, bot = c == 0x2584 || c == 0x2588;
-                (void)bot;
-                c = (c == ' ') ? ' ' : (top ? '#' : '#');
-            }
+            if (g_ascii)
+                c = c == ' ' ? ' ' : '#';
             scr_put(x0 + col * 2, y + r, c, fg, C_BG, AT_BOLD);
             scr_put(x0 + col * 2 + 1, y + r, c, fg, C_BG, AT_BOLD);
             col++;
@@ -139,15 +136,16 @@ int ui_list(UiList *L)
         for (int r = 0; r < rows && top + r < L->n; r++) {
             int i = top + r;
             bool sel = i == L->sel;
-            bool lock = L->locked && L->locked[i];
+            const UiItem *item = &L->items[i];
+            bool lock = item->locked;
             uint32_t bg = sel ? C_SEL : C_PANEL;
             uint32_t fg = lock ? 241 : sel ? 231 : C_TEXT;
             scr_fill(x + 1, py + 1 + r, w - 2, 1, ' ', fg, bg);
             if (sel)
                 scr_put(x + 2, py + 1 + r, glyph(0x25B6, '>'), C_ORANGE2, bg, AT_BOLD);
             char lab[128];
-            snprintf(lab, sizeof lab, "%s%s", lock ? "[locked] " : "", L->labels[i]);
-            int dl = (L->details && L->details[i]) ? utf8_len(L->details[i]) : 0;
+            snprintf(lab, sizeof lab, "%s%s", lock ? "[locked] " : "", item->label);
+            int dl = utf8_len(item->detail);
             int room = w - 8 - (dl ? dl + 2 : 0);
             if (room < 8)
                 room = 8;
@@ -157,7 +155,7 @@ int ui_list(UiList *L)
             }
             scr_text(x + 4, py + 1 + r, lab, fg, bg, sel ? AT_BOLD : 0);
             if (dl)
-                scr_text(x + w - 3 - dl, py + 1 + r, L->details[i], sel ? 153 : C_DIM, bg, 0);
+                scr_text(x + w - 3 - dl, py + 1 + r, item->detail, sel ? 153 : C_DIM, bg, 0);
         }
         if (top > 0)
             scr_put(x + w - 2, py, glyph(0x25B2, '^'), C_DIM, C_PANEL, 0);

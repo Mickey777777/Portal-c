@@ -4,10 +4,15 @@
  *   name: First Rift
  *   hint: one line of help shown in the HUD
  *   par: 20
+ *   face: E            which way the player looks at the start (E S W N)
+ *   face2: W           the same for the second player of a co-op chamber
  *   map:
  *   ##########
- *   #S      E#
+ *   #S  T   E#
  *   ##########
+ *
+ * Map characters: see TILE_CHARS, plus S / T = start of the first / second
+ * player and B = a cube.  A map with a T is a co-op chamber.
  *
  * System calls: opendir, readdir, closedir, stat (+ open/read/write/fsync/
  *               rename through util.c)
@@ -24,7 +29,8 @@
 static const char TILE_CHARS[T_COUNT] = {
     [T_EMPTY] = '.', [T_WALL] = '#',   [T_METAL] = 'X', [T_MESH] = ':',  [T_ACID] = '~',
     [T_EXIT] = 'E',  [T_BUTTON] = '_', [T_DOOR] = 'D',  [T_PAD_N] = '^', [T_PAD_E] = '>',
-    [T_PAD_S] = 'v', [T_PAD_W] = '<',  [T_COIN] = '*',
+    [T_PAD_S] = 'v', [T_PAD_W] = '<',  [T_COIN] = '*', [T_BUTTON2] = 'c', [T_DOOR2] = 'C',
+    [T_BUTTON3] = 'y', [T_DOOR3] = 'Y',
 };
 static const char FACE_CHARS[4] = { 'E', 'S', 'W', 'N' };
 
@@ -39,6 +45,18 @@ static int char_tile(char c)
         if (TILE_CHARS[t] == c)
             return t;
     return T_EMPTY;
+}
+
+static int char_face(const char *s, size_t len)
+{
+    while (len && isspace((unsigned char)*s)) {
+        s++;
+        len--;
+    }
+    for (int f = 0; len && f < 4; f++)
+        if (toupper((unsigned char)*s) == FACE_CHARS[f])
+            return f;
+    return 0;
 }
 
 static bool key_is(const char *p, size_t len, const char *key)
@@ -88,7 +106,7 @@ int level_parse(const char *text, size_t len, Level *lv, char *err, size_t errca
     lv->sx = lv->sy = -1;
     const char *p = text, *end = text + len;
     bool in_map = false;
-    int row = 0, last_nonblank = -1;
+    int row = 0, last_nonblank = -1, face2 = -1;
 
     while (p < end) {
         const char *nl = memchr(p, '\n', (size_t)(end - p));
@@ -105,7 +123,11 @@ int level_parse(const char *text, size_t len, Level *lv, char *err, size_t errca
                 char tmp[16];
                 copy_trim(tmp, sizeof tmp, p + 4, ll - 4);
                 lv->par = atoi(tmp);
-            } else if (key_is(p, ll, "map:"))
+            } else if (key_is(p, ll, "face:"))
+                lv->sface = char_face(p + 5, ll - 5);
+            else if (key_is(p, ll, "face2:"))
+                lv->tface = face2 = char_face(p + 6, ll - 6);
+            else if (key_is(p, ll, "map:"))
                 in_map = true;
         } else {
             if (ll == 3 && memcmp(p, "end", 3) == 0)
@@ -123,6 +145,10 @@ int level_parse(const char *text, size_t len, Level *lv, char *err, size_t errca
                 if (c == 'S') {
                     lv->sx = (int)x;
                     lv->sy = row;
+                } else if (c == 'T') {
+                    lv->two = true;
+                    lv->tx = (int)x;
+                    lv->ty = row;
                 } else if (c == 'B') {
                     if (lv->ncube < MAX_CUBES) {
                         lv->cx[lv->ncube] = (int)x;
@@ -156,22 +182,36 @@ int level_parse(const char *text, size_t len, Level *lv, char *err, size_t errca
     }
     if (lv->par <= 0)
         lv->par = 60;
+    if (face2 < 0)
+        lv->tface = lv->sface;
     return 0;
 }
 
 size_t level_serialize(const Level *lv, char *buf, size_t cap)
 {
     size_t n = 0;
-    int k = snprintf(buf, cap, "name: %s\nhint: %s\npar: %d\nface: %c\nmap:\n", lv->name, lv->hint, lv->par,
+    int k = snprintf(buf, cap, "name: %s\nhint: %s\npar: %d\nface: %c\n", lv->name, lv->hint, lv->par,
                      FACE_CHARS[lv->sface & 3]);
     if (k < 0 || (size_t)k >= cap)
         return 0;
     n = (size_t)k;
+    if (lv->two) {
+        k = snprintf(buf + n, cap - n, "face2: %c\n", FACE_CHARS[lv->tface & 3]);
+        if (k < 0 || (size_t)k >= cap - n)
+            return 0;
+        n += (size_t)k;
+    }
+    k = snprintf(buf + n, cap - n, "map:\n");
+    if (k < 0 || (size_t)k >= cap - n)
+        return 0;
+    n += (size_t)k;
     for (int y = 0; y < lv->h; y++) {
         if (n + (size_t)lv->w + 2 >= cap)
             return 0;
         for (int x = 0; x < lv->w; x++) {
             char c = level_tile_char(lv->t[y][x]);
+            if (lv->two && x == lv->tx && y == lv->ty)
+                c = 'T';
             if (x == lv->sx && y == lv->sy)
                 c = 'S';
             for (int b = 0; b < lv->ncube; b++)
@@ -250,6 +290,7 @@ int level_list(const char *dir, LevelEntry **out)
         if (level_load(e->path, tmp, err, sizeof err) == 0) {
             snprintf(e->name, sizeof e->name, "%s", tmp->name);
             e->valid = true;
+            e->two = tmp->two;
         } else {
             snprintf(e->name, sizeof e->name, "(broken: %.40s)", err);
         }

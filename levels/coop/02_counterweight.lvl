@@ -1,0 +1,12 @@
+name: Counterweight
+hint: A door opens only while EVERY button of its colour is down - and a cube is as heavy as you are. Someone has to hold the yellow door for whoever fetches it.
+par: 50
+face: E
+face2: E
+map:
+XXXXXXXXXXXXX#######
+X....X.......X.....#
+X.B..Y..S.._.D.....#
+X....X.y.....X..c..E
+X....X..T.._.C.....#
+XXXXXXXXXXXXX#######

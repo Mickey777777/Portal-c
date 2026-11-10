@@ -24,11 +24,15 @@ enum {
 };
 
 typedef struct {
+    char label[128];
+    char detail[96]; /* optional right-hand column; empty when absent */
+    bool locked;
+} UiItem;
+
+typedef struct {
     const char *title;
     const char *subtitle;
-    const char **labels;
-    const char **details; /* optional right-hand column */
-    const bool *locked;   /* optional */
+    const UiItem *items;
     int n, sel;
     const char *footer;
     const char *keys;     /* extra accepted keys, returned in .key */
