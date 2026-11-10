@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""End-to-end co-op test: two real portal-c processes play all the chambers.
+
+A host and a guest are started on pseudo terminals and connected over TCP on
+this machine.  Their keyboards are replaced by scripts (PORTAL_C_AUTOPILOT,
+see src/play.c): they wait for doors, for the partner's rifts or for the
+partner itself, like two people talking to each other would.  The first
+chamber is restarted once on the way, to check that both sides start again
+together.  Passes when both games report every chamber cleared and exit.
+
+usage: coop_e2e.py [GAME_BINARY] [PORT]        (make e2e)
+"""
+import fcntl, os, pty, select, shutil, signal, struct, sys, tempfile, termios, time
+
+game = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "./portal-c")
+port = sys.argv[2] if len(sys.argv) > 2 else "47611"
+
+# one script per chamber, in the language of tests/simtest.c plus the waits of src/play.c
+P1 = [
+    "g 4.5 3.5 R g 4.5 3.5 d 2 g 6.5 4.5 g 8.5 4.5 g 14.7 3.5",
+    "d 4 g 6.5 2.5 g 3.4 2.5 t 180 e g 6.5 2.5 g 10.8 4.5 t 0 e w 20 g 10.3 4.5 g 11.5 2.5 d 2 g 12.5 4.5 g 14.5 4.5 g 18.7 3.5",
+    "d 1 g 6.5 2.5 t 0 f 12 w 100 g 18.5 2.5 x g 20.7 3.5",
+    "g 3.5 2.5 t 90 A g 17.5 2.5 t 90 B d 1 g 19.5 2.5 g 19.5 4.5 g 19.7 6.5",
+    "p g 14.5 7.5 t 90 f 14 g 3.5 6.6 t -90 e g 3.5 7.5 t 90 f 14 g 13.1 5.5 t 180 e w 20 g 16.5 5.5 g 18.5 5.5 q x g 20.7 6.5",
+    "t 0 A g 4.5 5.5 g 11.5 5.5 t -104.04 B g 4.5 5.5 g 4.5 3.5 p t 0 f 12 w 110 g 20.7 3.5",
+]
+P2 = [
+    "d 1 g 6.5 2.5 g 8.5 2.5 g 10.5 3.5 n 8.5 4.5 w 20 g 14.7 3.5",
+    "g 7.5 3.5 d 1 g 12.5 2.5 g 14.5 2.5 g 16.5 3.5 n 14.5 4.5 w 20 g 18.7 3.5",
+    "g 4.5 4.5 n 18.5 2.5 w 10 d 2 g 6.5 5.5 g 14.5 5.5 g 20.7 3.5",
+    "p g 3.5 7.5 t 90 f 30 g 17.5 5.5 n 19.5 4.5 w 20 g 19.7 6.5",
+    "g 3.5 2.5 t 90 A g 14.5 2.5 t 90 B d 2 g 19.5 2.5 g 19.5 4.5 g 20.7 6.5",
+    "g 17.5 3.5 t 180 A g 15.5 5.5 g 13.5 5.5 t -75.96 B g 16.5 5.5 g 20.7 3.5",
+]
+
+
+work = tempfile.mkdtemp(prefix="portal-c-e2e-")
+
+
+def spawn(name, args, script):
+    home = os.path.join(work, name)
+    os.makedirs(home)
+    log = os.path.join(work, name + ".log")
+    pid, fd = pty.fork()
+    if pid == 0:
+        env = dict(os.environ, HOME=home, TERM="xterm-256color", PORTAL_C_AUTOPILOT="|".join(script),
+                   PORTAL_C_AUTOLOG=log, PORTAL_C_LOG=os.path.join(home, "perf.log"))
+        os.execve(game, [game, "--name", name] + args, env)
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+    return {"name": name, "pid": pid, "fd": fd, "log": log, "alive": True}
+
+
+procs = [spawn("host", ["--host", port], P1)]
+time.sleep(0.7)
+procs.append(spawn("guest", ["--join", "127.0.0.1:" + port], P2))
+
+deadline = time.time() + 150
+while any(p["alive"] for p in procs) and time.time() < deadline:
+    live = [p for p in procs if p["alive"]]
+    ready, _, _ = select.select([p["fd"] for p in live], [], [], 0.2)
+    for p in live:
+        if p["fd"] in ready:
+            try:
+                if not os.read(p["fd"], 65536):  # the picture itself is not looked at
+                    p["alive"] = False
+            except OSError:
+                p["alive"] = False
+        if p["alive"] and os.waitpid(p["pid"], os.WNOHANG)[0]:
+            p["alive"] = False
+
+failures = []
+for p in procs:
+    if p["alive"]:
+        failures.append(p["name"] + " did not finish in time")
+        os.kill(p["pid"], signal.SIGKILL)
+    text = open(p["log"]).read() if os.path.exists(p["log"]) else ""
+    lines = text.splitlines()
+    cleared = [l.split()[1] for l in lines if l.startswith("clear ")]
+    if cleared != [str(i + 1) for i in range(len(P1))]:
+        failures.append("%s cleared %s, expected 1..%d" % (p["name"], cleared or "nothing", len(P1)))
+    if not any(l.startswith("restart 1 ") for l in lines):
+        failures.append(p["name"] + " did not restart chamber 1 with its partner")
+    print("%-5s %s" % (p["name"], "; ".join(lines) if lines else "(no log)"))
+shutil.rmtree(work, ignore_errors=True)
+print("FAILED: " + "; ".join(failures) if failures else "co-op end to end: ALL PASSED")
+sys.exit(1 if failures else 0)

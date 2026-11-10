@@ -15,9 +15,9 @@ DEPS    := $(OBJS:.o=.d)
 # headless physics tests (no terminal needed)
 TEST_BIN  := $(OBJDIR)/simtest
 TEST_OBJS := $(OBJDIR)/simtest.o $(OBJDIR)/game.o $(OBJDIR)/level.o $(OBJDIR)/util.o \
-             $(OBJDIR)/replay.o $(OBJDIR)/records.o
+             $(OBJDIR)/replay.o $(OBJDIR)/records.o $(OBJDIR)/coop.o
 
-.PHONY: all clean run test lines FORCE
+.PHONY: all clean run test e2e lines FORCE
 
 all: $(TARGET)
 	@echo "built $(TARGET)"
@@ -44,6 +44,10 @@ $(TEST_BIN): $(TEST_OBJS)
 
 test: $(TEST_BIN)
 	./$(TEST_BIN) levels
+
+# two real game processes play every co-op chamber over TCP (needs python3)
+e2e: $(TARGET)
+	python3 tests/coop_e2e.py ./$(TARGET)
 
 run: $(TARGET)
 	./$(TARGET)
