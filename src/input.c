@@ -46,13 +46,6 @@ static volatile bool js_on;
 volatile bool g_kitty_ok; /* terminal answered the kitty protocol query */
 volatile int g_clicks[4]; /* mouse presses received: left, middle, right, Ctrl+left */
 
-static uint64_t now_ms(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
-}
-
 static void push(const Event *e)
 {
     pthread_mutex_lock(&g_mu);
@@ -364,7 +357,7 @@ static void parse(unsigned char *b, size_t *n, bool final)
 
 static void js_try_open(void)
 {
-    uint64_t t = now_ms();
+    uint64_t t = mono_ms();
     if (js_fd >= 0 || t < js_next_try)
         return;
     js_next_try = t + 2000; /* hot-plug: retry every 2 s */

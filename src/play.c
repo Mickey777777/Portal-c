@@ -467,13 +467,6 @@ static void draw_race_result(const Game *g, const PeerSnap *ps, bool waiting)
     overlay_lines("RACE", lines, n, 177);
 }
 
-static uint64_t mono_ms(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
-}
-
 /* ---- the loop ---------------------------------------------------------------------- */
 
 PlayResult play_level(const PlayOpts *o)

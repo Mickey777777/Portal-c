@@ -531,13 +531,6 @@ static float g_rtt_ms;        /* smoothed round trip, for the log */
 static uint64_t g_last_ack;   /* when the previous answer came */
 static int g_busy_ms, g_busy_bytes; /* time the pipe was working through a backlog, and what it delivered then */
 
-static uint64_t now_ms(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
-}
-
 static int g_ack_fd = -1; /* eventfd: lets the game loop wake up on an ack */
 
 int term_ack_fd(void)
@@ -560,7 +553,7 @@ void term_frame_ack(void) /* called from the input thread */
     int tail = __atomic_load_n(&g_ring_tail, __ATOMIC_SEQ_CST);
     if (tail == __atomic_load_n(&g_ring_head, __ATOMIC_SEQ_CST))
         return;
-    uint64_t now = now_ms();
+    uint64_t now = mono_ms();
     float rtt = (float)(now - g_sent_ring[tail]);
     double x = (double)g_load_ring[tail];
     /* This frame reached the terminal before it was done with the one before
@@ -632,7 +625,7 @@ int term_frame_bytes(void)
 
 bool term_frame_ready(void)
 {
-    uint64_t now = now_ms();
+    uint64_t now = mono_ms();
     int queued = 0; /* bytes still sitting in the kernel's tty output queue */
     if (ioctl(STDOUT_FILENO, TIOCOUTQ, &queued) == 0 && queued > 16384)
         return false;
@@ -866,7 +859,7 @@ void scr_flush(void)
     if (g_outlen) {
         out_str("\x1b[?2026l\x1b[?25l\x1b[5n"); /* end of frame; keep cursor hidden; ask for an ack */
         int head = g_ring_head;
-        g_sent_ms = now_ms();
+        g_sent_ms = mono_ms();
         g_sent_ring[head] = g_sent_ms;
         g_size_ring[head] = (int)g_outlen;
         g_load_ring[head] = __atomic_add_fetch(&g_unacked, (int)g_outlen, __ATOMIC_SEQ_CST);
