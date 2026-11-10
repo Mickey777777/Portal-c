@@ -326,18 +326,15 @@ void editor_run(const char *path_in)
             } else {
                 pad_face = (pad_face + 1) & 3;
             }
-        } else if (k == 'n') {
-            char buf[64];
-            snprintf(buf, sizeof buf, "%s", lv->name);
-            if (ui_prompt("LEVEL NAME", "Name shown in menus and the HUD:", buf, sizeof buf)) {
-                snprintf(lv->name, sizeof lv->name, "%s", buf);
-                dirty = true;
-            }
-        } else if (k == 'i') {
-            char buf[192];
-            snprintf(buf, sizeof buf, "%s", lv->hint);
-            if (ui_prompt("HINT", "One line of advice for the player:", buf, sizeof buf)) {
-                snprintf(lv->hint, sizeof lv->hint, "%s", buf);
+        } else if (k == 'n' || k == 'i') {
+            bool name = k == 'n';
+            char buf[sizeof lv->hint];
+            char *value = name ? lv->name : lv->hint;
+            size_t cap = name ? sizeof lv->name : sizeof lv->hint;
+            snprintf(buf, cap, "%s", value);
+            if (ui_prompt(name ? "LEVEL NAME" : "HINT",
+                          name ? "Name shown in menus and the HUD:" : "One line of advice for the player:", buf, cap)) {
+                snprintf(value, cap, "%s", buf);
                 dirty = true;
             }
         } else if (k == 'p') {
