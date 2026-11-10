@@ -19,7 +19,7 @@
  * The chamber never pauses - a menu only stops your own input.
  *
  * System calls: timerfd_create, timerfd_settime, poll, read, close,
- *               clock_gettime (+ write via term.c)
+ *               clock_gettime, open, flock, ftruncate (+ write via term.c)
  */
 #include "play.h"
 #include "coop.h"
@@ -28,12 +28,14 @@
 #include "ui.h"
 #include "view.h"
 
+#include <fcntl.h>
 #include <math.h>
 #include <poll.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
@@ -98,10 +100,28 @@ static FILE *perf_log(void)
     static FILE *lg;
     static bool tried;
     if (!tried) {
-        char path[PATH_CAP + 16];
+        /* Two games may run under one account - both players of a co-op game on
+         * the same machine.  The log is held with a lock: the first game writes
+         * perf.log, the next one perf-2.log, instead of both into one file. */
+        const char *env = getenv("PORTAL_C_LOG");
         tried = true;
-        snprintf(path, sizeof path, "%s/perf.log", data_dir());
-        lg = fopen(getenv("PORTAL_C_LOG") ? getenv("PORTAL_C_LOG") : path, "w");
+        for (int k = 1; k <= 4 && !lg; k++) {
+            char path[PATH_CAP + 24];
+            if (env)
+                snprintf(path, sizeof path, "%s", env);
+            else if (k == 1)
+                snprintf(path, sizeof path, "%s/perf.log", data_dir());
+            else
+                snprintf(path, sizeof path, "%s/perf-%d.log", data_dir(), k);
+            int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+            if (fd < 0)
+                break;
+            if (flock(fd, LOCK_EX | LOCK_NB) < 0 || ftruncate(fd, 0) < 0 || !(lg = fdopen(fd, "w"))) {
+                close(fd);
+                if (env)
+                    break;
+            }
+        }
         if (lg)
             fprintf(lg, "# %s  terminal %dx%d  TERM=%s\n# fps/target  bytes-per-s  capacity-per-s  round-trip-ms  window  level\n",
                     APP_NAME " " APP_VERSION, scr_w, scr_h, getenv("TERM") ? getenv("TERM") : "?");
