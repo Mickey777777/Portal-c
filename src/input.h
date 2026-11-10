@@ -1,0 +1,53 @@
+/*
+ * input.h - keyboard / mouse / gamepad input, gathered by a dedicated thread.
+ */
+#ifndef RIFT_INPUT_H
+#define RIFT_INPUT_H
+
+#include "common.h"
+
+enum {
+    K_TAB = 9,
+    K_ENTER = 13,
+    K_ESC = 27,
+    K_BS = 127,
+    K_UP = 0x110000,
+    K_DOWN,
+    K_LEFT,
+    K_RIGHT,
+    K_HOME,
+    K_END,
+    K_PGUP,
+    K_PGDN,
+    K_INS,
+    K_DEL,
+    K_F1,
+    K_BTAB,
+    K_STRAFE_L, /* gamepad left stick */
+    K_STRAFE_R,
+    K_FOCUS_IN, /* terminal window gained / lost focus */
+    K_FOCUS_OUT
+};
+
+enum { EV_KEY = 1, EV_MOUSE, EV_AIM };
+enum { MB_LEFT = 0, MB_MIDDLE = 1, MB_RIGHT = 2, MB_NONE = 3, MB_WUP = 64, MB_WDOWN = 65 };
+
+typedef struct {
+    int type;
+    int key;        /* EV_KEY: unicode or K_* */
+    int mx, my, mb; /* EV_MOUSE: 0-based cell + button */
+    bool down;      /* EV_MOUSE: press (true) / release */
+    bool motion;    /* EV_MOUSE: pointer moved */
+    float aim;      /* EV_AIM: analog stick angle (radians) */
+    int act;        /* 0 legacy (no key-up info), 1 press, 2 repeat, 3 release */
+} Event;
+
+int         input_start(void);
+void        input_stop(void);
+bool        input_get(Event *ev, int timeout_ms); /* 0 = poll, <0 = wait */
+void        input_flush(void);
+const char *input_joystick(void); /* name of connected pad or NULL */
+extern volatile bool g_kitty_ok;   /* key releases are reported */
+extern volatile int g_clicks[4];   /* mouse presses received: left, middle, right, Ctrl+left */
+
+#endif
