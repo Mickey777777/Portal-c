@@ -1140,35 +1140,54 @@ static void draw_crosshair(const Game *g)
 }
 
 /*
- * The rift gun: a handful of boxes in front of the camera, ray traced per
- * sample (all parts share one orientation, so in the gun's own space they
- * are axis-aligned and a ray needs one slab test per part).
+ * The rift caster in your hand: a few dozen boxes in front of the camera, ray
+ * traced per sample (all parts share one orientation, so in the caster's own
+ * space they are axis-aligned and a ray needs one slab test per part).
+ *
+ * It is seen from behind and a little from the left, so what tells you
+ * something is on top and at the back: a conduit for each of your two rifts
+ * runs along the top and ends in a status light on the end cap - bright
+ * while that rift is open, dark while it is not, flashing when you fire it.
+ * The lens between the two jaws and the groove in the side glow in the
+ * colour of the last shot.
  */
 typedef struct {
     float f, r, u;    /* centre: forward, right, up */
     float sr, su, sf; /* half sizes: right, up, forward */
     uint32_t col;
-    int glow;         /* 0 plain, 1 glows in the rift colour, 2 pulsing core */
+    int glow;         /* 0 plain, 1 colour of the last shot, 2 pulsing lens, 3 / 4 the blue / orange rift's channel */
 } GunPart;
 static const GunPart GUN[] = {
-    { -0.130f, 0.000f, -0.012f, 0.062f, 0.060f, 0.075f, 0x4E4E4Eu, 0 }, /* rear housing */
-    { 0.020f, 0.000f, 0.000f, 0.050f, 0.046f, 0.085f, 0xE4E4E4u, 0 },   /* body */
-    { 0.150f, 0.000f, 0.000f, 0.034f, 0.032f, 0.050f, 0xD0D0D0u, 0 },   /* barrel */
-    { 0.020f, 0.000f, 0.049f, 0.007f, 0.004f, 0.070f, 0xFFFFFFu, 1 },   /* glowing strip along the top */
-    { -0.040f, 0.000f, -0.085f, 0.024f, 0.045f, 0.030f, 0x303030u, 0 }, /* grip */
-    { 0.212f, 0.000f, 0.000f, 0.046f, 0.044f, 0.014f, 0x3A3A3Au, 0 },   /* emitter ring */
-    { 0.232f, 0.000f, 0.000f, 0.024f, 0.024f, 0.010f, 0xFFFFFFu, 2 },   /* glowing core */
-    { 0.262f, 0.040f, 0.000f, 0.006f, 0.006f, 0.038f, 0xBCBCBCu, 0 },   /* prongs */
-    { 0.262f, -0.040f, 0.000f, 0.006f, 0.006f, 0.038f, 0xBCBCBCu, 0 },
-    { 0.262f, 0.000f, 0.040f, 0.006f, 0.006f, 0.038f, 0xBCBCBCu, 0 },
-    { -0.130f, 0.000f, 0.050f, 0.010f, 0.004f, 0.040f, 0xFFFFFFu, 1 }, /* light on the housing */
+    /* power cell at the back: end cap with the two status lights, a vent panel on top */
+    { -0.150f, 0.000f, 0.000f, 0.058f, 0.054f, 0.060f, 0xD0D0D0u, 0 },
+    { -0.213f, 0.000f, 0.000f, 0.052f, 0.048f, 0.004f, 0x262626u, 0 },
+    { -0.219f, -0.026f, 0.006f, 0.018f, 0.018f, 0.003f, 0, 3 },
+    { -0.219f, 0.026f, 0.006f, 0.018f, 0.018f, 0.003f, 0, 4 },
+    { -0.150f, 0.000f, 0.056f, 0.040f, 0.003f, 0.040f, 0x3A3A3Au, 0 },
+    /* body: a graphite frame between two pale shells; the groove between them glows */
+    { 0.022f, 0.000f, -0.004f, 0.036f, 0.034f, 0.116f, 0x3A3A3Au, 0 },
+    { 0.022f, 0.000f, 0.030f, 0.045f, 0.012f, 0.106f, 0xE4E4E4u, 0 },
+    { 0.022f, 0.000f, -0.036f, 0.045f, 0.012f, 0.106f, 0xBCBCBCu, 0 },
+    { 0.022f, 0.000f, -0.003f, 0.040f, 0.006f, 0.100f, 0, 1 },
+    /* the two conduits along the top */
+    { 0.022f, -0.022f, 0.043f, 0.011f, 0.003f, 0.100f, 0, 3 },
+    { 0.022f, 0.022f, 0.043f, 0.011f, 0.003f, 0.100f, 0, 4 },
+    /* emitter: a collar, then a fork of two jaws with the lens between them */
+    { 0.146f, 0.000f, 0.000f, 0.053f, 0.051f, 0.012f, 0x303030u, 0 },
+    { 0.180f, 0.000f, 0.000f, 0.022f, 0.022f, 0.022f, 0, 2 },
+    { 0.220f, -0.043f, 0.000f, 0.009f, 0.020f, 0.064f, 0xE4E4E4u, 0 },
+    { 0.220f, 0.043f, 0.000f, 0.009f, 0.020f, 0.064f, 0xE4E4E4u, 0 },
+    { 0.287f, -0.043f, 0.000f, 0.006f, 0.012f, 0.004f, 0, 1 },
+    { 0.287f, 0.043f, 0.000f, 0.006f, 0.012f, 0.004f, 0, 1 },
+    /* grip */
+    { -0.072f, 0.000f, -0.092f, 0.022f, 0.046f, 0.028f, 0x262626u, 0 },
 };
 #define GUN_SCALE 1.25f
 #define NGUN ((int)(sizeof GUN / sizeof *GUN))
 
 typedef struct {
     float base[3], ax[3][3]; /* gun origin and axes (right, up, forward) in view space */
-    uint32_t glow;
+    uint32_t glow, chan[2];
     float pulse;
     int x0, y0;
 } GunJob;
@@ -1227,6 +1246,8 @@ static void gun_rows(int lo, int hi, void *arg)
                 c = mix(j->glow, 0xFFFFFFu, 0.25f + 0.35f * j->pulse);
             else if (p->glow == 1)
                 c = j->glow;
+            else if (p->glow >= 3)
+                c = j->chan[p->glow - 3];
             else /* three flat shades: top, side, end faces */
                 c = shade(p->col, bax == 1 ? (d[1] < 0 ? 1.0f : 0.45f) : bax == 0 ? 0.78f : 0.60f);
             B[y * BW + x] = c;
@@ -1240,13 +1261,13 @@ static void draw_gun(const Game *g, int anim)
     float spd = hypotf(g->vx, g->vy);
     float bob = g->ground ? sinf(g->walk * 3.0f) * 0.010f * fminf(spd / 3.0f, 1.0f) : 0.0f;
     float rec = g->shot_life > 0 ? (float)g->shot_life / 14.0f * 0.08f : 0.0f;
-    float a = 0.36f, tilt = 0.13f; /* turned towards the crosshair and slightly up */
+    float a = 0.44f, tilt = 0.17f; /* turned towards the crosshair and slightly up */
     GunJob j;
     float vh = (float)BH / (2.0f * FOCAL); /* half the vertical field of view (tan) */
     /* far enough away that perspective does not blow up the near end */
     j.base[2] = -1.10f + rec;
-    j.base[0] = 0.56f * PLANE * 1.10f;
-    j.base[1] = -vh * 0.74f * 1.10f + bob;
+    j.base[0] = 0.57f * PLANE * 1.10f;
+    j.base[1] = -vh * 0.60f * 1.10f + bob;
     float ca = cosf(a), sa = sinf(a), ct = cosf(tilt), st = sinf(tilt);
     /* forward: mostly into the screen, a little left and up */
     float fwd[3] = { -sa * ct, st, -ca * ct };
@@ -1258,7 +1279,12 @@ static void draw_gun(const Game *g, int anim)
         j.ax[1][k] = up[k];
         j.ax[2][k] = fwd[k];
     }
-    j.glow = g->shot_life > 0 ? portal_rgb(g->shot_who) : (g->p[1].on && !g->p[0].on) ? portal_rgb(1) : portal_rgb(0);
+    j.glow = portal_rgb(g->shots > 0 ? g->shot_who & 1 : 0); /* the lens keeps the colour of the last shot */
+    for (int k = 0; k < 2; k++) { /* each rift's channel: lit while it is open, a flash when it is fired */
+        j.chan[k] = g->p[k].on ? portal_rgb(k) : k ? 0xAF875Fu : 0x5F87AFu; /* unlit: the painted colour code */
+        if (g->shot_life > 7 && g->shot_who == k)
+            j.chan[k] = mix(portal_rgb(k), 0xFFFFFFu, 0.7f);
+    }
     j.pulse = (anim / 10) & 1 ? 1.0f : 0.0f;
     j.x0 = BW / 2;
     j.y0 = BH / 2;
