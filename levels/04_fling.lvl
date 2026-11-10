@@ -1,0 +1,14 @@
+name: Fling
+hint: Speed survives a rift. Let the pad throw you into one and fly out of the other across the acid.
+par: 30
+face: E
+map:
+XXXXXXXXXXXXXXXXXX
+X.....X..........X
+X.S.>.#..........X
+X.....X..........X
+X:::::X..........X
+#~~~~~~..........E
+#~~~~~~..........X
+#~~~~~~..........X
+XXXXXXXXXXXXXXXXXX

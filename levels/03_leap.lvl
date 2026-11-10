@@ -1,0 +1,10 @@
+name: Leap
+hint: Space jumps one acid tile. Yellow launch pads throw you much further.
+par: 15
+face: E
+map:
+XXXXXXXXXXXXXXXXXXXXXXXX
+X.....~......>~~~~~....X
+XS....~......>~~~~~....E
+X.....~......>~~~~~....X
+XXXXXXXXXXXXXXXXXXXXXXXX

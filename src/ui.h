@@ -1,0 +1,49 @@
+/*
+ * ui.h - menus, dialogs and shared drawing helpers.
+ */
+#ifndef RIFT_UI_H
+#define RIFT_UI_H
+
+#include "input.h"
+#include "term.h"
+
+/* palette (xterm-256) */
+enum {
+    C_BG = 234,
+    C_PANEL = 236,
+    C_TEXT = 252,
+    C_DIM = 244,
+    C_BLUE = 33,
+    C_BLUE2 = 39,
+    C_ORANGE = 208,
+    C_ORANGE2 = 214,
+    C_GOOD = 77,
+    C_BAD = 203,
+    C_GOLD = 220,
+    C_SEL = 24,
+};
+
+typedef struct {
+    const char *title;
+    const char *subtitle;
+    const char **labels;
+    const char **details; /* optional right-hand column */
+    const bool *locked;   /* optional */
+    int n, sel;
+    const char *footer;
+    const char *keys;     /* extra accepted keys, returned in .key */
+    int key;              /* out: K_ENTER or one of .keys */
+} UiList;
+
+bool ui_get(Event *ev, int timeout_ms);     /* key releases filtered out */
+bool ui_get_raw(Event *ev, int timeout_ms); /* everything, incl. releases */
+void ui_background(int anim);
+void ui_logo(int y, int anim);
+int  ui_list(UiList *L);
+bool ui_prompt(const char *title, const char *label, char *buf, size_t cap);
+bool ui_confirm(const char *title, const char *msg);
+void ui_message(const char *title, const char *const *lines, int n);
+void ui_panel(int x, int y, int w, int h, const char *title, uint32_t fg);
+void ui_footer(const char *text);
+
+#endif

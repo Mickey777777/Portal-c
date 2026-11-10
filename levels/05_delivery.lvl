@@ -1,0 +1,15 @@
+name: Delivery
+hint: The button is in a sealed room. Look through the grate, open a rift inside, and carry the cube in.
+par: 45
+face: E
+map:
+XXXXXXXXXXXXXXXX
+#......X.......#
+#......:...._..#
+#..B...:.......#
+#......X.......#
+#.S....XXXXXXXXX
+#......XXXXXXXXX
+XXXDXXXXXXXXXXXX
+X..............E
+XXXXXXXXXXXXXXXX
