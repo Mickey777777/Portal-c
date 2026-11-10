@@ -1,0 +1,13 @@
+name: Hold the Door
+hint: One of you stands on the red button so the other can pass the orange door. The cyan button on the far side opens the cyan door. You leave together: both at the green exit.
+par: 25
+face: E
+face2: E
+map:
+XXXXXXXX########
+X......X.......#
+X.S....D.......#
+X..._..X..c....E
+X.T....C.......#
+X......X.......#
+XXXXXXXX########

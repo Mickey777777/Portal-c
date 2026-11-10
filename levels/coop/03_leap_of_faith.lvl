@@ -1,0 +1,13 @@
+name: Leap of Faith
+hint: The launch pad throws you straight at a door. Trust your partner to hold it open - then open the cyan door so they can walk round.
+par: 35
+face: E
+face2: E
+map:
+XXXXXXXXXXXXXXX#######
+X......XXXXXXXX......#
+X.S....>~~~D~~~...c..#
+X......XXXXXXXX......E
+X.T._..XXXXXXXX......#
+X......C.............#
+XXXXXXXXXXXXXXX#######

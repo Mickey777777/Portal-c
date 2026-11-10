@@ -1,0 +1,13 @@
+name: Runway
+hint: A rift on each side of the same wall is a tunnel. Each of you opens one wall: one side from your bank, the other through the grate in the gallery. Then somebody takes the pad.
+par: 60
+face: E
+face2: W
+map:
+XXXXXXXXXXXXXXXXXXXXXX
+X....XXXXXXXXXX......X
+X....XXXXXXXXXX......X
+X.S..>~~~~#~~~#......E
+X....XXXXXX:::X..T...X
+X...........:........X
+XXXXXXXXXXXXXXXXXXXXXX

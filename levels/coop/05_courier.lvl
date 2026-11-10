@@ -1,0 +1,15 @@
+name: Courier
+hint: The cube is locked in the vault and only the corridor can see inside. Rifts from above, legs from below: bring the cube to the red button, then let your partner down.
+par: 75
+face: E
+face2: S
+map:
+XXXXXXXXXXXXXXXXXXXXXX
+X.........T..........X
+X....................X
+XXX:XXXXXXXXXX:XXXXCXX
+X.....XX.......X.....X
+X..B..XX.S.._..D..c..X
+X.....XX.......X.....E
+X.....XX.......X.....X
+XX###XXXXXXX###XXXXXXX
