@@ -1,0 +1,4 @@
+build/
+portal-c
+*.o
+*.d
