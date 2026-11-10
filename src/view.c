@@ -38,7 +38,8 @@
 #define PLANE     0.72f /* tan(fov/2): ~72 degree horizontal field of view */
 #define MAX_DEPTH 10    /* rifts seen through rifts */
 #define MAX_MESH  6
-#define MAX_BOX   (MAX_CUBES + 4)
+#define FIG_PARTS 10    /* boxes a figure is built from */
+#define MAX_BOX   (MAX_CUBES + 2 * FIG_PARTS)
 #define MAX_BH    800   /* sample rows: the column renderer keeps per-row flags on the stack */
 #define PORTAL_A  0.40f /* oval half-width (cells)  */
 #define PORTAL_ZC 0.92f /* oval centre height        */
@@ -337,13 +338,18 @@ static inline float lstep(float v)
 
 /* ---- per-frame scene data ----------------------------------------------------------- */
 
-enum { BX_CRATE, BX_SELF, BX_GHOST };
+/* A cube is one box; a player is a small figure built from several: helmet,
+ * torso, back pack, two arms (the right one bent forward, holding the rift
+ * caster) and two legs that swing as it walks. */
+enum { BX_CRATE, BX_HEAD, BX_BODY, BX_PACK, BX_ARM_L, BX_ARM_R, BX_FOREARM, BX_TOOL, BX_LEG };
 
 typedef struct {
-    float x, y, r, z0, z1, c, s; /* footprint centre, half size, height range, rotation */
+    float x, y, rx, ry, z0, z1, c, s; /* footprint centre, half sizes along / across its facing, height range, rotation */
     float light;
-    int kind;
-    bool self; /* your own body: only ever seen through a rift */
+    float shadow; /* radius of the blob shadow on the floor, 0 = casts none */
+    uint8_t kind;
+    uint8_t pal;  /* figure colours: 0 = you, 1 = your partner */
+    bool self;    /* your own body: only ever seen through a rift */
 } Box;
 
 typedef struct {
@@ -531,39 +537,102 @@ static uint32_t tex_ceil(float wx, float wy, float fpx, float fpy, float hx, flo
     return mix(base, 0x262626u, kx > ky ? kx : ky);
 }
 
-/* faces of a box: u across, v down (side faces) */
-static uint32_t tex_box(int kind, int face, float u, float v, bool front)
+/* The two suits.  You wear your rift colours (blue left shoulder, orange
+ * right, as on the crosshair); your partner is purple with the colours its
+ * rifts have on your screen.  Visor, chest light and pack cell glow, so a
+ * figure can be made out in the dark and from behind. */
+typedef struct {
+    uint32_t helmet, suit, plate, legs, dark, visor, left, right;
+} FigPal;
+static const FigPal FIG[2] = {
+    { 0xE4E4E4u, 0x5F87AFu, 0x87AFD7u, 0x5F5F87u, 0x262626u, 0xFFAF00u, 0x0087FFu, 0xFF8700u },
+    { 0xD7AFFFu, 0xAF5FD7u, 0xD787FFu, 0x5F00AFu, 0x30003Au, 0xFF87D7u, 0xAF5FFFu, 0xFF5FAFu },
+};
+
+enum { FACE_FRONT, FACE_BACK, FACE_RIGHT, FACE_LEFT, FACE_TOP, FACE_BOTTOM };
+
+/* Faces of a box.  Front and back: p runs from the figure's left to its
+ * right; the sides: p from back to front; q from top to bottom.  Top and
+ * bottom: p back to front, q left to right. */
+static uint32_t tex_box(const Box *b, int face, float p, float q)
 {
-    switch (kind) {
+    const FigPal *f = &FIG[b->pal & 1];
+    bool side = face == FACE_RIGHT || face == FACE_LEFT, lid = face >= FACE_TOP;
+    switch (b->kind) {
     case BX_CRATE: {
-        float e = fminf(fminf(u, 1.0f - u), fminf(v, 1.0f - v));
+        float e = fminf(fminf(p, 1.0f - p), fminf(q, 1.0f - q));
         if (e < 0.09f)
             return 0x3A3A3Au;
         if (e < 0.20f)
             return 0xBCBCBCu;
-        float d = hypotf(u - 0.5f, v - 0.5f);
+        float d = hypotf(p - 0.5f, q - 0.5f);
         if (d < 0.13f)
             return 0xFFAF00u | EMIT;
         if (d < 0.19f)
             return 0x444444u;
         return 0x949494u;
     }
-    case BX_SELF:
-    case BX_GHOST: {
-        bool ghost = kind == BX_GHOST;
-        if (face == 2)
-            return ghost ? 0xD7AFFFu : 0xE4E4E4u;
-        if (v < 0.36f) { /* head, with a visor on the side it looks towards */
-            if (front && v > 0.13f && v < 0.28f && u > 0.12f && u < 0.88f)
-                return ghost ? 0x5F00AFu : 0x1C1C1Cu;
-            return ghost ? 0xD7AFFFu : 0xE4E4E4u;
+    case BX_HEAD: /* helmet: a glowing visor that wraps round to the sides, a stripe over the top */
+        if (lid)
+            return fabsf(q - 0.5f) < 0.16f ? f->left : f->helmet;
+        if (q > 0.86f)
+            return f->dark; /* neck ring */
+        if (face == FACE_FRONT && q > 0.26f && q < 0.66f && p > 0.12f && p < 0.88f)
+            return f->visor | EMIT;
+        if (side && q > 0.26f && q < 0.66f && p > 0.58f)
+            return f->visor | EMIT;
+        if (side && hypotf(p - 0.34f, q - 0.46f) < 0.15f)
+            return f->dark; /* ear piece */
+        if (face == FACE_BACK && fabsf(p - 0.5f) < 0.16f && q < 0.70f)
+            return f->left;
+        return f->helmet;
+    case BX_BODY:
+        if (lid)
+            return f->plate;
+        if (q > 0.84f)
+            return f->dark; /* belt */
+        if (q < 0.10f)
+            return f->dark; /* collar */
+        if (face == FACE_FRONT) {
+            if (fabsf(p - 0.5f) < 0.10f && q > 0.26f && q < 0.48f)
+                return f->visor | EMIT; /* chest light */
+            if (fabsf(p - 0.5f) < 0.30f && q > 0.16f && q < 0.62f)
+                return f->plate;
         }
-        if (v < 0.41f)
-            return ghost ? 0x5F00AFu : 0x444444u;
-        if (v < 0.72f)
-            return ghost ? 0xAF5FD7u : (u > 0.36f && u < 0.64f && front ? 0xFFAF00u : 0x5F87AFu);
-        return ghost ? 0x8700AFu : 0x4E4E4Eu;
-    }
+        return f->suit;
+    case BX_PACK: /* power pack: its cell glows in the colour of the first rift */
+        if (face == FACE_BACK && fabsf(p - 0.5f) < 0.20f && q > 0.14f && q < 0.82f)
+            return f->left | EMIT;
+        if (lid)
+            return fabsf(q - 0.5f) < 0.20f ? f->left | EMIT : f->dark;
+        return face == FACE_BACK && (q < 0.08f || q > 0.90f) ? f->legs : f->dark;
+    case BX_ARM_L:
+    case BX_ARM_R: /* shoulder pads in the two rift colours, gloves */
+        if (lid)
+            return b->kind == BX_ARM_L ? f->left : f->right;
+        if (q < 0.30f)
+            return b->kind == BX_ARM_L ? f->left : f->right;
+        return q > 0.80f ? f->dark : f->suit;
+    case BX_FOREARM: /* held out forwards: the glove is at the front end */
+        if (side || lid)
+            return p > 0.70f ? f->dark : f->suit;
+        return face == FACE_FRONT ? f->dark : f->suit;
+    case BX_TOOL: /* the rift caster in its hand: pale shell, dark underside, a lit muzzle */
+        if (face == FACE_FRONT)
+            return f->right | EMIT;
+        if (face == FACE_TOP)
+            return fabsf(q - 0.5f) < 0.22f && p > 0.25f ? f->left | EMIT : 0xE4E4E4u;
+        if (side)
+            return p > 0.86f ? 0x303030u : q > 0.58f ? 0x4E4E4Eu : 0xE4E4E4u;
+        return 0x4E4E4Eu;
+    case BX_LEG:
+        if (lid)
+            return f->legs;
+        if (q > 0.80f)
+            return f->dark; /* boot */
+        if (face == FACE_FRONT && q > 0.40f && q < 0.56f)
+            return f->plate; /* knee pad */
+        return f->legs;
     }
     return 0x808080u;
 }
@@ -642,10 +711,10 @@ static void render_column(const Frame *F, int x)
             float tin = -1e30f, tout = 1e30f;
             int axis = 0;
             if (fabsf(ldx) < 1e-6f) {
-                if (fabsf(lx) > b->r)
+                if (fabsf(lx) > b->rx)
                     continue;
             } else {
-                float a = (-b->r - lx) / ldx, c = (b->r - lx) / ldx;
+                float a = (-b->rx - lx) / ldx, c = (b->rx - lx) / ldx;
                 if (a > c) {
                     float tmp = a;
                     a = c;
@@ -655,10 +724,10 @@ static void render_column(const Frame *F, int x)
                 tout = c;
             }
             if (fabsf(ldy) < 1e-6f) {
-                if (fabsf(ly) > b->r)
+                if (fabsf(ly) > b->ry)
                     continue;
             } else {
-                float a = (-b->r - ly) / ldy, c = (b->r - ly) / ldy;
+                float a = (-b->ry - ly) / ldy, c = (b->ry - ly) / ldy;
                 if (a > c) {
                     float tmp = a;
                     a = c;
@@ -725,13 +794,12 @@ static void render_column(const Frame *F, int x)
             float yc0 = HZ - (b->z0 - eye) * FOCAL / Tn, yd = HZ - (b->z0 - eye) * FOCAL / Tout;
             float ymin = fminf(fminf(ya, yb), fminf(yc0, yd)), ymax = fmaxf(fmaxf(ya, yb), fmaxf(yc0, yd));
             int y0 = ymin < 0.0f ? 0 : (int)ymin, y1 = ymax >= (float)BH ? BH - 1 : (int)ymax;
-            float inv2r = 0.5f / b->r;
+            float ix = 0.5f / b->rx, iy = 0.5f / b->ry;
             /* which way the entered face looks decides how bright it is */
             float face_l = L->side == 0 ? 1.0f : 0.80f;
-            bool front = L->side == 0 && L->ldx < 0.0f; /* the +x face is the "front" of a figure */
-            float su = L->side == 0 ? (L->ly + L->ldy * L->t + b->r) * inv2r : (L->lx + L->ldx * L->t + b->r) * inv2r;
-            if ((L->side == 0 && L->ldx > 0.0f) || (L->side == 1 && L->ldy < 0.0f))
-                su = 1.0f - su;
+            /* the +x face is the front of a figure, +y its right-hand side */
+            int face = L->side == 0 ? (L->ldx < 0.0f ? FACE_FRONT : FACE_BACK) : (L->ldy < 0.0f ? FACE_RIGHT : FACE_LEFT);
+            float su = L->side == 0 ? (L->ly + L->ldy * L->t + b->ry) * iy : (L->lx + L->ldx * L->t + b->rx) * ix;
             for (int y = y0; y <= y1; y++) {
                 if (!open[y])
                     continue;
@@ -741,7 +809,7 @@ static void render_column(const Frame *F, int x)
                 float zin = eye + k * Tin;
                 if (Tin > 0.03f && zin >= b->z0 && zin <= b->z1) {
                     T = Tin;
-                    c = tex_box(b->kind, L->side, su, (b->z1 - zin) / (b->z1 - b->z0), front);
+                    c = tex_box(b, face, su, (b->z1 - zin) / (b->z1 - b->z0));
                     c = (c & EMIT) ? (c & 0xFFFFFFu) : shade(c, b->light * face_l);
                 } else {
                     float zp = k < 0.0f ? b->z1 : b->z0; /* top when looking down on it, else the underside */
@@ -751,8 +819,8 @@ static void render_column(const Frame *F, int x)
                     if (T < Tn || T > Tout)
                         continue;
                     float sl = T - t0;
-                    float pu = (L->lx + L->ldx * sl + b->r) * inv2r, pv = (L->ly + L->ldy * sl + b->r) * inv2r;
-                    c = tex_box(b->kind, 2, pu, pv, false);
+                    float pu = (L->lx + L->ldx * sl + b->rx) * ix, pv = (L->ly + L->ldy * sl + b->ry) * iy;
+                    c = tex_box(b, k < 0.0f ? FACE_TOP : FACE_BOTTOM, pu, pv);
                     c = (c & EMIT) ? (c & 0xFFFFFFu) : shade(c, b->light * (k < 0.0f ? 1.12f : 0.6f));
                 }
                 B[y * BW + x] = fog(c, T * len);
@@ -840,9 +908,9 @@ static void render_column(const Frame *F, int x)
                         }
                         for (int i = 0; i < F->nbox; i++) { /* blob shadows under boxes */
                             const Box *b = &F->box[i];
-                            if (b->z0 > 0.7f || (b->self && depth == 0))
+                            if (b->shadow <= 0.0f || (b->self && depth == 0))
                                 continue;
-                            float ex = wx - b->x, ey = wy - b->y, e2 = ex * ex + ey * ey, r2 = b->r * 2.1f;
+                            float ex = wx - b->x, ey = wy - b->y, e2 = ex * ex + ey * ey, r2 = b->shadow;
                             if (e2 < r2 * r2)
                                 l *= 0.55f + 0.45f * smooth((sqrtf(e2) / r2 - 0.45f) / 0.55f);
                         }
@@ -1386,14 +1454,43 @@ static bool canvas_init(void)
     return B && DZ;
 }
 
-static void add_figure(Frame *F, float x, float y, float z, float yaw, int kind, bool self)
+/* One part of a figure: centre (fwd, right) and half sizes in the figure's
+ * own frame, heights above its feet. */
+static void add_part(Frame *F, float x, float y, float z, float c, float s, float fwd, float right, float rx, float ry,
+                     float z0, float z1, int kind, int pal, bool self, float light)
 {
     if (F->nbox >= MAX_BOX)
         return;
-    F->box[F->nbox++] = (Box){ x, y, 0.17f, z, z + 0.84f, cosf(yaw), sinf(yaw), lm_at(x, y), kind, self };
+    F->box[F->nbox++] = (Box){ x + c * fwd - s * right, y + s * fwd + c * right, rx, ry, z + z0, z + z1, c, s, light, 0.0f,
+                               (uint8_t)kind, (uint8_t)pal, self };
 }
 
-void view_render(const Game *g, const GhostView *ghost, int anim)
+/* walk: phase that grows with the distance walked; stride 0..1: how much it
+ * is striding right now (0 = standing still) */
+static void add_figure(Frame *F, float x, float y, float z, float yaw, int pal, bool self, float walk, float stride,
+                       bool air)
+{
+    float c = cosf(yaw), s = sinf(yaw), light = lm_at(x, y);
+    float sw = air ? 0.75f : sinf(walk * 1.5f) * stride; /* in the air: one leg forward, one back */
+    float leg = 0.065f * sw, arm = -0.045f * sw;
+    float bob = air ? 0.0f : fabsf(cosf(walk * 1.5f)) * 0.014f * stride; /* up between two steps */
+    int first = F->nbox;
+    add_part(F, x, y, z, c, s, leg, -0.058f, 0.046f, 0.044f, 0.0f, 0.36f + bob, BX_LEG, pal, self, light);
+    add_part(F, x, y, z, c, s, -leg, 0.058f, 0.046f, 0.044f, 0.0f, 0.36f + bob, BX_LEG, pal, self, light);
+    z += bob;
+    add_part(F, x, y, z, c, s, 0.0f, 0.0f, 0.066f, 0.112f, 0.36f, 0.645f, BX_BODY, pal, self, light);
+    add_part(F, x, y, z, c, s, -0.100f, 0.0f, 0.036f, 0.082f, 0.40f, 0.630f, BX_PACK, pal, self, light);
+    add_part(F, x, y, z, c, s, 0.004f, 0.0f, 0.080f, 0.086f, 0.655f, 0.860f, BX_HEAD, pal, self, light);
+    add_part(F, x, y, z, c, s, arm, -0.148f, 0.038f, 0.034f, 0.375f, 0.635f, BX_ARM_L, pal, self, light);
+    /* the right arm is bent: upper arm down to the elbow, forearm out forwards with the caster beyond the glove */
+    add_part(F, x, y, z, c, s, 0.0f, 0.148f, 0.038f, 0.034f, 0.490f, 0.635f, BX_ARM_R, pal, self, light);
+    add_part(F, x, y, z, c, s, 0.074f, 0.148f, 0.074f, 0.030f, 0.440f, 0.505f, BX_FOREARM, pal, self, light);
+    add_part(F, x, y, z, c, s, 0.215f, 0.148f, 0.074f, 0.027f, 0.432f, 0.520f, BX_TOOL, pal, self, light);
+    if (first < F->nbox)
+        F->box[first + (F->nbox - first > 2 ? 2 : 0)].shadow = 0.36f; /* one shadow, under the torso */
+}
+
+void view_render(const Game *g, int anim)
 {
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -1446,18 +1543,26 @@ void view_render(const Game *g, const GhostView *ghost, int anim)
         const Cube *c = &g->cube[i];
         if (!c->alive || F.nbox >= MAX_BOX)
             continue;
-        if (c->held) /* carried: shown smaller and below eye level so it does not wall off the view */
-            F.box[F.nbox++] = (Box){ c->x, c->y, CUBE_R * 0.60f, g->pz + 0.13f, g->pz + 0.13f + CUBE_R * 1.2f, cosf(g->yaw),
-                                     sinf(g->yaw), lm_at(g->px, g->py), BX_CRATE, false };
-        else
-            F.box[F.nbox++] = (Box){ c->x, c->y, CUBE_R, c->z, c->z + CUBE_R * 2.0f, 1.0f, 0.0f, lm_at(c->x, c->y),
-                                     BX_CRATE, false };
+        if (c->held && i != g->held) { /* your partner carries it, in front of its chest */
+            float r = CUBE_R * 0.75f;
+            F.box[F.nbox++] = (Box){ c->x, c->y, r, r, g->peer.z + 0.22f, g->peer.z + 0.22f + r * 2.0f, cosf(g->peer.yaw),
+                                     sinf(g->peer.yaw), lm_at(c->x, c->y), 0.0f, BX_CRATE, 0, false };
+        } else if (c->held) { /* carried: shown smaller and below eye level so it does not wall off the view */
+            float r = CUBE_R * 0.60f;
+            F.box[F.nbox++] = (Box){ c->x, c->y, r, r, g->pz + 0.13f, g->pz + 0.13f + r * 2.0f, cosf(g->yaw), sinf(g->yaw),
+                                     lm_at(g->px, g->py), r * 2.1f, BX_CRATE, 0, false };
+        } else {
+            F.box[F.nbox++] = (Box){ c->x, c->y, CUBE_R, CUBE_R, c->z, c->z + CUBE_R * 2.0f, 1.0f, 0.0f,
+                                     lm_at(c->x, c->y), c->z > 0.7f ? 0.0f : CUBE_R * 2.1f, BX_CRATE, 0, false };
+        }
     }
-    if (ghost && ghost->show)
-        add_figure(&F, ghost->x, ghost->y, ghost->z, ghost->yaw, BX_GHOST, false);
-    if (F.linked && !g->dead)
-        add_figure(&F, g->px, g->py, g->pz, g->yaw, BX_SELF, true);
-    for (int k = 0; k < 2; k++)
+    if (g->peer.on && !g->peer.dead)
+        add_figure(&F, g->peer.x, g->peer.y, g->peer.z, g->peer.yaw, 1, false, g->peer.walk, g->peer.stride,
+                   g->peer.z > 0.04f);
+    if (game_any_link(g) && !g->dead)
+        add_figure(&F, g->px, g->py, g->pz, g->yaw, 0, true, g->walk, fminf(hypotf(g->vx, g->vy) / 3.0f, 1.0f),
+                   !g->ground);
+    for (int k = 0; k < MAX_PORTALS; k++)
         if (g->p[k].on && DT.glow) {
             float cx, cy;
             game_face_center(&g->p[k], &cx, &cy);
