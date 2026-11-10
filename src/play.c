@@ -24,6 +24,7 @@
 #include "play.h"
 #include "coop.h"
 #include "level.h"
+#include "look.h"
 #include "records.h"
 #include "ui.h"
 #include "view.h"
@@ -53,7 +54,7 @@ enum { ST_COUNT, ST_PLAY, ST_WON };
 /* picture settings of terminal mode */
 static bool g_qauto = true; /* adapt detail and frame rate to the link          */
 static int g_div = 1;       /* a frame every g_div ticks: 1 = 60 fps, 2 = 30 fps */
-static int g_mouse_mode;    /* 0 = look by moving the mouse, 1 = joystick       */
+static Look g_look = { .mode = LOOK_MOVE, .sens = LOOK_SENS_DEF }; /* mouse look (look.c) */
 
 /*
  * What to give up when the terminal cannot display 60 full frames a second,
@@ -313,7 +314,7 @@ static void overlay_lines(const char *title, const char *const *lines, int n, ui
 static const char *HELP_LINES[] = {
     "!Move           W A S D",
     "!Look           arrow keys  or  J L (turn) I K (up/down)",
-    "!Mouse          move it to look; rest at the left/right edge to keep turning",
+    "!Mouse          move it to look; near the edges of the window the view keeps turning",
     "~               T switches to joystick mode (pointer offset from centre = turn)",
     "!Run / jump     hold Shift (W A S D in capitals)  /  Space",
     "!Fire blue      Z  or  left click       Fire orange   X  or  right click",
@@ -621,8 +622,18 @@ static void start_game(Game *g, const PlayOpts *o)
         game_init(g, o->lv);
 }
 
+/* The pointer is not being followed for a while (a menu, another window, a
+ * fresh start): whatever it did so far is over, and its next report only
+ * says where it is. */
+static void look_away(void)
+{
+    look_reset(&g_look);
+    g_view_steer = g_view_tilt = 0.0f;
+}
+
 static void restart_run(Game *g, const PlayOpts *o, RpRecorder *rec)
 {
+    look_away();
     start_game(g, o);
     rp_rec_reset(rec);
     if (o->mode != PM_REPLAY && o->mode != PM_TEST && o->level_id)
@@ -651,12 +662,8 @@ PlayResult play_level(const PlayOpts *o)
     int st = coop ? ST_COUNT : ST_PLAY;
     int countdown = 2 * TICK_HZ, go_flash = 0;
     bool paused = false, help = false, replay_ended = false, done = false;
-    int psel = 0, speed = 1, toast_t = 0, ptr_x = 0, ptr_y = 0;
-    bool ptr_on = false, ptr_moved = false;
-    int last_mx = -1, last_my = -1, edge = 0; /* look-by-moving state */
-    bool look_on = false;                     /* easing towards look_yaw/pitch */
-    float look_yaw = 0, look_pitch = 0;
-    uint32_t edge_since = 0;
+    int psel = 0, speed = 1, toast_t = 0;
+    look_away();
     int frames_sec = 0, shown_fps = 0, bytes_sec = 0;
     uint32_t last_anim_drawn = UINT32_MAX;
     uint64_t fps_start = mono_ms();
@@ -786,12 +793,11 @@ PlayResult play_level(const PlayOpts *o)
         while (!done && ui_get_raw(&ev, 0)) {
             bool release = ev.type == EV_KEY && ev.act == 3;
             if (ev.type == EV_KEY && (ev.key == K_FOCUS_OUT || ev.key == K_FOCUS_IN)) {
-                ptr_on = false; /* window lost focus or came back: wait for the pointer */
-                edge = 0;
-                look_on = false;
-                last_mx = last_my = -1;
+                look_away(); /* the window lost the focus or got it back */
                 continue;
             }
+            if (ev.type == EV_MOUSE && (st != ST_PLAY || paused || help || ch.lost || o->mode == PM_REPLAY))
+                look_away(); /* the pointer is busy with something else than looking */
             if (ev.type == EV_KEY) { /* movement keys: held state for the simulation */
                 int hk = hold_key(ev.key);
                 if (hk >= 0) {
@@ -936,63 +942,26 @@ PlayResult play_level(const PlayOpts *o)
                 if (k == K_ESC || k == 'p' || k == 'P') {
                     paused = true;
                     psel = 0;
-                    ptr_on = false;
-                    edge = 0;
-                    look_on = false;
-                    last_mx = last_my = -1;
+                    look_away();
                 } else if ((k == 'r' || k == 'R') && !coop) { /* co-op: from the pause menu, it restarts both */
                     restart_run(g, o, &rec);
                 } else if (k == K_F1 || k == '?' || k == 'h' || k == 'H') {
                     help = true;
+                    look_away();
                 } else if (k == 'm' || k == 'M') {
                     g_view_minimap = !g_view_minimap;
                 } else if (k == 't' || k == 'T') {
-                    g_mouse_mode ^= 1;
-                    ptr_on = false;
-                    edge = 0;
-                    look_on = false;
-                    last_mx = last_my = -1;
-                    snprintf(toast, sizeof toast, "%s", g_mouse_mode ? "mouse: joystick - pointer left/right of the centre turns"
-                                                                     : "mouse: look by moving it - rest at an edge to keep turning");
+                    g_look.mode = g_look.mode == LOOK_MOVE ? LOOK_STICK : LOOK_MOVE;
+                    look_away();
+                    snprintf(toast, sizeof toast, "%s",
+                             g_look.mode == LOOK_STICK ? "mouse: joystick - pointer left/right of the centre turns"
+                                                       : "mouse: move it to look - the edges of the window keep turning");
                     toast_t = 150;
                 } else if (st == ST_PLAY) {
                     pend |= tap_bits(k) & (coop ? 0xFFFF : ~IN_PING);
                 }
             } else if (ev.type == EV_MOUSE && st == ST_PLAY) {
-                if ((ev.motion || ev.down) && g_mouse_mode == 1) {
-                    /* joystick: left/right of the centre turns at a speed that grows
-                     * with the distance, the height sets where you look */
-                    ptr_x = ev.mx;
-                    ptr_y = ev.my;
-                    ptr_moved = true;
-                    ptr_on = ev.mx > 1 && ev.mx < scr_w - 2 && ev.my > 0 && ev.my < scr_h - 1;
-                } else if (ev.motion || ev.down) {
-                    /* look by moving the mouse, like any FPS.  A terminal cannot hold
-                     * the pointer in the window, so resting it near the left/right
-                     * edge keeps turning that way.  The outermost cell means the
-                     * pointer is leaving: stop, and re-anchor when it comes back. */
-                    bool leaving = ev.mx <= 0 || ev.mx >= scr_w - 1 || ev.my <= 0 || ev.my >= scr_h - 1;
-                    int dx = last_mx < 0 ? 0 : ev.mx - last_mx, dy = last_my < 0 ? 0 : ev.my - last_my;
-                    if (abs(dx) > scr_w / 3 || abs(dy) > scr_h / 2) /* re-entered somewhere else */
-                        dx = dy = 0;
-                    if (!leaving && (dx || dy)) {
-                        /* the pointer moves in whole cells; move a target and let the
-                         * view ease towards it over a few ticks (no stair-stepping) */
-                        if (!look_on) {
-                            look_yaw = g->yaw;
-                            look_pitch = g->pitch;
-                            look_on = true;
-                        }
-                        look_yaw += (float)dx * (4.5f / (float)scr_w); /* window width = ~260 deg */
-                        look_pitch = fminf(fmaxf(look_pitch - (float)dy * (2.2f / (float)scr_h), -1.0f), 1.0f);
-                    }
-                    last_mx = leaving ? -1 : ev.mx;
-                    last_my = leaving ? -1 : ev.my;
-                    int e = leaving ? 0 : ev.mx <= 3 ? -1 : ev.mx >= scr_w - 4 ? 1 : 0;
-                    if (e != edge)
-                        edge_since = anim;
-                    edge = e;
-                }
+                look_pointer(&g_look, ev.mx, ev.my, scr_w, scr_h); /* presses and releases say where it is, too */
                 if (ev.down && !ev.motion) {
                     if (ev.mb == MB_LEFT)
                         pend |= IN_FIRE_A;
@@ -1087,7 +1056,7 @@ PlayResult play_level(const PlayOpts *o)
                     }
                 } else if (hands_off) {
                     pend = 0;
-                    g_view_steer = 0.0f;
+                    look_away();
                 } else if (ap.active) {
                     bool again = false;
                     auto_step(&ap, g, &in, &again);
@@ -1105,42 +1074,13 @@ PlayResult play_level(const PlayOpts *o)
                     for (int h = 0; h <= HK_RIGHT; h++)
                         if (hold_until[h] > anim && sprint_key[h])
                             in.btn |= IN_SPRINT;
-                    g_view_steer = 0.0f;
-                    if (g_mouse_mode == 0 && edge && anim - edge_since < 150) {
-                        in.btn |= edge < 0 ? IN_TURN_L : IN_TURN_R; /* pointer resting at an edge */
-                        g_view_steer = (float)edge * 0.7f;
-                    }
-                    if (in.btn & (IN_TURN_L | IN_TURN_R | IN_LOOK_UP | IN_LOOK_DOWN))
-                        look_on = false; /* keys / edge turning take over */
-                    if (look_on) {
-                        float dyaw = atan2f(sinf(look_yaw - g->yaw), cosf(look_yaw - g->yaw));
-                        float dp = look_pitch - g->pitch;
-                        in.has_aim = true;
-                        in.aim = g->yaw + dyaw * 0.5f;
-                        in.pitch = g->pitch + dp * 0.5f;
-                        if (fabsf(dyaw) < 0.003f && fabsf(dp) < 0.003f) {
-                            in.aim = look_yaw;
-                            in.pitch = look_pitch;
-                            look_on = false;
-                        }
-                    }
-                    if (g_mouse_mode == 1 && ptr_on) { /* mouse joystick */
-                        float dx = ((float)ptr_x + 0.5f - (float)scr_w * 0.5f) / ((float)scr_w * 0.5f);
-                        float ad = fminf(fabsf(dx), 0.95f);
-                        if (ad > 0.12f)
-                            g_view_steer = copysignf(powf((ad - 0.12f) / 0.83f, 1.4f), dx);
-                        float yaw = (in.has_aim ? in.aim : g->yaw) + g_view_steer * 3.4f / (float)TICK_HZ;
-                        float pitch = in.has_aim ? in.pitch : g->pitch;
-                        if (ptr_moved) {
-                            float dy = ((float)ptr_y + 0.5f - (float)scr_h * 0.5f) / ((float)scr_h * 0.42f);
-                            pitch = fminf(fmaxf(-dy, -1.0f), 1.0f);
-                        }
-                        if (g_view_steer != 0.0f || ptr_moved) {
-                            in.has_aim = true;
-                            in.aim = yaw;
-                            in.pitch = pitch;
-                        }
-                        ptr_moved = false;
+                    bool tired = g_look.tired;
+                    look_tick(&g_look, g->yaw, g->pitch, &in);
+                    g_view_steer = g_look.steer;
+                    g_view_tilt = g_look.tilt;
+                    if (g_look.tired && !tired) {
+                        snprintf(toast, sizeof toast, "Move the mouse to go on turning.");
+                        toast_t = 120;
                     }
                     pend = 0;
                     if (!coop)
@@ -1162,8 +1102,6 @@ PlayResult play_level(const PlayOpts *o)
                     said_wait = g->at_exit;
                     said_partner = g->peer.at_exit;
                 }
-                if (g->fx & FX_TELEPORT)
-                    look_on = false; /* the view was just rotated by the rift */
                 if (trace)
                     fprintf(trace, "%u %.3f %.3f %.3f %u\n", g->tick, hypotf(g->vx, g->vy), g->yaw, g->pitch, in.btn);
                 if (g->fx & FX_DIE) {

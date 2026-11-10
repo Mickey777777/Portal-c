@@ -54,6 +54,7 @@ bool g_view_motion = false;
 bool g_view_minimap = true;
 bool g_view_still = false;
 float g_view_steer = 0.0f;
+float g_view_tilt = 0.0f;
 
 typedef struct {
     float lstep; /* light is rounded to this step (fewer shades = fewer bytes) */
@@ -1136,6 +1137,15 @@ static void draw_crosshair(const Game *g)
             sput(ax, cy, 0xFFFFFFu);
             sput(ax - dir, cy - 1, 0xC6C6C6u);
             sput(ax - dir, cy + 1, 0xC6C6C6u);
+        }
+    }
+    if (g_view_tilt != 0.0f) { /* ... and up / down */
+        int dir = g_view_tilt > 0 ? -1 : 1, n = 1 + (int)(fabsf(g_view_tilt) * 3.0f);
+        for (int i = 0; i < n && i < 4; i++) {
+            int ay = cy + dir * (4 + i * 2);
+            sput(cx, ay, 0xFFFFFFu);
+            sput(cx - 1, ay - dir, 0xC6C6C6u);
+            sput(cx + 1, ay - dir, 0xC6C6C6u);
         }
     }
 }
