@@ -66,7 +66,7 @@ static uint64_t g_ban_until[NLOAD], g_ban_for[NLOAD]; /* levels that just proved
 static float g_peak;       /* most bytes per second this level needed lately */
 static int g_good_secs;
 
-static void set_load(int level) /* -1: leave the fixed settings chosen with V alone */
+static void set_load(int level) /* -1: leave the fixed settings of PORTAL_C_QUALITY alone */
 {
     if (level < 0) {
         g_div = 1;
@@ -276,8 +276,7 @@ static const char *HELP_LINES[] = {
     "!Look           arrow keys  or  J L (turn) I K (up/down)",
     "!Mouse          move it to look; rest at the left/right edge to keep turning",
     "~               T switches to joystick mode (pointer offset from centre = turn)",
-    "!Run            hold Shift (W A S D in capitals)     Picture  V",
-    "!Jump           Space",
+    "!Run / jump     hold Shift (W A S D in capitals)  /  Space",
     "!Fire blue      Z  or  left click       Fire orange   X  or  right click",
     "!Grab / drop    E  (or F, middle click)  Clear rifts   C",
     "!Restart        R      Minimap  M      Pause  Esc",
@@ -721,29 +720,6 @@ PlayResult play_level(const PlayOpts *o)
                     snprintf(toast, sizeof toast, "%s", g_mouse_mode ? "mouse: joystick - pointer left/right of the centre turns"
                                                                      : "mouse: look by moving it - rest at an edge to keep turning");
                     toast_t = 150;
-                } else if (k == 'v' || k == 'V') { /* auto -> Q1 -> Q2 -> Q3 -> HD -> auto */
-                    if (g_qauto) {
-                        g_qauto = false;
-                        g_view_detail = 0;
-                    } else if (!g_view_hd && g_view_detail < VIEW_LEVELS - 1) {
-                        g_view_detail++;
-                    } else if (!g_view_hd && g_truecolor) {
-                        g_view_hd = true;
-                        g_view_detail = 0;
-                    } else {
-                        g_qauto = true;
-                        g_view_hd = false;
-                        g_view_detail = 0;
-                    }
-                    set_load(g_qauto ? 0 : -1);
-                    if (g_qauto)
-                        snprintf(toast, sizeof toast, "picture: automatic (follows the connection)");
-                    else if (g_view_hd)
-                        snprintf(toast, sizeof toast, "picture: HD, 24-bit colour - needs a fast connection");
-                    else
-                        snprintf(toast, sizeof toast, "picture: fixed Q%d%s", g_view_detail + 1,
-                                 g_view_detail == 0 ? " (full detail)" : g_view_detail == 1 ? " (lighter)" : " (lightest)");
-                    toast_t = 120;
                 } else if (st == ST_PLAY) {
                     pend |= tap_bits(k);
                 }
