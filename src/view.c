@@ -21,8 +21,9 @@
  *     up and down) and faded out with distance instead of flickering.
  *
  * Rifts: a ray that enters a linked rift's oval continues out of the partner
- * rift (rotated), up to MAX_DEPTH times.  Cubes, the rival and your own body
- * are real boxes intersected per ray, so they are also seen through rifts.
+ * rift (rotated), up to MAX_DEPTH times.  Cubes, your co-op partner and your
+ * own body are real boxes intersected per ray, so they are also seen through
+ * rifts.  Your rifts are blue and orange, your partner's violet and pink.
  *
  * The work is spread over all cores with the worker pool (pool.c).
  */
@@ -124,8 +125,17 @@ static inline uint32_t fog(uint32_t c, float dist)
 
 static uint32_t portal_rgb(int k)
 {
-    return k == 0 ? 0x0087FFu : 0xFF8700u;
+    static const uint32_t RGB[MAX_PORTALS] = { 0x0087FFu, 0xFF8700u, 0xAF5FFFu, 0xFF5FAFu };
+    return RGB[k & 3];
 }
+
+/* doors and their buttons come in three colours */
+static const uint32_t DOOR_BODY[NCHAN] = { 0xFF8700u, 0x00AFD7u, 0xFFD700u };
+static const uint32_t DOOR_LINE[NCHAN] = { 0xFFAF5Fu, 0x87D7FFu, 0xFFFF87u };
+static const uint32_t DOOR_SEAM[NCHAN] = { 0x3A1C00u, 0x00303Au, 0x3A3000u };
+static const uint32_t DOOR_BAND[NCHAN] = { 0xD7AF00u, 0xD7D7D7u, 0xD7D7D7u };
+static const uint32_t BTN_UP[NCHAN] = { 0xD70000u, 0x005F87u, 0x875F00u };
+static const uint32_t BTN_RING[NCHAN] = { 0x9E9E9Eu, 0x00AFD7u, 0xFFD700u };
 
 /* ---- colours -> xterm-256 ------------------------------------------------------- */
 
@@ -205,8 +215,7 @@ static int NLAMP;
 
 static inline bool opaque(const Game *g, int x, int y)
 {
-    int t = game_tile(g, x, y);
-    return t == T_WALL || t == T_METAL || t == T_EXIT || (t == T_DOOR && !g->doors_open);
+    return game_blocks_view(g, game_tile(g, x, y));
 }
 
 static bool sees(const Game *g, float ax, float ay, float bx, float by)
@@ -308,7 +317,7 @@ static uint32_t lm_key(const Game *g)
     for (int y = 0; y < g->lv.h; y++)
         for (int x = 0; x < g->lv.w; x++)
             h = h * 16777619u ^ g->lv.t[y][x];
-    return h * 2u + (g->doors_open ? 1u : 0u);
+    return h * 8u + (uint32_t)game_door_mask(g);
 }
 
 static inline float lm_at(float x, float y)
@@ -362,17 +371,17 @@ typedef struct {
     const Game *g;
     float dirx, diry, eye;
     int anim;
-    bool linked;
+    bool link[MAX_PORTALS]; /* that rift leads somewhere */
     Box box[MAX_BOX];
     int nbox;
-    Glow glow[2];
+    Glow glow[MAX_PORTALS];
     bool any_glow;
 } Frame;
 
 /* coloured light around a rift, added to a lit surface colour */
 static inline uint32_t add_glow(const Frame *F, uint32_t c, float wx, float wy, float wz, float bright)
 {
-    for (int k = 0; k < 2; k++) {
+    for (int k = 0; k < MAX_PORTALS; k++) {
         const Glow *q = &F->glow[k];
         if (!q->on)
             continue;
@@ -407,6 +416,15 @@ static inline float line_k(float fp, float nominal)
 
 static uint32_t tex_wall(int tile, float u, float z, float fu, float fz, int anim)
 {
+    int door = tile_door(tile);
+    if (door >= 0) {
+        if (z < 0.22f || z > WALL_H - 0.22f) /* warning band top and bottom */
+            return frac((u + z) * 2.0f) < 0.5f ? 0x262626u : DOOR_BAND[door];
+        float hu = fu * 0.55f > 0.025f ? fu * 0.55f : 0.025f;
+        if (fabsf(u - 0.5f) < hu)
+            return DOOR_SEAM[door];
+        return fabsf(z - WALL_H * 0.5f) < 0.07f ? DOOR_LINE[door] : DOOR_BODY[door];
+    }
     switch (tile) {
     case T_WALL: { /* pale rift-able panels, one per cell and two high */
         uint32_t c = 0xE4E4E4u;
@@ -436,14 +454,6 @@ static uint32_t tex_wall(int tile, float u, float z, float fu, float fz, int ani
         else if (DT.trim && fu < 0.03f && du > 0.07f && du < 0.11f && (fabsf(z - 0.18f) < 0.04f || fabsf(z - WALL_H + 0.18f) < 0.04f))
             c = 0x808080u; /* rivets, close up only */
         return c;
-    }
-    case T_DOOR: {
-        if (z < 0.22f || z > WALL_H - 0.22f) /* warning band top and bottom */
-            return frac((u + z) * 2.0f) < 0.5f ? 0x262626u : 0xD7AF00u;
-        float hu = fu * 0.55f > 0.025f ? fu * 0.55f : 0.025f;
-        if (fabsf(u - 0.5f) < hu)
-            return 0x3A1C00u;
-        return fabsf(z - WALL_H * 0.5f) < 0.07f ? 0xFFAF5Fu : 0xFF8700u;
     }
     case T_EXIT: {
         if (u < 0.10f || u > 0.90f || z > WALL_H * 0.90f)
@@ -482,6 +492,16 @@ static uint32_t tex_floor(const Frame *F, float wx, float wy, float fpx, float f
     int t = game_tile(g, cx, cy);
     float fp = fpx > fpy ? fpx : fpy;
     uint32_t base = 0x5C5C5Cu;
+    int btn = tile_button(t);
+    if (btn >= 0) { /* the ring keeps the colour of its doors, the middle turns green under a weight */
+        float d = hypotf(fx - 0.5f, fy - 0.5f);
+        if (d < 0.30f)
+            return (game_button_down(g, cx, cy) ? 0x00D75Fu : BTN_UP[btn]) | EMIT;
+        if (d < 0.38f)
+            return btn ? BTN_RING[btn] | EMIT : BTN_RING[btn];
+    } else if (tile_door(t) >= 0) {
+        return 0x3A3A3Au; /* threshold of an open door */
+    }
     switch (t) {
     case T_ACID: {
         int ph = F->anim / 6;
@@ -489,14 +509,6 @@ static uint32_t tex_floor(const Frame *F, float wx, float wy, float fpx, float f
         if (fp > 0.25f)
             return 0x00AF00u | EMIT;
         return (w > 1.5f ? 0x87FF5Fu : w > 0.2f ? 0x00D700u : w > -1.2f ? 0x00AF00u : 0x008700u) | EMIT;
-    }
-    case T_BUTTON: {
-        float d = hypotf(fx - 0.5f, fy - 0.5f);
-        if (d < 0.30f)
-            return (game_button_down(g, cx, cy) ? 0x00D75Fu : 0xD70000u) | EMIT;
-        if (d < 0.38f)
-            return 0x9E9E9Eu;
-        break;
     }
     case T_PAD_N:
     case T_PAD_E:
@@ -511,8 +523,6 @@ static uint32_t tex_floor(const Frame *F, float wx, float wy, float fpx, float f
         float a = (fx - 0.5f) * dx + (fy - 0.5f) * dy, b = fabsf((fx - 0.5f) * -dy + (fy - 0.5f) * dx);
         return (frac((a - b) * 2.0f - (float)(F->anim / 4) * 0.12f) < 0.45f ? 0xFFD700u : 0xAF8700u) | EMIT;
     }
-    case T_DOOR:
-        return 0x3A3A3Au; /* threshold of an open door */
     }
     /* tile joints */
     float dx = fx < 0.5f ? fx : 1.0f - fx, dy = fy < 0.5f ? fy : 1.0f - fy;
@@ -697,7 +707,7 @@ static void render_column(const Frame *F, int x)
                 continue;
             }
             in_mesh = false;
-            if (tile == T_WALL || tile == T_METAL || tile == T_EXIT || (tile == T_DOOR && !g->doors_open))
+            if (game_blocks_view(g, tile))
                 break;
         }
         /* boxes the ray passes before the wall */
@@ -850,7 +860,7 @@ static void render_column(const Frame *F, int x)
             /* two flat steps instead of a gradient: every extra shade is an edge
              * that has to be redrawn whenever the view moves */
             float e = u < 0.5f ? (opaque(g, c0x, c0y) ? u : 1.0f) : (opaque(g, c1x, c1y) ? 1.0f - u : 1.0f);
-            if (tile == T_DOOR || tile == T_EXIT)
+            if (tile_door(tile) >= 0 || tile == T_EXIT)
                 e = 1.0f;
             if (e < 0.07f)
                 wl *= 0.80f;
@@ -926,7 +936,7 @@ static void render_column(const Frame *F, int x)
                 if (pk >= 0) {
                     float eu = (u - 0.5f) / PORTAL_A, ez = (z - PORTAL_ZC) / PORTAL_ZR;
                     float e = eu * eu + ez * ez;
-                    if (e < 1.0f && F->linked) {
+                    if (e < 1.0f && F->link[pk]) {
                         through = true;
                         if (depth == 0)
                             DZ[y * BW + x] = t1;
@@ -947,7 +957,7 @@ static void render_column(const Frame *F, int x)
                 }
                 if (!(c & EMIT)) {
                     float l = wl;
-                    if (tile == T_DOOR) {
+                    if (tile_door(tile) >= 0) {
                         l = 0.62f + 0.38f * l; /* painted in a signal colour: keeps its hue in the dark */
                     } else if (DT.ao) {
                         if (z < 0.22f)
@@ -971,7 +981,7 @@ static void render_column(const Frame *F, int x)
             return;
         /* continue the ray out of the partner rift */
         game_portal_xform(g, pk, &hx, &hy, &dx, &dy);
-        const Portal *o = &g->p[1 - pk];
+        const Portal *o = &g->p[pk ^ 1];
         ox = hx + (float)o->nx * 1e-4f;
         oy = hy + (float)o->ny * 1e-4f;
         t0 = t1;
@@ -989,7 +999,7 @@ static void cast_cols(int lo, int hi, void *arg)
 
 /* ---- sprites (coins, shot flashes): flat, facing the camera, main view only ---------- */
 
-enum { SP_COIN, SP_SPLAT };
+enum { SP_COIN, SP_SPLAT, SP_PING };
 
 typedef struct {
     float x, y, z0, z1, w, depth, lat;
@@ -1020,6 +1030,15 @@ static bool sprite_px(const Sprite *s, float u, float v, int anim, uint32_t *c, 
         *alpha = (1.0f - r) * (float)s->aux / 14.0f;
         return true;
     }
+    case SP_PING: { /* a ring that keeps closing in on the marked spot */
+        float r = hypotf(u - 0.5f, v - 0.5f) * 2.0f;
+        float in = 0.95f - 0.5f * frac((float)anim * 0.03f);
+        if (r >= 1.0f || (r > 0.22f && (r < in - 0.22f || r > in)))
+            return false;
+        *c = r <= 0.22f ? 0xFFFFFFu : s->col;
+        *alpha = s->aux < 40 ? (float)s->aux / 40.0f : 1.0f;
+        return true;
+    }
     }
     return false;
 }
@@ -1041,6 +1060,12 @@ static void draw_sprites(const Frame *F)
         float bx = g->shot_x - cosf(g->yaw) * 0.05f, by = g->shot_y - sinf(g->yaw) * 0.05f;
         sp[n++] = (Sprite){ bx, by, g->shot_z - 0.35f, g->shot_z + 0.35f, 0.7f, 0, 0, SP_SPLAT, g->shot_life, col };
     }
+    for (int k = 0; k < 2; k++) { /* pings: yours white-blue, your partner's in its colour */
+        const Ping *q = &g->ping[k];
+        if (q->life > 0)
+            sp[n++] = (Sprite){ q->x, q->y, q->z - 0.30f, q->z + 0.30f, 0.6f, 0, 0, SP_PING, q->life,
+                                k ? 0xFF5FFFu : 0x5FD7FFu };
+    }
     for (int i = 0; i < n; i++) {
         const Sprite *s = &sp[i];
         float rx = s->x - g->px, ry = s->y - g->py;
@@ -1058,13 +1083,14 @@ static void draw_sprites(const Frame *F)
                 continue;
             for (int y = y0 < 0 ? 0 : y0; y < BH && y <= y1; y++) {
                 float v = ((float)y + 0.5f - ytop) / (ybot - ytop);
-                if (v < 0 || v > 1 || depth >= DZ[y * BW + x])
-                    continue;
+                if (v < 0 || v > 1 || (s->kind != SP_PING && depth >= DZ[y * BW + x]))
+                    continue; /* hidden - but a ping is meant to be found, so it shows through everything */
                 uint32_t c;
                 float a;
                 if (!sprite_px(s, u, v, F->anim, &c, &a))
                     continue;
-                B[y * BW + x] = a >= 0.99f ? fog(c, depth) : mix(B[y * BW + x], c, a);
+                B[y * BW + x] = s->kind == SP_PING ? mix(B[y * BW + x], c, a)
+                                                   : a >= 0.99f ? fog(c, depth) : mix(B[y * BW + x], c, a);
             }
         }
     }
@@ -1241,14 +1267,19 @@ static void draw_gun(const Game *g, int anim)
 
 static uint32_t map_color(const Game *g, int x, int y)
 {
+    static const uint32_t DOOR[NCHAN] = { 0xD75F00u, 0x00AFD7u, 0xD7D700u };
+    static const uint32_t BTN[NCHAN] = { 0xD70000u, 0x0087AFu, 0xAF8700u };
+    int door = tile_door(g->t[y][x]), btn = tile_button(g->t[y][x]);
+    if (door >= 0)
+        return g->open[door] ? 0x303030u : DOOR[door];
+    if (btn >= 0)
+        return game_button_down(g, x, y) ? 0x00D75Fu : BTN[btn];
     switch (g->t[y][x]) {
     case T_WALL: return 0xA8A8A8u;
     case T_METAL: return 0x4E4E4Eu;
     case T_MESH: return 0x5F8787u;
     case T_ACID: return 0x00AF00u;
     case T_EXIT: return 0x5FFF87u;
-    case T_DOOR: return g->doors_open ? 0x303030u : 0xD75F00u;
-    case T_BUTTON: return game_button_down(g, x, y) ? 0x00D75Fu : 0xD70000u;
     case T_PAD_N: case T_PAD_E: case T_PAD_S: case T_PAD_W: return 0xD7AF00u;
     case T_COIN: return 0xFFD700u;
     }
@@ -1271,7 +1302,7 @@ static void draw_minimap(const Game *g, int anim)
     for (int y = 0; y < g->lv.h; y++)
         for (int x = 0; x < g->lv.w; x++)
             MAPPX(x, y, map_color(g, x, y));
-    for (int p = 0; p < 2; p++)
+    for (int p = 0; p < MAX_PORTALS; p++)
         if (g->p[p].on)
             MAPPX(g->p[p].x, g->p[p].y, portal_rgb(p));
     for (int i = 0; i < g->ncube; i++)
@@ -1283,6 +1314,16 @@ static void draw_minimap(const Game *g, int anim)
         MAPPX(fx, fy, 0x87875Fu);
     if (px >= 0 && py >= 0 && px < g->lv.w && py < g->lv.h)
         MAPPX(px, py, (anim / 15) & 1 ? 0xFFFF5Fu : 0xFFFFFFu);
+    if (g->peer.on && !g->peer.dead) { /* your partner */
+        int qx = (int)floorf(g->peer.x), qy = (int)floorf(g->peer.y);
+        if (qx >= 0 && qy >= 0 && qx < g->lv.w && qy < g->lv.h)
+            MAPPX(qx, qy, (anim / 15) & 1 ? 0xD787FFu : 0xAF5FD7u);
+    }
+    for (int i = 0; i < 2; i++) { /* pings blink */
+        int qx = (int)floorf(g->ping[i].x), qy = (int)floorf(g->ping[i].y);
+        if (g->ping[i].life > 0 && ((anim / 6) & 1) && qx >= 0 && qy >= 0 && qx < g->lv.w && qy < g->lv.h)
+            MAPPX(qx, qy, i ? 0xFF5FFFu : 0x5FD7FFu);
+    }
 #undef MAPPX
 }
 
@@ -1533,7 +1574,8 @@ void view_render(const Game *g, int anim)
     F.diry = sinf(g->yaw);
     float bob = g->ground ? sinf(g->walk * 3.0f) * 0.025f : 0.0f;
     F.eye = EYE_H + g->pz + bob;
-    F.linked = game_linked(g);
+    for (int k = 0; k < MAX_PORTALS; k++)
+        F.link[k] = game_linked(g, k);
     HZ = (float)BH * 0.5f + tanf(g->pitch) * FOCAL; /* y-shearing fakes looking up/down */
     for (int y = 0; y < BH; y++) {
         float k = (HZ - ((float)y + 0.5f)) / FOCAL;
