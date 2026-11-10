@@ -14,6 +14,7 @@ typedef struct {
     time_t mtime;
     long size;
     bool valid;
+    bool two; /* co-op chamber: has a start for the second player */
 } LevelEntry;
 
 int    level_parse(const char *text, size_t len, Level *lv, char *err, size_t errcap);
