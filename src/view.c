@@ -3,8 +3,9 @@
  *
  * A grid ray caster draws into a sample buffer that holds 2 x 4 samples for
  * every terminal cell.  The samples of a cell are then reduced to two colours
- * and one of the sixteen quadrant block glyphs, which gives 2 x 2 sub-pixels
- * per cell: twice the horizontal resolution of half-block "pixels".
+ * and one block glyph: a quadrant glyph (2 x 2 sub-pixels per cell, twice the
+ * horizontal resolution of half-block "pixels") or a quarter-height split,
+ * which lets flat edges and lines step by a quarter of a cell.
  *
  * What makes it fast over SSH is not our CPU time but the number of bytes a
  * frame needs, and most of those are colour escape codes.  So the picture is
@@ -1218,13 +1219,61 @@ static void draw_minimap(const Game *g, int anim)
 }
 
 /* ---- samples -> terminal cells ----------------------------------------------------------
- * A cell has 2 x 4 samples but can only show two colours in a 2 x 2 pattern.
- * Pick the two colours that matter (the most frequent, and the one that
- * differs most among the rest) and decide per quadrant which of them it
- * shows.  A quadrant covers two samples above each other: when they differ,
- * the upper one wins - unless the lower one is a one-sample line (a joint, a
- * grate bar), which would otherwise blink in and out while it moves.
+ * A cell has 2 x 4 samples but can only show two colours and one glyph.  The
+ * block glyphs every terminal font has split a cell into quadrants (2 x 2) or
+ * into an upper and a lower part at a quarter, half or three quarters of its
+ * height.  So: pick the two colours that matter (the most frequent, and the
+ * one that differs most among the rest), note which of the two every sample
+ * shows, and take the glyph that gets the most samples right.
+ *
+ * The quarter splits are what keeps slanted lines and edges from breaking up:
+ * they step by a sample row where quadrants alone step by two.
  */
+typedef struct {
+    uint8_t mask;  /* bit row * 2 + column: that sample shows the second colour */
+    uint16_t ch;
+    bool swap;     /* the glyph's foreground is the first colour */
+} Shape;
+static Shape SHAPES[20];
+static uint8_t SHAPE_OF[256]; /* sample pattern -> best shape */
+
+static void shapes_init(void)
+{
+    int n = 0;
+    for (int q = 0; q < 16; q++) /* blank, the quadrant glyphs, full block */
+        SHAPES[n++] = (Shape){ (uint8_t)(((q & 1) ? 0x05 : 0) | ((q & 2) ? 0x0A : 0) | ((q & 4) ? 0x50 : 0) |
+                                         ((q & 8) ? 0xA0 : 0)),
+                               (uint16_t)term_block_glyph(q), false };
+    /* lower quarter and lower three quarters; there is no "upper quarter"
+     * glyph, so those are the same two with the colours the other way round */
+    SHAPES[n++] = (Shape){ 0xC0, 0x2582, false };
+    SHAPES[n++] = (Shape){ 0xFC, 0x2586, false };
+    SHAPES[n++] = (Shape){ 0x03, 0x2586, true };
+    SHAPES[n++] = (Shape){ 0x3F, 0x2582, true };
+    for (int p = 0; p < 256; p++) {
+        int best = 0;
+        long bc = 1L << 30;
+        for (int i = 0; i < n; i++) {
+            int m = SHAPES[i].mask, diff = p ^ m, err = __builtin_popcount((unsigned)diff);
+            int area = abs(__builtin_popcount((unsigned)m) - __builtin_popcount((unsigned)p));
+            bool blank = m == 0 || m == 255; /* would drop the minority colour altogether */
+            /* one straight border (halves, quarter splits) before an L or a single
+             * quadrant: keeps a thin line thin where it does not quite fit */
+            bool straight = i >= 16 || i == 3 || i == 12 || i == 5 || i == 10 || blank;
+            int high = 0; /* a line in the middle of a cell cannot be shown as it is: let it grow upwards, always */
+            for (int b = 0; b < 8; b++)
+                if (diff >> b & 1)
+                    high += b >> 1;
+            long c = err * 1000L + (straight ? 0 : 400) + area * 100L + (blank && p != m ? 50 : 0) + high;
+            if (c < bc) {
+                bc = c;
+                best = i;
+            }
+        }
+        SHAPE_OF[p] = (uint8_t)best;
+    }
+}
+
 static void encode_rows(int lo, int hi, void *unused)
 {
     (void)unused;
@@ -1276,32 +1325,40 @@ static void encode_rows(int lo, int hi, void *unused)
                 }
             }
             uint32_t Bk = dc[ib], Brgb = rgb_of(Bk);
-            int mask = 0;
-            for (int q = 0; q < 4; q++) {
-                int col = q & 1, row = (q >> 1) * 2;
-                uint32_t up = k[row * 2 + col], dn2 = k[(row + 1) * 2 + col], pick = up;
-                if (up != dn2) {
-                    /* is the lower sample a one-sample line while the upper one is not? */
-                    const uint32_t *below = s0 + (row + 2) * BW + col, *above = s0 + (row - 1) * BW + col;
-                    bool lo_line = r * 4 + row + 2 >= BH || key_of(*below) != dn2;
-                    bool up_line = r * 4 + row - 1 >= 0 && key_of(*above) != up;
-                    if (lo_line && !up_line)
-                        pick = dn2;
-                }
-                bool is_b = pick == Bk;
-                if (!is_b && pick != A) {
-                    uint32_t prgb = rgb_of(pick);
+            int pat = 0;
+            for (int i = 0; i < 8; i++) {
+                bool is_b = k[i] == Bk;
+                if (!is_b && k[i] != A) {
+                    uint32_t prgb = rgb_of(k[i]);
                     is_b = cdist(prgb, Brgb) < cdist(prgb, Argb);
                 }
                 if (is_b)
-                    mask |= 1 << q;
+                    pat |= 1 << i;
             }
-            if (mask == 0)
+            const Shape *sh = &SHAPES[SHAPE_OF[pat]];
+            /* A single odd sample in the top or bottom row is the tip of something
+             * that goes on in the next cell.  If only the sample straight above or
+             * below continues it, it is a steep thin line: widen it along the line,
+             * not across.  (Both samples there: the corner of an area - stays flat.) */
+            int odd = __builtin_popcount((unsigned)pat) == 1 ? pat : __builtin_popcount((unsigned)pat) == 7 ? pat ^ 255 : 0;
+            if (odd & 0xC3) {
+                int i = __builtin_ctz((unsigned)odd), yy = r * 4 + (i < 2 ? -1 : 4);
+                if (yy >= 0 && yy < BH) {
+                    const uint32_t *nb = B + (size_t)yy * (size_t)BW + (size_t)(x * 2);
+                    if (key_of(nb[i & 1]) == k[i] && key_of(nb[(i & 1) ^ 1]) != k[i]) {
+                        int q = 1 << ((i < 2 ? 0 : 2) + (i & 1));
+                        sh = &SHAPES[odd == pat ? q : 15 ^ q];
+                    }
+                }
+            }
+            if (sh->mask == 0)
                 scr_put(x, 1 + r, ' ', A, A, 0);
-            else if (mask == 15)
+            else if (sh->mask == 255)
                 scr_put(x, 1 + r, ' ', Bk, Bk, 0);
+            else if (sh->swap)
+                scr_put(x, 1 + r, sh->ch, A, Bk, 0);
             else
-                scr_put(x, 1 + r, term_block_glyph(mask), Bk, A, 0);
+                scr_put(x, 1 + r, sh->ch, Bk, A, 0);
         }
 }
 
@@ -1340,8 +1397,10 @@ void view_render(const Game *g, const GhostView *ghost, int anim)
 {
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    if (!g_plut_ok)
+    if (!g_plut_ok) {
         plut_init();
+        shapes_init();
+    }
     if (!canvas_init())
         return;
     /* While the view sweeps round quickly nobody can see fine shading, but
