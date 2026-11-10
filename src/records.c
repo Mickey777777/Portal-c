@@ -4,7 +4,7 @@
  *   [header 16 bytes][record 0][record 1]...   (128 bytes per record)
  *
  * Readers take a shared lock, writers an exclusive lock (fcntl F_SETLKW),
- * so two game processes on the same machine (e.g. a local network race)
+ * so two game processes on the same machine (e.g. both players of a co-op game)
  * can update their results at the same time without corrupting the file.
  * Records are addressed directly with pread/pwrite at computed offsets.
  *
