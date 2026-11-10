@@ -1,0 +1,1421 @@
+/*
+ * view.c - the first-person picture for terminal mode.
+ *
+ * A grid ray caster draws into a sample buffer that holds 2 x 4 samples for
+ * every terminal cell.  The samples of a cell are then reduced to two colours
+ * and one of the sixteen quadrant block glyphs, which gives 2 x 2 sub-pixels
+ * per cell: twice the horizontal resolution of half-block "pixels".
+ *
+ * What makes it fast over SSH is not our CPU time but the number of bytes a
+ * frame needs, and most of those are colour escape codes.  So the picture is
+ * built to need few of them:
+ *   - every colour is snapped to the fixed xterm-256 palette (short codes,
+ *     and the terminal keeps seeing the same few colours again and again);
+ *   - edges are drawn with sub-pixel glyphs instead of blended in-between
+ *     colours, so a row keeps alternating between the same two colours;
+ *   - lighting comes from a light map baked per level (lamps, shadows cast by
+ *     walls) and only depends on where a surface is, not on where the camera
+ *     looks: turning moves the picture but does not recolour it;
+ *   - thin lines are widened to one sample and faded out with distance
+ *     instead of flickering.
+ *
+ * Rifts: a ray that enters a linked rift's oval continues out of the partner
+ * rift (rotated), up to MAX_DEPTH times.  Cubes, the rival and your own body
+ * are real boxes intersected per ray, so they are also seen through rifts.
+ *
+ * The work is spread over all cores with the worker pool (pool.c).
+ */
+#include "view.h"
+#include "pool.h"
+#include "term.h"
+
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#define PLANE     0.72f /* tan(fov/2): ~72 degree horizontal field of view */
+#define MAX_DEPTH 10    /* rifts seen through rifts */
+#define MAX_MESH  6
+#define MAX_BOX   (MAX_CUBES + 4)
+#define MAX_BH    800   /* sample rows: the column renderer keeps per-row flags on the stack */
+#define PORTAL_A  0.40f /* oval half-width (cells)  */
+#define PORTAL_ZC 0.92f /* oval centre height        */
+#define PORTAL_ZR 0.86f /* oval half-height          */
+#define FOG_RGB   0x0C0C0Cu
+#define EMIT      0x1000000u /* texture colour flag: glows by itself, not lit */
+
+int g_view_detail = 0;
+bool g_view_hd = false;
+bool g_view_motion = false;
+bool g_view_minimap = true;
+float g_view_steer = 0.0f;
+
+typedef struct {
+    float lstep; /* light is rounded to this step (fewer shades = fewer bytes) */
+    bool ao;     /* contact shadows in corners                                 */
+    bool glow;   /* coloured light around rifts                                */
+    bool trim;   /* skirting boards and other fine wall detail                 */
+    float lod;   /* how far away joints stay visible                           */
+} Detail;
+static const Detail DETAIL[VIEW_LEVELS] = {
+    { 0.0f, true, true, true, 1.0f },
+    { 0.07f, false, true, true, 0.55f },
+    { 0.14f, false, false, false, 0.30f },
+};
+static Detail DT;
+
+/* ---- sample buffer ------------------------------------------------------------ */
+
+static uint32_t *B; /* BW x BH colours        */
+static float *DZ;   /* depth of what the main view shows there (for sprites) */
+static int BW, BH, BCAP, COLS, ROWS;
+static float FOCAL, HZ;
+static float RK[MAX_BH];   /* per row: height gained per unit of depth */
+static float FOGT[260];
+
+static double g_bench_ms;
+static int g_bench_n;
+
+static inline uint32_t rgbc(int r, int g, int b)
+{
+    r = r < 0 ? 0 : r > 255 ? 255 : r;
+    g = g < 0 ? 0 : g > 255 ? 255 : g;
+    b = b < 0 ? 0 : b > 255 ? 255 : b;
+    return ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+}
+
+static inline uint32_t mix(uint32_t a, uint32_t b, float t)
+{
+    int ar = (a >> 16) & 255, ag = (a >> 8) & 255, ab = a & 255;
+    int br = (b >> 16) & 255, bg = (b >> 8) & 255, bb = b & 255;
+    return rgbc(ar + (int)((float)(br - ar) * t), ag + (int)((float)(bg - ag) * t), ab + (int)((float)(bb - ab) * t));
+}
+
+static inline uint32_t shade(uint32_t c, float k)
+{
+    int f = (int)(k * 256.0f);
+    return rgbc((int)((c >> 16) & 255) * f >> 8, (int)((c >> 8) & 255) * f >> 8, (int)(c & 255) * f >> 8);
+}
+
+static inline float frac(float v)
+{
+    return v - floorf(v);
+}
+
+static inline float clamp01(float v)
+{
+    return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v;
+}
+
+static inline float smooth(float v)
+{
+    v = clamp01(v);
+    return v * v * (3.0f - 2.0f * v);
+}
+
+static inline uint32_t fog(uint32_t c, float dist)
+{
+    int i = (int)(dist * 4.0f);
+    return mix(FOG_RGB, c, FOGT[i > 255 ? 255 : i]);
+}
+
+static uint32_t portal_rgb(int k)
+{
+    return k == 0 ? 0x0087FFu : 0xFF8700u;
+}
+
+/* ---- colours -> xterm-256 ------------------------------------------------------- */
+
+static uint8_t PLUT[32768]; /* 5 bits per channel -> palette index */
+static uint32_t PRGB[256];
+static bool g_plut_ok;
+
+static void plut_init(void)
+{
+    for (int i = 0; i < 256; i++)
+        PRGB[i] = term_pal_rgb(i);
+    for (int i = 0; i < 32768; i++) {
+        int r = ((i >> 10) & 31) * 255 / 31, g = ((i >> 5) & 31) * 255 / 31, b = (i & 31) * 255 / 31;
+        int mx = r > g ? (r > b ? r : b) : (g > b ? g : b), mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+        int best = 16;
+        if (mx - mn <= 10) { /* greys stay exactly grey: 0, the 24-step ramp, 255 */
+            int v = (r + g + b) / 3;
+            best = v < 4 ? 16 : v > 246 ? 231 : 232 + (v - 3) / 10;
+            if (best > 255)
+                best = 255;
+        } else {
+            long bd = 1L << 60;
+            for (int c = 16; c < 256; c++) {
+                int cr = (int)((PRGB[c] >> 16) & 255), cg = (int)((PRGB[c] >> 8) & 255), cb = (int)(PRGB[c] & 255);
+                long d = 3L * (r - cr) * (r - cr) + 4L * (g - cg) * (g - cg) + 2L * (b - cb) * (b - cb);
+                if (d < bd) {
+                    bd = d;
+                    best = c;
+                }
+            }
+        }
+        PLUT[i] = (uint8_t)best;
+    }
+    for (int i = 0; i < 260; i++)
+        FOGT[i] = expf(-(float)i * 0.25f * 0.028f);
+    g_plut_ok = true;
+}
+
+/* a sample colour -> what the terminal will be told (palette index, or 24-bit in HD) */
+static inline uint32_t key_of(uint32_t rgb)
+{
+    if (g_view_hd)
+        return RGB_FLAG | (rgb & 0xF8F8F8u);
+    return PLUT[((rgb >> 9) & 0x7C00u) | ((rgb >> 6) & 0x3E0u) | ((rgb >> 3) & 0x1Fu)];
+}
+
+static inline uint32_t rgb_of(uint32_t key)
+{
+    return (key & RGB_FLAG) ? (key & 0xFFFFFFu) : PRGB[key & 255];
+}
+
+static inline int cdist(uint32_t a, uint32_t b)
+{
+    int dr = (int)((a >> 16) & 255) - (int)((b >> 16) & 255);
+    int dg = (int)((a >> 8) & 255) - (int)((b >> 8) & 255);
+    int db = (int)(a & 255) - (int)(b & 255);
+    return 3 * dr * dr + 4 * dg * dg + 2 * db * db;
+}
+
+/* ---- light map ---------------------------------------------------------------------
+ * Every third ceiling tile carries a lamp.  For a grid of points (LMR per cell)
+ * the light arriving from the lamps around is added up; a lamp only counts as
+ * far as it can be seen from that point, so walls and closed doors cast (soft)
+ * shadows.  Baked once per level and again when the doors move.
+ */
+#define LMR 4
+static float LM[LV_MAX_H * LMR][LV_MAX_W * LMR];
+static uint8_t NB[LV_MAX_H][LV_MAX_W]; /* solid neighbours: 1 west, 2 east, 4 north, 8 south */
+static int LMW, LMH;
+static uint32_t g_lm_key;
+static bool g_lm_ok;
+typedef struct {
+    float x, y;
+} Lamp;
+static Lamp LAMP[(LV_MAX_W / 3 + 1) * (LV_MAX_H / 3 + 1)];
+static int NLAMP;
+
+static inline bool opaque(const Game *g, int x, int y)
+{
+    int t = game_tile(g, x, y);
+    return t == T_WALL || t == T_METAL || t == T_EXIT || (t == T_DOOR && !g->doors_open);
+}
+
+static bool sees(const Game *g, float ax, float ay, float bx, float by)
+{
+    int cx = (int)floorf(ax), cy = (int)floorf(ay), ex = (int)floorf(bx), ey = (int)floorf(by);
+    float dx = bx - ax, dy = by - ay;
+    int stx = dx > 0 ? 1 : -1, sty = dy > 0 ? 1 : -1;
+    float tdx = fabsf(dx) < 1e-6f ? 1e30f : fabsf(1.0f / dx), tdy = fabsf(dy) < 1e-6f ? 1e30f : fabsf(1.0f / dy);
+    float tmx = fabsf(dx) < 1e-6f ? 1e30f : (dx > 0 ? ((float)cx + 1.0f - ax) : (ax - (float)cx)) * tdx;
+    float tmy = fabsf(dy) < 1e-6f ? 1e30f : (dy > 0 ? ((float)cy + 1.0f - ay) : (ay - (float)cy)) * tdy;
+    for (int n = 0; n < 64 && (cx != ex || cy != ey); n++) {
+        if (tmx < tmy) {
+            cx += stx;
+            tmx += tdx;
+        } else {
+            cy += sty;
+            tmy += tdy;
+        }
+        if (opaque(g, cx, cy))
+            return false;
+    }
+    return true;
+}
+
+static void lm_rows(int lo, int hi, void *arg)
+{
+    const Game *g = arg;
+    static const float OFF[4][2] = { { -0.2f, -0.2f }, { 0.2f, -0.2f }, { -0.2f, 0.2f }, { 0.2f, 0.2f } };
+    for (int ty = lo; ty < hi; ty++)
+        for (int tx = 0; tx < LMW; tx++) {
+            float px = ((float)tx + 0.5f) / LMR, py = ((float)ty + 0.5f) / LMR;
+            if (opaque(g, tx / LMR, ty / LMR)) {
+                LM[ty][tx] = -1.0f;
+                continue;
+            }
+            float e = 0.0f;
+            for (int i = 0; i < NLAMP; i++) {
+                float dx = LAMP[i].x - px, dy = LAMP[i].y - py, d2 = dx * dx + dy * dy;
+                if (d2 > 56.0f)
+                    continue;
+                float vis = 0.0f;
+                for (int k = 0; k < 4; k++)
+                    if (sees(g, px, py, LAMP[i].x + OFF[k][0], LAMP[i].y + OFF[k][1]))
+                        vis += 0.25f;
+                e += vis / (1.0f + d2 / 4.4f);
+            }
+            LM[ty][tx] = e;
+        }
+}
+
+static void lm_build(const Game *g)
+{
+    LMW = g->lv.w * LMR;
+    LMH = g->lv.h * LMR;
+    NLAMP = 0;
+    for (int y = 0; y < g->lv.h; y++)
+        for (int x = 0; x < g->lv.w; x++) {
+            if (x % 3 == 1 && y % 3 == 1 && !opaque(g, x, y))
+                LAMP[NLAMP++] = (Lamp){ (float)x + 0.5f, (float)y + 0.5f };
+            NB[y][x] = (uint8_t)((opaque(g, x - 1, y) ? 1 : 0) | (opaque(g, x + 1, y) ? 2 : 0) |
+                                 (opaque(g, x, y - 1) ? 4 : 0) | (opaque(g, x, y + 1) ? 8 : 0));
+        }
+    pool_run(lm_rows, LMH, (void *)g);
+    /* points inside walls take the light of the open points next to them, so
+     * that interpolating close to a wall does not darken or brighten it */
+    for (int pass = 0; pass < 2; pass++)
+        for (int ty = 0; ty < LMH; ty++)
+            for (int tx = 0; tx < LMW; tx++) {
+                if (LM[ty][tx] >= 0.0f)
+                    continue;
+                float s = 0.0f;
+                int n = 0;
+                for (int oy = -1; oy <= 1; oy++)
+                    for (int ox = -1; ox <= 1; ox++) {
+                        int x = tx + ox, y = ty + oy;
+                        if (x >= 0 && y >= 0 && x < LMW && y < LMH && LM[y][x] >= 0.0f) {
+                            s += LM[y][x];
+                            n++;
+                        }
+                    }
+                if (n)
+                    LM[ty][tx] = -2.0f - s / (float)n; /* marked: filled in this pass */
+            }
+    for (int ty = 0; ty < LMH; ty++)
+        for (int tx = 0; tx < LMW; tx++) {
+            float e = LM[ty][tx];
+            if (e <= -2.0f)
+                e = -2.0f - e;
+            else if (e < 0.0f)
+                e = 0.6f;
+            /* brightness: a dark ambient floor plus the lamps, levelling off under them */
+            LM[ty][tx] = 0.32f + 0.72f * (1.0f - expf(-2.1f * e));
+        }
+}
+
+static uint32_t lm_key(const Game *g)
+{
+    uint32_t h = (uint32_t)g->lv.w * 31u + (uint32_t)g->lv.h;
+    for (int y = 0; y < g->lv.h; y++)
+        for (int x = 0; x < g->lv.w; x++)
+            h = h * 16777619u ^ g->lv.t[y][x];
+    return h * 2u + (g->doors_open ? 1u : 0u);
+}
+
+static inline float lm_at(float x, float y)
+{
+    float fx = x * LMR - 0.5f, fy = y * LMR - 0.5f;
+    if (fx < 0.0f)
+        fx = 0.0f;
+    if (fy < 0.0f)
+        fy = 0.0f;
+    int ix = (int)fx, iy = (int)fy;
+    if (ix > LMW - 2)
+        ix = LMW - 2;
+    if (iy > LMH - 2)
+        iy = LMH - 2;
+    if (ix < 0 || iy < 0)
+        return 0.7f;
+    float ax = clamp01(fx - (float)ix), ay = clamp01(fy - (float)iy);
+    float a = LM[iy][ix] + (LM[iy][ix + 1] - LM[iy][ix]) * ax;
+    float b = LM[iy + 1][ix] + (LM[iy + 1][ix + 1] - LM[iy + 1][ix]) * ax;
+    return a + (b - a) * ay;
+}
+
+static inline float lstep(float v)
+{
+    return DT.lstep > 0.0f ? floorf(v / DT.lstep + 0.5f) * DT.lstep : v;
+}
+
+/* ---- per-frame scene data ----------------------------------------------------------- */
+
+enum { BX_CRATE, BX_SELF, BX_GHOST };
+
+typedef struct {
+    float x, y, r, z0, z1, c, s; /* footprint centre, half size, height range, rotation */
+    float light;
+    int kind;
+    bool self; /* your own body: only ever seen through a rift */
+} Box;
+
+typedef struct {
+    bool on;
+    float x, y, nx, ny;
+    int r, g, b;
+} Glow;
+
+typedef struct {
+    const Game *g;
+    float dirx, diry, eye;
+    int anim;
+    bool linked;
+    Box box[MAX_BOX];
+    int nbox;
+    Glow glow[2];
+    bool any_glow;
+} Frame;
+
+/* coloured light around a rift, added to a lit surface colour */
+static inline uint32_t add_glow(const Frame *F, uint32_t c, float wx, float wy, float wz, float bright)
+{
+    for (int k = 0; k < 2; k++) {
+        const Glow *q = &F->glow[k];
+        if (!q->on)
+            continue;
+        float ex = wx - q->x, ey = wy - q->y;
+        if (ex * q->nx + ey * q->ny < -0.27f)
+            continue; /* behind the wall the rift sits on */
+        float ez = wz - PORTAL_ZC;
+        float d2 = ex * ex + ey * ey + ez * ez * 0.5f;
+        if (d2 > 3.0f)
+            continue;
+        float a = (0.62f / (1.0f + d2 * 2.4f) - 0.0756f) * bright;
+        c = rgbc((int)((c >> 16) & 255) + (int)((float)q->r * a), (int)((c >> 8) & 255) + (int)((float)q->g * a),
+                 (int)(c & 255) + (int)((float)q->b * a));
+    }
+    return c;
+}
+
+/* ---- procedural textures --------------------------------------------------------------
+ * Every texture gets the size of one sample on the surface ("footprint"):
+ * joints are never thinner than a sample (no dotted lines) and lose contrast
+ * with distance until they are gone (no shimmer).
+ */
+static inline float line_k(float fp, float nominal)
+{
+    return clamp01(1.9f - fp / (nominal * 2.6f * DT.lod));
+}
+
+static uint32_t tex_wall(int tile, float u, float z, float fu, float fz, int anim)
+{
+    switch (tile) {
+    case T_WALL: { /* pale rift-able panels, one per cell and two high */
+        uint32_t c = 0xE4E4E4u;
+        if (DT.trim) {
+            if (z < 0.09f)
+                return 0x767676u; /* skirting board */
+            if (z > WALL_H - 0.06f)
+                return 0x9E9E9Eu;
+        }
+        float du = u < 0.5f ? u : 1.0f - u, dz = fabsf(z - WALL_H * 0.5f);
+        float hu = fu * 0.55f > 0.02f ? fu * 0.55f : 0.02f, hz = fz * 0.55f > 0.02f ? fz * 0.55f : 0.02f;
+        if (du < hu)
+            c = mix(c, 0x808080u, line_k(fu, 0.02f));
+        else if (dz < hz)
+            c = mix(c, 0x808080u, line_k(fz, 0.02f));
+        return c;
+    }
+    case T_METAL: { /* dark plates with two grooves */
+        uint32_t c = 0x4E4E4Eu;
+        float du = u < 0.5f ? u : 1.0f - u;
+        float hu = fu * 0.55f > 0.025f ? fu * 0.55f : 0.025f, hz = fz * 0.55f > 0.03f ? fz * 0.55f : 0.03f;
+        float g1 = fabsf(z - WALL_H / 3.0f), g2 = fabsf(z - WALL_H * 2.0f / 3.0f);
+        if (du < hu)
+            c = mix(c, 0x262626u, line_k(fu, 0.025f));
+        else if (g1 < hz || g2 < hz)
+            c = mix(c, 0x303030u, line_k(fz, 0.03f));
+        else if (DT.trim && fu < 0.03f && du > 0.07f && du < 0.11f && (fabsf(z - 0.18f) < 0.04f || fabsf(z - WALL_H + 0.18f) < 0.04f))
+            c = 0x808080u; /* rivets, close up only */
+        return c;
+    }
+    case T_DOOR: {
+        if (z < 0.22f || z > WALL_H - 0.22f) /* warning band top and bottom */
+            return frac((u + z) * 2.0f) < 0.5f ? 0x262626u : 0xD7AF00u;
+        float hu = fu * 0.55f > 0.025f ? fu * 0.55f : 0.025f;
+        if (fabsf(u - 0.5f) < hu)
+            return 0x3A1C00u;
+        return fabsf(z - WALL_H * 0.5f) < 0.07f ? 0xFFAF5Fu : 0xFF8700u;
+    }
+    case T_EXIT: {
+        if (u < 0.10f || u > 0.90f || z > WALL_H * 0.90f)
+            return 0x005F00u;
+        /* chevrons climbing up: "this way out" */
+        float ph = frac(z * 1.5f - fabsf(u - 0.5f) - (float)(anim / 4) * 0.08f);
+        return (ph < 0.22f ? 0xAFFFAFu : fabsf(u - 0.5f) < 0.24f ? 0x00D75Fu : 0x00AF5Fu) | EMIT;
+    }
+    }
+    return 0x444444u;
+}
+
+static bool mesh_opaque(float u, float z, float fu, float fz)
+{
+    float bu = fu * 0.6f > 0.17f / 5.0f ? fu * 0.6f * 5.0f : 0.17f, bz = fz * 0.6f > 0.14f / 2.6f ? fz * 0.6f * 2.6f : 0.14f;
+    return frac(u * 5.0f) < bu || frac(z * 2.6f) < bz;
+}
+
+/* fpx / fpy: sample footprint across a line x = const / y = const */
+static uint32_t tex_floor(const Frame *F, float wx, float wy, float fpx, float fpy)
+{
+    const Game *g = F->g;
+    int cx = (int)floorf(wx), cy = (int)floorf(wy);
+    float fx = wx - (float)cx, fy = wy - (float)cy;
+    int t = game_tile(g, cx, cy);
+    float fp = fpx > fpy ? fpx : fpy;
+    uint32_t base = 0x5C5C5Cu;
+    switch (t) {
+    case T_ACID: {
+        int ph = F->anim / 6;
+        float w = sinf(wx * 3.1f + (float)ph * 0.35f) + sinf(wy * 3.7f - (float)ph * 0.28f) + sinf((wx + wy) * 2.2f + (float)ph * 0.2f);
+        if (fp > 0.25f)
+            return 0x00AF00u | EMIT;
+        return (w > 1.5f ? 0x87FF5Fu : w > 0.2f ? 0x00D700u : w > -1.2f ? 0x00AF00u : 0x008700u) | EMIT;
+    }
+    case T_BUTTON: {
+        float d = hypotf(fx - 0.5f, fy - 0.5f);
+        if (d < 0.30f)
+            return (game_button_down(g, cx, cy) ? 0x00D75Fu : 0xD70000u) | EMIT;
+        if (d < 0.38f)
+            return 0x9E9E9Eu;
+        break;
+    }
+    case T_PAD_N:
+    case T_PAD_E:
+    case T_PAD_S:
+    case T_PAD_W: {
+        if (fx < 0.07f || fy < 0.07f || fx > 0.93f || fy > 0.93f)
+            return 0x808080u;
+        if (fp > 0.16f)
+            return 0xD7AF00u | EMIT;
+        float dx = t == T_PAD_E ? 1.0f : t == T_PAD_W ? -1.0f : 0.0f;
+        float dy = t == T_PAD_S ? 1.0f : t == T_PAD_N ? -1.0f : 0.0f;
+        float a = (fx - 0.5f) * dx + (fy - 0.5f) * dy, b = fabsf((fx - 0.5f) * -dy + (fy - 0.5f) * dx);
+        return (frac((a - b) * 2.0f - (float)(F->anim / 4) * 0.12f) < 0.45f ? 0xFFD700u : 0xAF8700u) | EMIT;
+    }
+    case T_DOOR:
+        return 0x3A3A3Au; /* threshold of an open door */
+    }
+    /* tile joints */
+    float dx = fx < 0.5f ? fx : 1.0f - fx, dy = fy < 0.5f ? fy : 1.0f - fy;
+    float hx = fpx * 0.55f > 0.022f ? fpx * 0.55f : 0.022f, hy = fpy * 0.55f > 0.022f ? fpy * 0.55f : 0.022f;
+    if (dx < hx)
+        base = mix(base, 0x303030u, line_k(fpx, 0.03f));
+    else if (dy < hy)
+        base = mix(base, 0x303030u, line_k(fpy, 0.03f));
+    return base;
+}
+
+static uint32_t tex_ceil(float wx, float wy, float fpx, float fpy)
+{
+    int cx = (int)floorf(wx), cy = (int)floorf(wy);
+    float fx = wx - (float)cx, fy = wy - (float)cy;
+    if (((cx % 3 + 3) % 3) == 1 && ((cy % 3 + 3) % 3) == 1) { /* lamp */
+        float e = fabsf(fx - 0.5f) > fabsf(fy - 0.5f) ? fabsf(fx - 0.5f) : fabsf(fy - 0.5f);
+        if (e < 0.30f)
+            return 0xFFFFD7u | EMIT;
+        if (e < 0.36f)
+            return 0xA8A8A8u;
+    }
+    uint32_t base = 0x444444u;
+    float dx = fx < 0.5f ? fx : 1.0f - fx, dy = fy < 0.5f ? fy : 1.0f - fy;
+    float hx = fpx * 0.55f > 0.022f ? fpx * 0.55f : 0.022f, hy = fpy * 0.55f > 0.022f ? fpy * 0.55f : 0.022f;
+    if (dx < hx)
+        base = mix(base, 0x262626u, line_k(fpx, 0.03f));
+    else if (dy < hy)
+        base = mix(base, 0x262626u, line_k(fpy, 0.03f));
+    return base;
+}
+
+/* faces of a box: u across, v down (side faces) */
+static uint32_t tex_box(int kind, int face, float u, float v, bool front)
+{
+    switch (kind) {
+    case BX_CRATE: {
+        float e = fminf(fminf(u, 1.0f - u), fminf(v, 1.0f - v));
+        if (e < 0.09f)
+            return 0x3A3A3Au;
+        if (e < 0.20f)
+            return 0xBCBCBCu;
+        float d = hypotf(u - 0.5f, v - 0.5f);
+        if (d < 0.13f)
+            return 0xFFAF00u | EMIT;
+        if (d < 0.19f)
+            return 0x444444u;
+        return 0x949494u;
+    }
+    case BX_SELF:
+    case BX_GHOST: {
+        bool ghost = kind == BX_GHOST;
+        if (face == 2)
+            return ghost ? 0xD7AFFFu : 0xE4E4E4u;
+        if (v < 0.36f) { /* head, with a visor on the side it looks towards */
+            if (front && v > 0.13f && v < 0.28f && u > 0.12f && u < 0.88f)
+                return ghost ? 0x5F00AFu : 0x1C1C1Cu;
+            return ghost ? 0xD7AFFFu : 0xE4E4E4u;
+        }
+        if (v < 0.41f)
+            return ghost ? 0x5F00AFu : 0x444444u;
+        if (v < 0.72f)
+            return ghost ? 0xAF5FD7u : (u > 0.36f && u < 0.64f && front ? 0xFFAF00u : 0x5F87AFu);
+        return ghost ? 0x8700AFu : 0x4E4E4Eu;
+    }
+    }
+    return 0x808080u;
+}
+
+/* ---- ray casting ------------------------------------------------------------------- */
+
+typedef struct {
+    float t;
+    int kind; /* 0 = grate, 1 = box */
+    int idx;
+    float u;          /* grate: position across the face */
+    int side;         /* grate: face orientation; box: entry axis */
+    float tout;       /* box: exit distance */
+    float lx, ly, ldx, ldy; /* box: ray in box space */
+} Layer;
+
+static void render_column(const Frame *F, int x)
+{
+    uint8_t open[MAX_BH];
+    const Game *g = F->g;
+    float eye = F->eye;
+    float camx = 2.0f * ((float)x + 0.5f) / (float)BW - 1.0f;
+    float dx = F->dirx + -F->diry * PLANE * camx, dy = F->diry + F->dirx * PLANE * camx;
+    float len = sqrtf(dx * dx + dy * dy);
+    float ox = g->px, oy = g->py, t0 = 0.0f;
+    int nopen = BH;
+    memset(open, 1, (size_t)BH);
+
+    for (int depth = 0; depth < MAX_DEPTH && nopen > 0; depth++) {
+        Layer lay[MAX_MESH + MAX_BOX];
+        int nlay = 0;
+        int cx = (int)floorf(ox), cy = (int)floorf(oy);
+        int stx = dx > 0 ? 1 : -1, sty = dy > 0 ? 1 : -1;
+        float tdx = fabsf(dx) < 1e-6f ? 1e30f : fabsf(1.0f / dx);
+        float tdy = fabsf(dy) < 1e-6f ? 1e30f : fabsf(1.0f / dy);
+        float tmx = fabsf(dx) < 1e-6f ? 1e30f : (dx > 0 ? ((float)cx + 1.0f - ox) : (ox - (float)cx)) * tdx;
+        float tmy = fabsf(dy) < 1e-6f ? 1e30f : (dy > 0 ? ((float)cy + 1.0f - oy) : (oy - (float)cy)) * tdy;
+        float s = 60.0f;
+        int side = 0, tile = T_METAL;
+        for (int n = 0; n < 160; n++) {
+            if (tmx < tmy) {
+                cx += stx;
+                s = tmx;
+                tmx += tdx;
+                side = 0;
+            } else {
+                cy += sty;
+                s = tmy;
+                tmy += tdy;
+                side = 1;
+            }
+            tile = game_tile(g, cx, cy);
+            if (tile == T_MESH) {
+                if (nlay < MAX_MESH) {
+                    float mx = ox + dx * s, my = oy + dy * s;
+                    lay[nlay++] = (Layer){ .t = s, .kind = 0, .u = side == 0 ? my - floorf(my) : mx - floorf(mx), .side = side };
+                }
+                continue;
+            }
+            if (tile == T_WALL || tile == T_METAL || tile == T_EXIT || (tile == T_DOOR && !g->doors_open))
+                break;
+        }
+        /* boxes the ray passes before the wall */
+        for (int i = 0; i < F->nbox; i++) {
+            const Box *b = &F->box[i];
+            if (b->self && depth == 0)
+                continue;
+            float rx = ox - b->x, ry = oy - b->y;
+            float lx = b->c * rx + b->s * ry, ly = -b->s * rx + b->c * ry;
+            float ldx = b->c * dx + b->s * dy, ldy = -b->s * dx + b->c * dy;
+            float tin = -1e30f, tout = 1e30f;
+            int axis = 0;
+            if (fabsf(ldx) < 1e-6f) {
+                if (fabsf(lx) > b->r)
+                    continue;
+            } else {
+                float a = (-b->r - lx) / ldx, c = (b->r - lx) / ldx;
+                if (a > c) {
+                    float tmp = a;
+                    a = c;
+                    c = tmp;
+                }
+                tin = a;
+                tout = c;
+            }
+            if (fabsf(ldy) < 1e-6f) {
+                if (fabsf(ly) > b->r)
+                    continue;
+            } else {
+                float a = (-b->r - ly) / ldy, c = (b->r - ly) / ldy;
+                if (a > c) {
+                    float tmp = a;
+                    a = c;
+                    c = tmp;
+                }
+                if (a > tin) {
+                    tin = a;
+                    axis = 1;
+                }
+                if (c < tout)
+                    tout = c;
+            }
+            if (tout <= tin || tout < 0.02f || tin >= s)
+                continue;
+            if (nlay < MAX_MESH + MAX_BOX)
+                lay[nlay++] = (Layer){ .t = tin, .kind = 1, .idx = i, .side = axis, .tout = tout < s ? tout : s,
+                                       .lx = lx, .ly = ly, .ldx = ldx, .ldy = ldy };
+        }
+        for (int i = 1; i < nlay; i++) { /* near to far */
+            Layer k = lay[i];
+            int j = i - 1;
+            while (j >= 0 && lay[j].t > k.t) {
+                lay[j + 1] = lay[j];
+                j--;
+            }
+            lay[j + 1] = k;
+        }
+
+        for (int li = 0; li < nlay && nopen > 0; li++) {
+            const Layer *L = &lay[li];
+            if (L->kind == 0) { /* grate */
+                float mt = t0 + L->t;
+                if (mt < 0.02f)
+                    continue;
+                float mtop = HZ - (WALL_H - eye) * FOCAL / mt, mbot = HZ + eye * FOCAL / mt;
+                int y0 = (int)floorf(mtop) < 0 ? 0 : (int)floorf(mtop);
+                int y1 = (int)ceilf(mbot) >= BH ? BH - 1 : (int)ceilf(mbot);
+                float fz = mt / FOCAL, fu = mt / (FOCAL * fabsf(L->side == 0 ? dx : dy));
+                float mhx = ox + dx * L->t, mhy = oy + dy * L->t;
+                float li2 = lstep(lm_at(mhx, mhy)) * (L->side ? 0.86f : 1.0f);
+                uint32_t bar = fog(shade(0x5F8787u, li2), mt * len);
+                for (int y = y0; y <= y1; y++) {
+                    float yc = (float)y + 0.5f;
+                    if (!open[y] || yc < mtop || yc > mbot)
+                        continue;
+                    float z = eye + (HZ - yc) * mt / FOCAL;
+                    if (!mesh_opaque(L->u, z, fu, fz))
+                        continue;
+                    B[y * BW + x] = bar;
+                    open[y] = 0;
+                    nopen--;
+                    if (depth == 0)
+                        DZ[y * BW + x] = mt;
+                }
+                continue;
+            }
+            /* box */
+            const Box *b = &F->box[L->idx];
+            float Tin = t0 + L->t, Tout = t0 + L->tout;
+            float Tn = Tin > 0.03f ? Tin : 0.03f;
+            if (Tout <= Tn)
+                continue;
+            float ya = HZ - (b->z1 - eye) * FOCAL / Tn, yb = HZ - (b->z1 - eye) * FOCAL / Tout;
+            float yc0 = HZ - (b->z0 - eye) * FOCAL / Tn, yd = HZ - (b->z0 - eye) * FOCAL / Tout;
+            float ymin = fminf(fminf(ya, yb), fminf(yc0, yd)), ymax = fmaxf(fmaxf(ya, yb), fmaxf(yc0, yd));
+            int y0 = ymin < 0.0f ? 0 : (int)ymin, y1 = ymax >= (float)BH ? BH - 1 : (int)ymax;
+            float inv2r = 0.5f / b->r;
+            /* which way the entered face looks decides how bright it is */
+            float face_l = L->side == 0 ? 1.0f : 0.80f;
+            bool front = L->side == 0 && L->ldx < 0.0f; /* the +x face is the "front" of a figure */
+            float su = L->side == 0 ? (L->ly + L->ldy * L->t + b->r) * inv2r : (L->lx + L->ldx * L->t + b->r) * inv2r;
+            if ((L->side == 0 && L->ldx > 0.0f) || (L->side == 1 && L->ldy < 0.0f))
+                su = 1.0f - su;
+            for (int y = y0; y <= y1; y++) {
+                if (!open[y])
+                    continue;
+                float k = RK[y];
+                uint32_t c;
+                float T;
+                float zin = eye + k * Tin;
+                if (Tin > 0.03f && zin >= b->z0 && zin <= b->z1) {
+                    T = Tin;
+                    c = tex_box(b->kind, L->side, su, (b->z1 - zin) / (b->z1 - b->z0), front);
+                    c = (c & EMIT) ? (c & 0xFFFFFFu) : shade(c, b->light * face_l);
+                } else {
+                    float zp = k < 0.0f ? b->z1 : b->z0; /* top when looking down on it, else the underside */
+                    if (fabsf(k) < 1e-6f || (k < 0.0f && eye < b->z1) || (k > 0.0f && eye > b->z0))
+                        continue;
+                    T = (zp - eye) / k;
+                    if (T < Tn || T > Tout)
+                        continue;
+                    float sl = T - t0;
+                    float pu = (L->lx + L->ldx * sl + b->r) * inv2r, pv = (L->ly + L->ldy * sl + b->r) * inv2r;
+                    c = tex_box(b->kind, 2, pu, pv, false);
+                    c = (c & EMIT) ? (c & 0xFFFFFFu) : shade(c, b->light * (k < 0.0f ? 1.12f : 0.6f));
+                }
+                B[y * BW + x] = fog(c, T * len);
+                open[y] = 0;
+                nopen--;
+                if (depth == 0)
+                    DZ[y * BW + x] = T;
+            }
+        }
+
+        /* the wall at the end of this stretch, and floor and ceiling in front of it */
+        int nx = side == 0 ? -stx : 0, ny = side == 1 ? -sty : 0;
+        float t1 = t0 + s;
+        if (t1 < 0.01f)
+            t1 = 0.01f;
+        float hx = ox + dx * s, hy = oy + dy * s;
+        float fcx = (float)cx + 0.5f + 0.5f * (float)nx, fcy = (float)cy + 0.5f + 0.5f * (float)ny;
+        float u = 0.5f + (hx - fcx) * (float)-ny + (hy - fcy) * (float)nx;
+        int pk = game_portal_face(g, cx, cy, nx, ny);
+        float ytop = HZ - (WALL_H - eye) * FOCAL / t1, ybot = HZ + eye * FOCAL / t1;
+        bool through = false;
+        /* wall light: the light map just in front of the face, darker in concave corners */
+        float wl = lm_at(hx + (float)nx * 0.2f, hy + (float)ny * 0.2f) * (side ? 0.86f : 1.0f);
+        if (DT.ao) {
+            int c0x = cx + nx + (side == 0 ? 0 : ny), c0y = cy + ny + (side == 0 ? -nx : 0);
+            int c1x = cx + nx + (side == 0 ? 0 : -ny), c1y = cy + ny + (side == 0 ? nx : 0);
+            /* two flat steps instead of a gradient: every extra shade is an edge
+             * that has to be redrawn whenever the view moves */
+            float e = u < 0.5f ? (opaque(g, c0x, c0y) ? u : 1.0f) : (opaque(g, c1x, c1y) ? 1.0f - u : 1.0f);
+            if (tile == T_DOOR || tile == T_EXIT)
+                e = 1.0f;
+            if (e < 0.07f)
+                wl *= 0.80f;
+            else if (e < 0.19f)
+                wl *= 0.90f;
+        }
+        float wfu = t1 / (FOCAL * fabsf(side == 0 ? dx : dy)), wfz = t1 / FOCAL;
+        float wdist = t1 * len;
+        float rdx = dx / len, rdy = dy / len;
+        uint32_t pc = pk >= 0 ? portal_rgb(pk) : 0;
+
+        for (int y = 0; y < BH; y++) {
+            if (!open[y])
+                continue;
+            float yc = (float)y + 0.5f;
+            uint32_t c;
+            float dz;
+            if (yc < ytop || yc > ybot) {
+                bool ceil = yc < ytop;
+                float d = ceil ? (WALL_H - eye) / RK[y] : -eye / RK[y];
+                float wx = ox + dx * (d - t0), wy = oy + dy * (d - t0);
+                float fl = d / FOCAL, fd = d * d * len / (FOCAL * (ceil ? WALL_H - eye : eye));
+                float fpx = fabsf(rdx) * fd + fabsf(rdy) * fl, fpy = fabsf(rdy) * fd + fabsf(rdx) * fl;
+                dz = d;
+                if (ceil) {
+                    c = tex_ceil(wx, wy, fpx, fpy);
+                    if (!(c & EMIT)) {
+                        c = shade(c, lstep(0.50f + 0.55f * lm_at(wx, wy)));
+                        if (F->any_glow)
+                            c = add_glow(F, c, wx, wy, WALL_H, 0.5f);
+                    }
+                } else {
+                    c = tex_floor(F, wx, wy, fpx, fpy);
+                    if (!(c & EMIT)) {
+                        float l = lm_at(wx, wy);
+                        int icx = (int)floorf(wx), icy = (int)floorf(wy);
+                        if (DT.ao && icx >= 0 && icy >= 0 && icx < g->lv.w && icy < g->lv.h && NB[icy][icx]) {
+                            int nb = NB[icy][icx];
+                            float fx = wx - (float)icx, fy = wy - (float)icy, e = 1.0f;
+                            if ((nb & 1) && fx < e)
+                                e = fx;
+                            if ((nb & 2) && 1.0f - fx < e)
+                                e = 1.0f - fx;
+                            if ((nb & 4) && fy < e)
+                                e = fy;
+                            if ((nb & 8) && 1.0f - fy < e)
+                                e = 1.0f - fy;
+                            if (e < 0.09f)
+                                l *= 0.76f;
+                            else if (e < 0.22f)
+                                l *= 0.89f;
+                        }
+                        for (int i = 0; i < F->nbox; i++) { /* blob shadows under boxes */
+                            const Box *b = &F->box[i];
+                            if (b->z0 > 0.7f || (b->self && depth == 0))
+                                continue;
+                            float ex = wx - b->x, ey = wy - b->y, e2 = ex * ex + ey * ey, r2 = b->r * 2.1f;
+                            if (e2 < r2 * r2)
+                                l *= 0.55f + 0.45f * smooth((sqrtf(e2) / r2 - 0.45f) / 0.55f);
+                        }
+                        c = shade(c, lstep(l));
+                        if (F->any_glow)
+                            c = add_glow(F, c, wx, wy, 0.0f, 0.75f);
+                    }
+                }
+                c = fog(c & 0xFFFFFFu, d * len);
+            } else {
+                float z = eye + (HZ - yc) * t1 / FOCAL;
+                dz = t1;
+                if (pk >= 0) {
+                    float eu = (u - 0.5f) / PORTAL_A, ez = (z - PORTAL_ZC) / PORTAL_ZR;
+                    float e = eu * eu + ez * ez;
+                    if (e < 1.0f && F->linked) {
+                        through = true;
+                        if (depth == 0)
+                            DZ[y * BW + x] = t1;
+                        continue; /* filled by the view out of the other rift */
+                    }
+                    if (e < 1.0f) { /* a lone rift: slow rings on a dim surface */
+                        int ring = (int)floorf(sqrtf(e) * 3.2f - (float)F->anim * 0.035f) & 1;
+                        c = shade(pc, ring ? 0.42f : 0.62f) | EMIT;
+                    } else if (e < 1.14f) {
+                        c = mix(pc, 0xFFFFFFu, 0.72f) | EMIT;
+                    } else if (e < 1.38f) {
+                        c = pc | EMIT;
+                    } else {
+                        c = tex_wall(tile, u, z, wfu, wfz, F->anim);
+                    }
+                } else {
+                    c = tex_wall(tile, u, z, wfu, wfz, F->anim);
+                }
+                if (!(c & EMIT)) {
+                    float l = wl;
+                    if (tile == T_DOOR) {
+                        l = 0.62f + 0.38f * l; /* painted in a signal colour: keeps its hue in the dark */
+                    } else if (DT.ao) {
+                        if (z < 0.22f)
+                            l *= 0.88f;
+                        else if (z > WALL_H - 0.16f)
+                            l *= 0.90f;
+                    }
+                    c = shade(c, lstep(l));
+                    if (F->any_glow)
+                        c = add_glow(F, c, hx, hy, z, 0.85f);
+                }
+                c = fog(c & 0xFFFFFFu, wdist);
+            }
+            B[y * BW + x] = c;
+            open[y] = 0;
+            nopen--;
+            if (depth == 0)
+                DZ[y * BW + x] = dz;
+        }
+        if (!through)
+            return;
+        /* continue the ray out of the partner rift */
+        game_portal_xform(g, pk, &hx, &hy, &dx, &dy);
+        const Portal *o = &g->p[1 - pk];
+        ox = hx + (float)o->nx * 1e-4f;
+        oy = hy + (float)o->ny * 1e-4f;
+        t0 = t1;
+    }
+    for (int y = 0; y < BH; y++)
+        if (open[y])
+            B[y * BW + x] = 0x121212u;
+}
+
+static void cast_cols(int lo, int hi, void *arg)
+{
+    for (int x = lo; x < hi; x++)
+        render_column(arg, x);
+}
+
+/* ---- sprites (coins, shot flashes): flat, facing the camera, main view only ---------- */
+
+enum { SP_COIN, SP_SPLAT };
+
+typedef struct {
+    float x, y, z0, z1, w, depth, lat;
+    int kind, aux;
+    uint32_t col;
+} Sprite;
+
+static bool sprite_px(const Sprite *s, float u, float v, int anim, uint32_t *c, float *alpha)
+{
+    *alpha = 1.0f;
+    switch (s->kind) {
+    case SP_COIN: {
+        float sc = fabsf(cosf((float)anim * 0.07f + (float)s->aux));
+        if (sc < 0.18f)
+            sc = 0.18f;
+        float du = fabsf(u - 0.5f) / sc, dv = fabsf(v - 0.5f);
+        float d = hypotf(du, dv);
+        if (d > 0.5f)
+            return false;
+        *c = d > 0.40f ? 0xD7AF00u : (du < 0.22f && dv < 0.28f && dv > 0.12f * sc) ? 0xFFFFAFu : 0xFFD700u;
+        return true;
+    }
+    case SP_SPLAT: {
+        float r = hypotf(u - 0.5f, v - 0.5f) * 2.0f;
+        if (r >= 1.0f)
+            return false;
+        *c = s->col;
+        *alpha = (1.0f - r) * (float)s->aux / 14.0f;
+        return true;
+    }
+    }
+    return false;
+}
+
+static void draw_sprites(const Frame *F)
+{
+    const Game *g = F->g;
+    Sprite sp[80];
+    int n = 0;
+    for (int y = 0; y < g->lv.h && n < 76; y++)
+        for (int x = 0; x < g->lv.w && n < 76; x++)
+            if (g->t[y][x] == T_COIN) {
+                float bob = 0.05f * sinf((float)F->anim * 0.06f + (float)(x + y));
+                sp[n++] = (Sprite){ (float)x + 0.5f, (float)y + 0.5f, 0.42f + bob, 0.80f + bob, 0.38f, 0, 0,
+                                    SP_COIN, x * 3 + y, 0 };
+            }
+    if (g->shot_life > 0) {
+        uint32_t col = g->shot_ok ? portal_rgb(g->shot_who) : 0xFF0000u;
+        float bx = g->shot_x - cosf(g->yaw) * 0.05f, by = g->shot_y - sinf(g->yaw) * 0.05f;
+        sp[n++] = (Sprite){ bx, by, g->shot_z - 0.35f, g->shot_z + 0.35f, 0.7f, 0, 0, SP_SPLAT, g->shot_life, col };
+    }
+    for (int i = 0; i < n; i++) {
+        const Sprite *s = &sp[i];
+        float rx = s->x - g->px, ry = s->y - g->py;
+        float depth = rx * F->dirx + ry * F->diry, lat = rx * -F->diry + ry * F->dirx;
+        if (depth < 0.12f)
+            continue;
+        float xc = (float)BW * 0.5f + lat * FOCAL / depth;
+        float wpx = s->w * FOCAL / depth;
+        float ytop = HZ - (s->z1 - F->eye) * FOCAL / depth, ybot = HZ - (s->z0 - F->eye) * FOCAL / depth;
+        int x0 = (int)floorf(xc - wpx * 0.5f), x1 = (int)ceilf(xc + wpx * 0.5f);
+        int y0 = (int)floorf(ytop), y1 = (int)ceilf(ybot);
+        for (int x = x0 < 0 ? 0 : x0; x < BW && x <= x1; x++) {
+            float u = ((float)x + 0.5f - (xc - wpx * 0.5f)) / wpx;
+            if (u < 0 || u > 1)
+                continue;
+            for (int y = y0 < 0 ? 0 : y0; y < BH && y <= y1; y++) {
+                float v = ((float)y + 0.5f - ytop) / (ybot - ytop);
+                if (v < 0 || v > 1 || depth >= DZ[y * BW + x])
+                    continue;
+                uint32_t c;
+                float a;
+                if (!sprite_px(s, u, v, F->anim, &c, &a))
+                    continue;
+                B[y * BW + x] = a >= 0.99f ? fog(c, depth) : mix(B[y * BW + x], c, a);
+            }
+        }
+    }
+}
+
+/* ---- overlays ------------------------------------------------------------------------- */
+
+/* one "square" overlay pixel: a cell wide, half a cell tall (2 x 2 samples) */
+static void sput(int x, int y, uint32_t c)
+{
+    if (x < 0 || y < 0 || x * 2 + 1 >= BW || y * 2 + 1 >= BH)
+        return;
+    uint32_t *p = B + (size_t)(y * 2) * (size_t)BW + (size_t)(x * 2);
+    p[0] = p[1] = p[BW] = p[BW + 1] = c;
+}
+
+static void draw_crosshair(const Game *g)
+{
+    int cx = COLS / 2, cy = BH / 4;
+    int hx, hy, nx, ny;
+    float ix, iy, iz;
+    bool ok = game_trace_shot(g, g->px, g->py, g->pz + EYE_H, g->yaw, g->pitch, &hx, &hy, &nx, &ny, &ix, &iy, &iz);
+    uint32_t dot = ok ? 0xFFFFFFu : 0xFF5F5Fu;
+    uint32_t ca = g->p[0].on ? portal_rgb(0) : 0x444444u, cb = g->p[1].on ? portal_rgb(1) : 0x444444u;
+    sput(cx, cy, dot);
+    sput(cx - 1, cy, dot);
+    sput(cx + 1, cy, dot);
+    sput(cx, cy - 1, dot);
+    sput(cx, cy + 1, dot);
+    for (int k = -1; k <= 1; k++) {
+        sput(cx - 4, cy + k, ca);
+        sput(cx + 4, cy + k, cb);
+    }
+    sput(cx - 3, cy - 1, ca);
+    sput(cx - 3, cy + 1, ca);
+    sput(cx + 3, cy - 1, cb);
+    sput(cx + 3, cy + 1, cb);
+    if (g_view_steer != 0.0f) { /* mouse steering: arrows show which way and how fast */
+        int dir = g_view_steer > 0 ? 1 : -1, n = 1 + (int)(fabsf(g_view_steer) * 3.0f);
+        for (int i = 0; i < n && i < 4; i++) {
+            int ax = cx + dir * (7 + i * 2);
+            sput(ax, cy, 0xFFFFFFu);
+            sput(ax - dir, cy - 1, 0xC6C6C6u);
+            sput(ax - dir, cy + 1, 0xC6C6C6u);
+        }
+    }
+}
+
+/*
+ * The rift gun: a handful of boxes in front of the camera, ray traced per
+ * sample (all parts share one orientation, so in the gun's own space they
+ * are axis-aligned and a ray needs one slab test per part).
+ */
+typedef struct {
+    float f, r, u;    /* centre: forward, right, up */
+    float sr, su, sf; /* half sizes: right, up, forward */
+    uint32_t col;
+    int glow;         /* 0 plain, 1 glows in the rift colour, 2 pulsing core */
+} GunPart;
+static const GunPart GUN[] = {
+    { -0.130f, 0.000f, -0.012f, 0.062f, 0.060f, 0.075f, 0x4E4E4Eu, 0 }, /* rear housing */
+    { 0.020f, 0.000f, 0.000f, 0.050f, 0.046f, 0.085f, 0xE4E4E4u, 0 },   /* body */
+    { 0.150f, 0.000f, 0.000f, 0.034f, 0.032f, 0.050f, 0xD0D0D0u, 0 },   /* barrel */
+    { 0.020f, 0.000f, 0.049f, 0.007f, 0.004f, 0.070f, 0xFFFFFFu, 1 },   /* glowing strip along the top */
+    { -0.040f, 0.000f, -0.085f, 0.024f, 0.045f, 0.030f, 0x303030u, 0 }, /* grip */
+    { 0.212f, 0.000f, 0.000f, 0.046f, 0.044f, 0.014f, 0x3A3A3Au, 0 },   /* emitter ring */
+    { 0.232f, 0.000f, 0.000f, 0.024f, 0.024f, 0.010f, 0xFFFFFFu, 2 },   /* glowing core */
+    { 0.262f, 0.040f, 0.000f, 0.006f, 0.006f, 0.038f, 0xBCBCBCu, 0 },   /* prongs */
+    { 0.262f, -0.040f, 0.000f, 0.006f, 0.006f, 0.038f, 0xBCBCBCu, 0 },
+    { 0.262f, 0.000f, 0.040f, 0.006f, 0.006f, 0.038f, 0xBCBCBCu, 0 },
+    { -0.130f, 0.000f, 0.050f, 0.010f, 0.004f, 0.040f, 0xFFFFFFu, 1 }, /* light on the housing */
+};
+#define GUN_SCALE 1.25f
+#define NGUN ((int)(sizeof GUN / sizeof *GUN))
+
+typedef struct {
+    float base[3], ax[3][3]; /* gun origin and axes (right, up, forward) in view space */
+    uint32_t glow;
+    float pulse;
+    int x0, y0;
+} GunJob;
+
+static void gun_rows(int lo, int hi, void *arg)
+{
+    const GunJob *j = arg;
+    float o[3];
+    for (int a = 0; a < 3; a++)
+        o[a] = -(j->base[0] * j->ax[a][0] + j->base[1] * j->ax[a][1] + j->base[2] * j->ax[a][2]);
+    for (int y = j->y0 + lo; y < j->y0 + hi; y++)
+        for (int x = j->x0; x < BW; x++) {
+            float v[3] = { ((float)x + 0.5f - (float)BW * 0.5f) / FOCAL, -((float)y + 0.5f - (float)BH * 0.5f) / FOCAL, -1.0f };
+            float d[3];
+            for (int a = 0; a < 3; a++)
+                d[a] = v[0] * j->ax[a][0] + v[1] * j->ax[a][1] + v[2] * j->ax[a][2];
+            float best = 1e30f;
+            int bi = -1, bax = 0;
+            for (int i = 0; i < NGUN; i++) {
+                const GunPart *p = &GUN[i];
+                float c[3] = { p->r * GUN_SCALE, p->u * GUN_SCALE, p->f * GUN_SCALE };
+                float h[3] = { p->sr * GUN_SCALE, p->su * GUN_SCALE, p->sf * GUN_SCALE };
+                float tin = -1e30f, tout = 1e30f;
+                int axis = 0;
+                bool miss = false;
+                for (int a = 0; a < 3 && !miss; a++) {
+                    float rel = o[a] - c[a];
+                    if (fabsf(d[a]) < 1e-7f) {
+                        miss = fabsf(rel) > h[a];
+                        continue;
+                    }
+                    float t1 = (-h[a] - rel) / d[a], t2 = (h[a] - rel) / d[a];
+                    if (t1 > t2) {
+                        float tmp = t1;
+                        t1 = t2;
+                        t2 = tmp;
+                    }
+                    if (t1 > tin) {
+                        tin = t1;
+                        axis = a;
+                    }
+                    if (t2 < tout)
+                        tout = t2;
+                }
+                if (miss || tout <= tin || tin < 0.0f || tin >= best)
+                    continue;
+                best = tin;
+                bi = i;
+                bax = axis;
+            }
+            if (bi < 0)
+                continue;
+            const GunPart *p = &GUN[bi];
+            uint32_t c;
+            if (p->glow == 2)
+                c = mix(j->glow, 0xFFFFFFu, 0.25f + 0.35f * j->pulse);
+            else if (p->glow == 1)
+                c = j->glow;
+            else /* three flat shades: top, side, end faces */
+                c = shade(p->col, bax == 1 ? (d[1] < 0 ? 1.0f : 0.45f) : bax == 0 ? 0.78f : 0.60f);
+            B[y * BW + x] = c;
+        }
+}
+
+static void draw_gun(const Game *g, int anim)
+{
+    if (g->dead)
+        return;
+    float spd = hypotf(g->vx, g->vy);
+    float bob = g->ground ? sinf(g->walk * 3.0f) * 0.010f * fminf(spd / 3.0f, 1.0f) : 0.0f;
+    float rec = g->shot_life > 0 ? (float)g->shot_life / 14.0f * 0.08f : 0.0f;
+    float a = 0.36f, tilt = 0.13f; /* turned towards the crosshair and slightly up */
+    GunJob j;
+    float vh = (float)BH / (2.0f * FOCAL); /* half the vertical field of view (tan) */
+    /* far enough away that perspective does not blow up the near end */
+    j.base[2] = -1.10f + rec;
+    j.base[0] = 0.56f * PLANE * 1.10f;
+    j.base[1] = -vh * 0.74f * 1.10f + bob;
+    float ca = cosf(a), sa = sinf(a), ct = cosf(tilt), st = sinf(tilt);
+    /* forward: mostly into the screen, a little left and up */
+    float fwd[3] = { -sa * ct, st, -ca * ct };
+    float right[3] = { ca, 0.0f, -sa };
+    float up[3] = { right[1] * fwd[2] - right[2] * fwd[1], right[2] * fwd[0] - right[0] * fwd[2],
+                    right[0] * fwd[1] - right[1] * fwd[0] }; /* right x forward */
+    for (int k = 0; k < 3; k++) {
+        j.ax[0][k] = right[k];
+        j.ax[1][k] = up[k];
+        j.ax[2][k] = fwd[k];
+    }
+    j.glow = g->shot_life > 0 ? portal_rgb(g->shot_who) : (g->p[1].on && !g->p[0].on) ? portal_rgb(1) : portal_rgb(0);
+    j.pulse = (anim / 10) & 1 ? 1.0f : 0.0f;
+    j.x0 = BW / 2;
+    j.y0 = BH / 2;
+    pool_run(gun_rows, BH - j.y0, &j);
+}
+
+static uint32_t map_color(const Game *g, int x, int y)
+{
+    switch (g->t[y][x]) {
+    case T_WALL: return 0xA8A8A8u;
+    case T_METAL: return 0x4E4E4Eu;
+    case T_MESH: return 0x5F8787u;
+    case T_ACID: return 0x00AF00u;
+    case T_EXIT: return 0x5FFF87u;
+    case T_DOOR: return g->doors_open ? 0x303030u : 0xD75F00u;
+    case T_BUTTON: return game_button_down(g, x, y) ? 0x00D75Fu : 0xD70000u;
+    case T_PAD_N: case T_PAD_E: case T_PAD_S: case T_PAD_W: return 0xD7AF00u;
+    case T_COIN: return 0xFFD700u;
+    }
+    return 0x1C1C1Cu;
+}
+
+static void draw_minimap(const Game *g, int anim)
+{
+    int k = (g->lv.w * 2 <= COLS / 5 && g->lv.h * 2 <= BH / 8) ? 2 : 1;
+    if (!g_view_minimap || g->lv.w * k > COLS / 3 || g->lv.h * k > BH / 4)
+        return;
+    int x0 = COLS - g->lv.w * k - 2, y0 = 1;
+    for (int y = -1; y <= g->lv.h * k; y++)
+        for (int x = -1; x <= g->lv.w * k; x++)
+            sput(x0 + x, y0 + y, 0x080808u);
+#define MAPPX(mx, my, col)                               \
+    for (int a_ = 0; a_ < k; a_++)                       \
+        for (int b_ = 0; b_ < k; b_++)                   \
+            sput(x0 + (mx) * k + a_, y0 + (my) * k + b_, col)
+    for (int y = 0; y < g->lv.h; y++)
+        for (int x = 0; x < g->lv.w; x++)
+            MAPPX(x, y, map_color(g, x, y));
+    for (int p = 0; p < 2; p++)
+        if (g->p[p].on)
+            MAPPX(g->p[p].x, g->p[p].y, portal_rgb(p));
+    for (int i = 0; i < g->ncube; i++)
+        if (g->cube[i].alive)
+            MAPPX((int)g->cube[i].x, (int)g->cube[i].y, 0xD7AF87u);
+    int px = (int)floorf(g->px), py = (int)floorf(g->py);
+    int fx = (int)floorf(g->px + cosf(g->yaw) * 1.2f), fy = (int)floorf(g->py + sinf(g->yaw) * 1.2f);
+    if ((fx != px || fy != py) && fx >= 0 && fy >= 0 && fx < g->lv.w && fy < g->lv.h)
+        MAPPX(fx, fy, 0x87875Fu);
+    if (px >= 0 && py >= 0 && px < g->lv.w && py < g->lv.h)
+        MAPPX(px, py, (anim / 15) & 1 ? 0xFFFF5Fu : 0xFFFFFFu);
+#undef MAPPX
+}
+
+/* ---- samples -> terminal cells ----------------------------------------------------------
+ * A cell has 2 x 4 samples but can only show two colours in a 2 x 2 pattern.
+ * Pick the two colours that matter (the most frequent, and the one that
+ * differs most among the rest) and decide per quadrant which of them it
+ * shows.  A quadrant covers two samples above each other: when they differ,
+ * the upper one wins - unless the lower one is a one-sample line (a joint, a
+ * grate bar), which would otherwise blink in and out while it moves.
+ */
+static void encode_rows(int lo, int hi, void *unused)
+{
+    (void)unused;
+    bool blocks = !g_ascii;
+    for (int r = lo; r < hi; r++)
+        for (int x = 0; x < COLS; x++) {
+            const uint32_t *s0 = B + (size_t)(r * 4) * (size_t)BW + (size_t)(x * 2);
+            uint32_t k[8];
+            bool same = true;
+            for (int i = 0; i < 8; i++) {
+                k[i] = key_of(s0[(i >> 1) * BW + (i & 1)]); /* i = row * 2 + column */
+                if (k[i] != k[0])
+                    same = false;
+            }
+            if (same) {
+                scr_put(x, 1 + r, ' ', k[0], k[0], 0);
+                continue;
+            }
+            uint32_t dc[8];
+            int dn[8], nd = 0;
+            for (int i = 0; i < 8; i++) {
+                int j = 0;
+                while (j < nd && dc[j] != k[i])
+                    j++;
+                if (j == nd) {
+                    dc[nd] = k[i];
+                    dn[nd++] = 0;
+                }
+                dn[j]++;
+            }
+            int ia = 0;
+            for (int j = 1; j < nd; j++)
+                if (dn[j] > dn[ia])
+                    ia = j;
+            uint32_t A = dc[ia], Argb = rgb_of(A);
+            if (!blocks) {
+                scr_put(x, 1 + r, ' ', A, A, 0);
+                continue;
+            }
+            int ib = -1;
+            long bs = -1;
+            for (int j = 0; j < nd; j++) {
+                if (j == ia)
+                    continue;
+                long sc = (long)dn[j] * (2000 + cdist(Argb, rgb_of(dc[j])));
+                if (sc > bs) {
+                    bs = sc;
+                    ib = j;
+                }
+            }
+            uint32_t Bk = dc[ib], Brgb = rgb_of(Bk);
+            int mask = 0;
+            for (int q = 0; q < 4; q++) {
+                int col = q & 1, row = (q >> 1) * 2;
+                uint32_t up = k[row * 2 + col], dn2 = k[(row + 1) * 2 + col], pick = up;
+                if (up != dn2) {
+                    /* is the lower sample a one-sample line while the upper one is not? */
+                    const uint32_t *below = s0 + (row + 2) * BW + col, *above = s0 + (row - 1) * BW + col;
+                    bool lo_line = r * 4 + row + 2 >= BH || key_of(*below) != dn2;
+                    bool up_line = r * 4 + row - 1 >= 0 && key_of(*above) != up;
+                    if (lo_line && !up_line)
+                        pick = dn2;
+                }
+                bool is_b = pick == Bk;
+                if (!is_b && pick != A) {
+                    uint32_t prgb = rgb_of(pick);
+                    is_b = cdist(prgb, Brgb) < cdist(prgb, Argb);
+                }
+                if (is_b)
+                    mask |= 1 << q;
+            }
+            if (mask == 0)
+                scr_put(x, 1 + r, ' ', A, A, 0);
+            else if (mask == 15)
+                scr_put(x, 1 + r, ' ', Bk, Bk, 0);
+            else
+                scr_put(x, 1 + r, term_block_glyph(mask), Bk, A, 0);
+        }
+}
+
+/* ---- the frame --------------------------------------------------------------------------- */
+
+static bool canvas_init(void)
+{
+    COLS = scr_w;
+    ROWS = scr_h - 2;
+    if (ROWS < 2)
+        ROWS = 2;
+    if (ROWS * 4 > MAX_BH)
+        ROWS = MAX_BH / 4;
+    BW = COLS * 2;
+    BH = ROWS * 4;
+    if (BW * BH > BCAP) {
+        free(B);
+        free(DZ);
+        B = malloc((size_t)BW * (size_t)BH * sizeof *B);
+        DZ = malloc((size_t)BW * (size_t)BH * sizeof *DZ);
+        BCAP = B && DZ ? BW * BH : 0;
+    }
+    /* a sample is half a cell wide and a quarter of a cell tall: square */
+    FOCAL = (float)BW / (2.0f * PLANE);
+    return B && DZ;
+}
+
+static void add_figure(Frame *F, float x, float y, float z, float yaw, int kind, bool self)
+{
+    if (F->nbox >= MAX_BOX)
+        return;
+    F->box[F->nbox++] = (Box){ x, y, 0.17f, z, z + 0.84f, cosf(yaw), sinf(yaw), lm_at(x, y), kind, self };
+}
+
+void view_render(const Game *g, const GhostView *ghost, int anim)
+{
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    if (!g_plut_ok)
+        plut_init();
+    if (!canvas_init())
+        return;
+    /* While the view sweeps round quickly nobody can see fine shading, but
+     * every shade is an edge that crosses the whole screen: with g_view_motion
+     * the picture goes flat during fast turns and settles again afterwards. */
+    static float last_yaw;
+    static int last_anim, fast;
+    int dt = anim - last_anim;
+    float turn = fabsf(atan2f(sinf(g->yaw - last_yaw), cosf(g->yaw - last_yaw))) / (float)(dt > 0 && dt < 30 ? dt : 1);
+    last_yaw = g->yaw;
+    last_anim = anim;
+    if (dt <= 0 || dt >= 30 || (g->fx & FX_TELEPORT))
+        turn = 0.0f; /* a rift turned the view: not a sweep */
+    /* two fast frames in a row start it; the first slow one ends it, so the
+     * full picture is back the moment the view comes to rest */
+    fast = turn > 0.028f ? (fast < 2 ? fast + 1 : 2) : turn < 0.014f ? 0 : fast;
+    int detail = g_view_detail < 0 ? 0 : g_view_detail >= VIEW_LEVELS ? VIEW_LEVELS - 1 : g_view_detail;
+    if (g_view_motion && fast >= 2)
+        detail = VIEW_LEVELS - 1;
+    DT = DETAIL[detail];
+    uint32_t key = lm_key(g);
+    if (!g_lm_ok || key != g_lm_key) {
+        lm_build(g);
+        g_lm_key = key;
+        g_lm_ok = true;
+    }
+
+    Frame F;
+    memset(&F, 0, sizeof F);
+    F.g = g;
+    F.anim = anim;
+    F.dirx = cosf(g->yaw);
+    F.diry = sinf(g->yaw);
+    float bob = g->ground ? sinf(g->walk * 3.0f) * 0.025f : 0.0f;
+    F.eye = EYE_H + g->pz + bob;
+    F.linked = game_linked(g);
+    HZ = (float)BH * 0.5f + tanf(g->pitch) * FOCAL; /* y-shearing fakes looking up/down */
+    for (int y = 0; y < BH; y++) {
+        float k = (HZ - ((float)y + 0.5f)) / FOCAL;
+        RK[y] = fabsf(k) < 1e-5f ? (k < 0 ? -1e-5f : 1e-5f) : k;
+    }
+    for (int i = 0; i < g->ncube; i++) {
+        const Cube *c = &g->cube[i];
+        if (!c->alive || F.nbox >= MAX_BOX)
+            continue;
+        if (c->held) /* carried: shown smaller and below eye level so it does not wall off the view */
+            F.box[F.nbox++] = (Box){ c->x, c->y, CUBE_R * 0.60f, g->pz + 0.13f, g->pz + 0.13f + CUBE_R * 1.2f, cosf(g->yaw),
+                                     sinf(g->yaw), lm_at(g->px, g->py), BX_CRATE, false };
+        else
+            F.box[F.nbox++] = (Box){ c->x, c->y, CUBE_R, c->z, c->z + CUBE_R * 2.0f, 1.0f, 0.0f, lm_at(c->x, c->y),
+                                     BX_CRATE, false };
+    }
+    if (ghost && ghost->show)
+        add_figure(&F, ghost->x, ghost->y, ghost->z, ghost->yaw, BX_GHOST, false);
+    if (F.linked && !g->dead)
+        add_figure(&F, g->px, g->py, g->pz, g->yaw, BX_SELF, true);
+    for (int k = 0; k < 2; k++)
+        if (g->p[k].on && DT.glow) {
+            float cx, cy;
+            game_face_center(&g->p[k], &cx, &cy);
+            uint32_t pc = portal_rgb(k);
+            F.glow[k] = (Glow){ true, cx + (float)g->p[k].nx * 0.25f, cy + (float)g->p[k].ny * 0.25f, (float)g->p[k].nx,
+                                (float)g->p[k].ny, (int)((pc >> 16) & 255), (int)((pc >> 8) & 255), (int)(pc & 255) };
+            F.any_glow = true;
+        }
+
+    pool_run(cast_cols, BW, &F); /* ray casting, all cores */
+    draw_sprites(&F);
+    draw_gun(g, anim);
+    draw_crosshair(g);
+    draw_minimap(g, anim);
+    if (g->dead) { /* acid: everything turns red as you dissolve */
+        float k = 0.35f + 0.5f * (1.0f - (float)g->dead / 50.0f);
+        for (int i = 0; i < BW * BH; i++)
+            B[i] = mix(B[i], 0x5F0000u, k);
+    }
+    pool_run(encode_rows, ROWS, NULL); /* samples -> cells, split by row */
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    g_bench_ms += (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
+    g_bench_n++;
+}
+
+void view_size(int *w, int *h)
+{
+    *w = COLS * 2;
+    *h = ROWS * 2;
+}
+
+double view_bench_ms(int *frames)
+{
+    *frames = g_bench_n;
+    return g_bench_n ? g_bench_ms / g_bench_n : 0.0;
+}
