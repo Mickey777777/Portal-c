@@ -666,7 +666,7 @@ PlayResult play_level(const PlayOpts *o)
     const bool coop = o->mode == PM_COOP;
     int st = coop ? ST_COUNT : ST_PLAY;
     int countdown = 2 * TICK_HZ, go_flash = 0;
-    bool paused = false, help = false, replay_ended = false, done = false;
+    bool paused = false, help = false, replay_ended = false, done = false, focused = true;
     int psel = 0, speed = 1, toast_t = 0;
     look_settings(false);
     look_away();
@@ -799,6 +799,7 @@ PlayResult play_level(const PlayOpts *o)
         while (!done && ui_get_raw(&ev, 0)) {
             bool release = ev.type == EV_KEY && ev.act == 3;
             if (ev.type == EV_KEY && (ev.key == K_FOCUS_OUT || ev.key == K_FOCUS_IN)) {
+                focused = ev.key == K_FOCUS_IN;
                 keys_reset(&keys);
                 pend = 0;
                 look_away(); /* the window lost the focus or got it back */
@@ -806,6 +807,14 @@ PlayResult play_level(const PlayOpts *o)
             }
             if (ev.type == EV_MOUSE && (st != ST_PLAY || paused || help || ch.lost || o->mode == PM_REPLAY))
                 look_away(); /* the pointer is busy with something else than looking */
+            if (!focused) {
+                /* Only the window that has the keyboard can send a key press: a
+                 * "focus gained" report that went missing on the way must not
+                 * leave the game frozen and deaf. */
+                if (ev.type != EV_KEY || ev.gamepad || release)
+                    continue;
+                focused = true;
+            }
             /* Menus consume their own keys. Only play can start a held input;
              * releases may always clear one, including after a pause. */
             if (ev.type == EV_KEY && (release || (st == ST_PLAY && !paused && !help && !ch.lost && o->mode != PM_REPLAY)))
@@ -995,7 +1004,7 @@ PlayResult play_level(const PlayOpts *o)
         }
 
         /* ---------- simulation ---------- */
-        if (st != ST_PLAY || paused || help || ch.lost) {
+        if (st != ST_PLAY || paused || help || ch.lost || !focused) {
             keys_reset(&keys);
             pend = 0;
         }
@@ -1025,7 +1034,7 @@ PlayResult play_level(const PlayOpts *o)
                 }
                 continue;
             }
-            bool hands_off = help || paused || ch.lost; /* co-op: the chamber runs on, you stand still */
+            bool hands_off = help || paused || ch.lost || !focused; /* co-op: the chamber runs on, you stand still */
             if (st != ST_PLAY || (hands_off && !coop)) {
                 pend = 0;
                 continue;
