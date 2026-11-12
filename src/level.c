@@ -12,7 +12,8 @@
  *   ##########
  *
  * Map characters: see TILE_CHARS, plus S / T = start of the first / second
- * player and B = a cube.  A map with a T is a co-op chamber.
+ * player and B = a cube.  A map with a T is a co-op chamber.  H = a cell of a
+ * bridge over acid, W = a clamp plate (the squeezed window, see game.c).
  *
  * System calls: opendir, readdir, closedir, stat (+ open/read/write/fsync/
  *               rename through util.c)
@@ -30,7 +31,7 @@ static const char TILE_CHARS[T_COUNT] = {
     [T_EMPTY] = '.', [T_WALL] = '#',   [T_METAL] = 'X', [T_MESH] = ':',  [T_ACID] = '~',
     [T_EXIT] = 'E',  [T_BUTTON] = '_', [T_DOOR] = 'D',  [T_PAD_N] = '^', [T_PAD_E] = '>',
     [T_PAD_S] = 'v', [T_PAD_W] = '<',  [T_COIN] = '*', [T_BUTTON2] = 'c', [T_DOOR2] = 'C',
-    [T_BUTTON3] = 'y', [T_DOOR3] = 'Y',
+    [T_BUTTON3] = 'y', [T_DOOR3] = 'Y', [T_BRIDGE] = 'H', [T_CLAMP] = 'W',
 };
 static const char FACE_CHARS[4] = { 'E', 'S', 'W', 'N' };
 

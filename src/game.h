@@ -45,6 +45,8 @@ enum {
     T_DOOR2,   /* 'C'  cyan door                          */
     T_BUTTON3, /* 'y'  yellow button                      */
     T_DOOR3,   /* 'Y'  yellow door                        */
+    T_BRIDGE,  /* 'H'  bridge over acid: two halves that only meet while a window is squeezed */
+    T_CLAMP,   /* 'W'  clamp plate: whoever stands on it moves the bridges with their window  */
     T_COUNT
 };
 
@@ -90,6 +92,7 @@ typedef struct { /* the other player of a co-op game */
     float x, y, z, yaw;
     float walk, stride; /* for its walking animation: distance phase, and how much it is striding (0..1) */
     int deaths, shots;
+    float squeeze;      /* how far it has narrowed its window, 0..1 */
 } Peer;
 
 typedef struct { /* "look here": 0 = yours, 1 = your partner's */
@@ -136,6 +139,7 @@ enum {
     FX_PICK = 1 << 10,
     FX_DROP = 1 << 11,
     FX_PING = 1 << 12,
+    FX_BRIDGE = 1 << 13, /* the halves of the bridge met, or came apart again */
 };
 
 #define PING_LIFE 240
@@ -168,6 +172,12 @@ typedef struct {
     bool at_exit;
     Peer peer;
     Ping ping[2];
+
+    /* The squeezed window (co-op).  squeeze is written by the game loop: how
+     * much narrower this player's terminal window is than it has been, 0..1.
+     * It only acts through a clamp plate - see update_bridge in game.c. */
+    float squeeze;
+    float bridge;                  /* how far the halves of every bridge are out: 0 = apart, 1 = they meet */
 } Game;
 
 void  game_init(Game *g, const Level *lv);
@@ -189,5 +199,11 @@ bool  game_trace_shot(const Game *g, float ox, float oy, float oz, float yaw, fl
 void  game_held_pos(const Game *g, float *x, float *y);
 void  game_finish(Game *g, uint32_t ticks);   /* co-op: the partner reports the chamber cleared */
 bool  game_take_coin(Game *g, int x, int y);  /* co-op: the partner picked this coin up */
+int   game_on_clamp(const Game *g);           /* who stands on a clamp plate: 1 = you, 2 = your partner (bits) */
+float game_clamp_squeeze(const Game *g, int x, int y); /* squeeze of whoever stands on that clamp plate, -1 = nobody */
+/* a point of a bridge cell: >= 0 on a half, that far behind its tip; < 0 over
+ * the gap.  *west_east (may be NULL): which way the span runs. */
+float game_bridge_depth(const Game *g, float x, float y, bool *west_east);
+bool  game_bridge_deck(const Game *g, float x, float y);  /* is there deck under this point of a bridge cell? */
 
 #endif
