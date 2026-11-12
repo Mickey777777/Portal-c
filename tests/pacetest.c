@@ -18,6 +18,7 @@ static int failures;
 #define FULL 1000000 /* bytes a second that turning at full detail and 60 fps needs here */
 #define FAST 5000000 /* a link that carries that easily */
 #define SLOW 300000  /* ... and one that carries the 20 fps level only */
+#define STALL 26000  /* what came through in a second in which the network stalled */
 
 static uint64_t g_now = 1000000; /* the pretend clock, ms */
 
@@ -102,12 +103,49 @@ static void test_climbs_step_by_step(void)
     CHECK(p.level == 0, "level %d two minutes after the link became fast", p.level);
 }
 
+/* Once the link is fast again a higher level is tried soon. */
+static void test_tries_again_soon(void)
+{
+    Pace p = { 0 };
+    for (int s = 0; s < 5; s++)
+        turn(&p, SLOW);
+    int was = p.level, first = -1;
+    for (int s = 1; s <= 120 && first < 0; s++) {
+        turn(&p, FAST);
+        if (p.level < was)
+            first = s;
+    }
+    CHECK(first >= 0 && first <= 11, "first step up %d seconds after the link became fast", first);
+}
+
+/* The network stalls for two seconds on a link that is fine otherwise. */
+static void test_short_stall(void)
+{
+    Pace p = { 0 };
+    for (int s = 0; s < 60; s++)
+        turn(&p, FAST);
+    turn(&p, STALL);
+    turn(&p, STALL);
+    int smooth = -1, full = -1;
+    for (int s = 1; s <= 600; s++) {
+        turn(&p, FAST);
+        if (smooth < 0 && target_of(&p) == 60)
+            smooth = s;
+        if (full < 0 && p.level == 0)
+            full = s;
+    }
+    CHECK(smooth >= 0 && smooth <= 20, "60 fps again %d seconds after a two-second stall", smooth);
+    CHECK(full >= 0 && full <= 35, "full detail again %d seconds after a two-second stall", full);
+}
+
 int main(void)
 {
     test_fast_link();
     test_slow_link_settles();
     test_slow_link_rarely_probes();
     test_climbs_step_by_step();
+    test_tries_again_soon();
+    test_short_stall();
     printf("picture level: %s (%d failures)\n", failures ? "FAILED" : "ALL PASSED", failures);
     return failures ? 1 : 0;
 }

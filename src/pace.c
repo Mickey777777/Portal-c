@@ -10,6 +10,8 @@
 
 #include <string.h>
 
+#define HELD_MS 10000 /* how long the link's speed measured at a limit keeps a higher level from being tried */
+
 const PaceLoad PACE_LOAD[PACE_LEVELS] = {
     { 1, 0, false, 1.00f }, { 1, 0, true, 0.76f }, { 1, 2, false, 0.72f },
     { 2, 0, true, 0.38f },  { 2, 2, false, 0.34f }, { 3, 2, false, 0.24f },
@@ -62,11 +64,13 @@ int pace_second(Pace *p, const PaceSecond *s, bool adapt)
         return link;
     }
     /* Running smoothly.  One step back up when it is not barred and - as long as
-     * the link's capacity is known from a recent limit - should fit into it. */
+     * the link's capacity is known from a recent limit - should fit into it.
+     * That figure is not trusted for long: a stall of the network looks like a
+     * slow link while it lasts, and is over seconds later. */
     int to = p->level - 1;
     if (p->good_secs < 4 || now < p->ban_until[to])
         return link;
-    if (p->held > 0.0f && now - p->held_at < 45000 && p->peak * PACE_LOAD[to].cost / PACE_LOAD[p->level].cost > p->held * 0.92f)
+    if (p->held > 0.0f && now - p->held_at < HELD_MS && p->peak * PACE_LOAD[to].cost / PACE_LOAD[p->level].cost > p->held * 0.92f)
         return link;
     p->peak *= PACE_LOAD[to].cost / PACE_LOAD[p->level].cost;
     p->level = to;
