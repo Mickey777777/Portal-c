@@ -156,10 +156,12 @@ static void adapt_picture(int fps, int bytes, uint64_t now, bool adapt)
     }
     FILE *lg = perf_log();
     if (lg) {
-        fprintf(lg, "%d/%d  %d  %d  %d  %d  %s%d  %s key-up=%s clicks L%d M%d R%d ctrl%d\n", fps, target, bytes,
-                limited ? got : est, term_link_rtt(), term_flow_window(), g_qauto ? "L" : "fixed Q",
+        /* input: Esc keys, escape codes that came in pieces, pieces dropped, focus lost/gained */
+        fprintf(lg, "%d/%d  %d  %d  %d  %d  %s%d  %s key-up=%s clicks L%d M%d R%d ctrl%d  esc%d split%d drop%d focus%d/%d\n",
+                fps, target, bytes, limited ? got : est, term_link_rtt(), term_flow_window(), g_qauto ? "L" : "fixed Q",
                 g_qauto ? g_load : g_view_detail + 1, term_caps(), g_kitty_ok ? "yes" : "no", g_clicks[0], g_clicks[1],
-                g_clicks[2], g_clicks[3]);
+                g_clicks[2], g_clicks[3], g_input_stat[IS_ESC], g_input_stat[IS_SPLIT], g_input_stat[IS_DROP],
+                g_input_stat[IS_FOCUS_OUT], g_input_stat[IS_FOCUS_IN]);
         fflush(lg);
     }
     if (!adapt)

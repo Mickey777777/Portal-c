@@ -12,6 +12,7 @@
 #include "term.h"
 
 #include <errno.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -59,6 +60,7 @@ static volatile sig_atomic_t g_rep_glyph; /* multi-byte characters (block glyphs
 static const char SEQ_REP_BLANK[] = "\x1b[1;1H \x1b[3b\x1b[6n";
 static const char SEQ_REP_GLYPH[] = "\x1b[2;1H\xe2\x96\x88\x1b[3b\x1b[6n\r\x1b[2K"; /* ... and wipe the blocks again */
 static volatile sig_atomic_t g_sync; /* synchronized output (mode 2026): 0 not known, 1 yes, -1 no */
+static pthread_mutex_t g_out_mu = PTHREAD_MUTEX_INITIALIZER; /* held while a frame is written: nothing may land inside it */
 
 void term_mode_report(int mode, int value) /* answer to "is mode N known?" (input thread) */
 {
@@ -896,8 +898,26 @@ void scr_flush(void)
             g_first_ms = g_sent_ms;
         __atomic_fetch_add(&g_inflight, 1, __ATOMIC_SEQ_CST);
         __atomic_store_n(&g_ring_head, (head + 1) & (RING - 1), __ATOMIC_SEQ_CST);
+        pthread_mutex_lock(&g_out_mu);
         write_all(STDOUT_FILENO, g_out, g_outlen); /* everything is noted before the answer can arrive */
+        pthread_mutex_unlock(&g_out_mu);
     }
+}
+
+/* Called by the input thread when all it holds is one ESC byte: the Esc key,
+ * or the start of an escape code whose rest is still under way.  The bytes of
+ * a terminal arrive in the order it sent them, so make it send something now
+ * (its device attributes, which every terminal answers): if that answer comes
+ * right behind the ESC, nothing belonged to it and it was the key.  While a
+ * frame is being written there is no need - the status report that ends every
+ * frame is answered behind the ESC just the same. */
+void term_ask_after_esc(void)
+{
+    if (!g_raw || pthread_mutex_trylock(&g_out_mu) != 0)
+        return;
+    ssize_t r = write(STDOUT_FILENO, "\x1b[c", 3);
+    (void)r;
+    pthread_mutex_unlock(&g_out_mu);
 }
 
 /* Kitty keyboard protocol: flags 1|2|8 = disambiguate + press/repeat/release

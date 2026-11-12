@@ -44,6 +44,7 @@ int      term_rgb256(uint32_t rgb);  /* nearest xterm-256 palette index */
 void     term_cursor_report(int row, int col); /* answer to a cursor position request (input thread) */
 void     term_mode_report(int mode, int value); /* answer to a mode request (input thread)           */
 const char *term_caps(void);       /* what the terminal turned out to support        */
+void     term_ask_after_esc(void); /* a lone ESC arrived: have the terminal say something (input thread) */
 uint32_t term_pal_rgb(int idx);         /* xterm-256 palette entry -> 0xRRGGBB            */
 int      term_block_mask(uint32_t ch);  /* 2x2 coverage of a block glyph (1 TL, 2 TR, 4 BL, 8 BR), -1 = none */
 uint32_t term_block_glyph(int mask);    /* block glyph with that coverage                 */

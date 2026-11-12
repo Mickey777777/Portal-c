@@ -49,5 +49,10 @@ void        input_flush(void);
 const char *input_joystick(void); /* name of connected pad or NULL */
 extern volatile bool g_kitty_ok;   /* key releases are reported */
 extern volatile int g_clicks[4];   /* mouse presses received: left, middle, right, Ctrl+left */
+/* For the performance log: Esc key presses; escape codes that arrived in pieces
+ * and were put together; pieces dropped because the rest never came; focus
+ * lost / gained reports. */
+enum { IS_ESC, IS_SPLIT, IS_DROP, IS_FOCUS_OUT, IS_FOCUS_IN, IS_N };
+extern volatile int g_input_stat[IS_N];
 
 #endif

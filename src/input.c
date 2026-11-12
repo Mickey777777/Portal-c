@@ -45,6 +45,29 @@ static char js_name[64];
 static volatile bool js_on;
 volatile bool g_kitty_ok; /* terminal answered the kitty protocol query */
 volatile int g_clicks[4]; /* mouse presses received: left, middle, right, Ctrl+left */
+volatile int g_input_stat[IS_N];
+
+/* An escape code is sent in one go, but the network may deliver it in pieces
+ * that lie far apart: a lost packet comes again after 200 ms or more, and some
+ * SSH clients (OpenSSH for Windows) pass a terminal's bytes on in several
+ * writes.  So time says little about where a code ends:
+ *   - "ESC [ ..." without its last byte is a code whose rest is under way.  It
+ *     is kept until the rest arrives.  Its pieces are never key presses -
+ *     that turned every late mouse report into the Esc key (the pause menu)
+ *     followed by "[", "<", digits and "M".
+ *   - a lone ESC is the Esc key if nothing belongs to it.  The next byte
+ *     decides, and term_ask_after_esc() makes sure there is one soon.
+ * The times below only end the wait when a terminal stays silent. */
+enum { ESC_ALONE_MS = 500, CODE_STALE_MS = 1500 };
+
+/* Input that is being taken apart (input thread only). */
+typedef struct {
+    unsigned char b[1024];
+    size_t n;
+    uint64_t last_rx; /* when its newest byte arrived */
+    bool waited;      /* what is pending has been waiting for more bytes */
+} Stream;
+static Stream g_wire;
 
 static void push(const Event *e)
 {
@@ -232,8 +255,11 @@ static size_t parse_csi(const unsigned char *b, size_t n, bool *more)
     int key = cursor_key(fin);
     switch (fin) {
     case 'Z': key = K_BTAB; break;
-    case 'I': key = K_FOCUS_IN; break;
-    case 'O': key = K_FOCUS_OUT; break;
+    case 'I':
+    case 'O': /* keys let go while another window had the keyboard were not reported */
+        key = fin == 'I' ? K_FOCUS_IN : K_FOCUS_OUT;
+        g_input_stat[fin == 'I' ? IS_FOCUS_IN : IS_FOCUS_OUT]++;
+        break;
     case 'n': /* status report answer: the terminal has shown a frame */
         if (num == 0)
             term_frame_ack();
@@ -275,48 +301,44 @@ static size_t parse_csi(const unsigned char *b, size_t n, bool *more)
     return used;
 }
 
-static void parse(unsigned char *b, size_t *n, bool final)
+/* idle: how long ago the last byte arrived (0 right after a read). */
+static void parse(Stream *s, uint64_t idle)
 {
+    unsigned char *b = s->b;
     size_t i = 0;
-    while (i < *n) {
+    while (i < s->n) {
         unsigned char c = b[i];
-        size_t rem = *n - i;
+        size_t rem = s->n - i;
         if (c == 0x1b) {
-            if (rem == 1) {
-                if (!final)
-                    break;
-                push_key(K_ESC);
-                i++;
-                continue;
-            }
-            if (b[i + 1] == '[') {
+            if (rem == 1 && idle < ESC_ALONE_MS)
+                break; /* the next byte says whether this is the key */
+            if (rem > 1 && (b[i + 1] == '[' || b[i + 1] == 'O')) {
                 bool more = false;
-                size_t used = parse_csi(b + i, rem, &more);
+                size_t used = 3;
+                if (b[i + 1] == '[') {
+                    used = parse_csi(b + i, rem, &more);
+                } else if (rem < 3) {
+                    more = true;
+                } else {
+                    int key = cursor_key(b[i + 2]);
+                    if (key)
+                        push_key(key);
+                }
                 if (more) {
-                    if (!final)
-                        break;
-                    push_key(K_ESC);
-                    i++;
+                    if (idle < CODE_STALE_MS)
+                        break; /* the rest is under way */
+                    g_input_stat[IS_DROP]++;
+                    i = s->n; /* it never came: forget the piece */
                     continue;
                 }
+                if (i == 0 && s->waited)
+                    g_input_stat[IS_SPLIT]++;
+                s->waited = false;
                 i += used;
                 continue;
             }
-            if (b[i + 1] == 'O') {
-                if (rem < 3) {
-                    if (!final)
-                        break;
-                    push_key(K_ESC);
-                    i++;
-                    continue;
-                }
-                int key = cursor_key(b[i + 2]);
-                if (key)
-                    push_key(key);
-                i += 3;
-                continue;
-            }
-            push_key(K_ESC);
+            push_key(K_ESC); /* nothing belongs to this ESC: the key */
+            g_input_stat[IS_ESC]++;
             i++;
             continue;
         }
@@ -337,8 +359,8 @@ static void parse(unsigned char *b, size_t *n, bool final)
         }
         size_t len = (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 1;
         if (len > rem) {
-            if (final)
-                i = *n;
+            if (idle >= CODE_STALE_MS)
+                i = s->n;
             break;
         }
         uint32_t cp = len == 2 ? (c & 0x1Fu) : len == 3 ? (c & 0x0Fu) : (c & 0x07u);
@@ -347,8 +369,10 @@ static void parse(unsigned char *b, size_t *n, bool final)
         push_key(len == 1 ? '?' : (int)cp);
         i += len;
     }
-    memmove(b, b + i, *n - i);
-    *n -= i;
+    memmove(b, b + i, s->n - i);
+    s->n -= i;
+    if (!s->n)
+        s->waited = false;
 }
 
 /* ---- Linux joystick API (/dev/input/jsN) ------------------------------ */
@@ -444,8 +468,8 @@ static void js_tick(void)
 static void *input_thread(void *arg)
 {
     (void)arg;
-    unsigned char buf[1024];
-    size_t have = 0;
+    Stream *in = &g_wire;
+    bool asked = false; /* the terminal was asked to say something after the pending ESC */
     for (;;) {
         struct pollfd pfd[3];
         int n = 0, jsi = -1;
@@ -455,7 +479,7 @@ static void *input_thread(void *arg)
             jsi = n;
             pfd[n++] = (struct pollfd){ .fd = js_fd, .events = POLLIN };
         }
-        int timeout = have ? 30 : 500;
+        int timeout = in->n ? 30 : 500;
         int r = poll(pfd, (nfds_t)n, timeout);
         if (r < 0) {
             if (errno == EINTR)
@@ -464,19 +488,29 @@ static void *input_thread(void *arg)
         }
         if (pfd[1].revents)
             break;
-        if (r == 0 && have)
-            parse(buf, &have, true); /* lone ESC: no follow-up bytes arrived */
+        if (r == 0 && in->n) { /* no follow-up bytes yet */
+            in->waited = true;
+            parse(in, mono_ms() - in->last_rx);
+        }
         if (pfd[0].revents & POLLIN) {
-            if (have == sizeof buf)
-                parse(buf, &have, true);
-            ssize_t k = read(STDIN_FILENO, buf + have, sizeof buf - have);
+            if (in->n == sizeof in->b)
+                parse(in, CODE_STALE_MS); /* a "code" that fills the buffer is none */
+            ssize_t k = read(STDIN_FILENO, in->b + in->n, sizeof in->b - in->n);
             if (k > 0) {
-                have += (size_t)k;
-                parse(buf, &have, false);
+                in->n += (size_t)k;
+                in->last_rx = mono_ms();
+                parse(in, 0);
             }
         } else if (pfd[0].revents & (POLLHUP | POLLERR)) {
             push_key(3); /* terminal went away: behave like Ctrl-C */
             break;
+        }
+        if (in->n == 1 && in->b[0] == 0x1b) {
+            if (!asked)
+                term_ask_after_esc();
+            asked = true;
+        } else {
+            asked = false;
         }
         if (jsi >= 0 && (pfd[jsi].revents & (POLLIN | POLLERR | POLLHUP)))
             js_read();
