@@ -18,7 +18,7 @@ KEY_TEST  := $(OBJDIR)/keystest
 TEST_OBJS := $(OBJDIR)/simtest.o $(OBJDIR)/game.o $(OBJDIR)/level.o $(OBJDIR)/util.o \
              $(OBJDIR)/replay.o $(OBJDIR)/records.o $(OBJDIR)/coop.o $(OBJDIR)/look.o
 
-.PHONY: all clean run test term-e2e e2e lines FORCE
+.PHONY: all clean run test input-e2e term-e2e e2e lines FORCE
 
 all: $(TARGET)
 	@echo "built $(TARGET)"
@@ -52,6 +52,10 @@ $(KEY_TEST): $(OBJDIR)/keystest.o $(OBJDIR)/keys.o
 test: $(TEST_BIN) $(KEY_TEST)
 	./$(TEST_BIN) levels
 	./$(KEY_TEST)
+
+# actual legacy, kitty and win32-input-mode key bytes through a pseudo terminal (needs python3)
+input-e2e: $(TARGET)
+	python3 tests/input_e2e.py ./$(TARGET)
 
 # the same picture on terminals that repeat characters differently (needs python3)
 term-e2e: $(TARGET)
