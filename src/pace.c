@@ -1,0 +1,75 @@
+/*
+ * pace.c - which picture the link can carry (see pace.h).
+ *
+ * Going down is decided by what happened: frames were held back, and the
+ * round-trip fit says it was the link's speed (not its delay).  How far down,
+ * and when to come back up, is decided by figures: what the link delivered
+ * while it was the limit, against what a level needs.
+ */
+#include "pace.h"
+
+#include <string.h>
+
+const PaceLoad PACE_LOAD[PACE_LEVELS] = {
+    { 1, 0, false, 1.00f }, { 1, 0, true, 0.76f }, { 1, 2, false, 0.72f },
+    { 2, 0, true, 0.38f },  { 2, 2, false, 0.34f }, { 3, 2, false, 0.24f },
+};
+
+int pace_second(Pace *p, const PaceSecond *s, bool adapt)
+{
+    int fps = s->fps, bytes = s->bytes, target = s->target;
+    uint64_t now = s->now;
+    int est = s->capacity, got = s->delivery;
+    if (got <= 0 && est > 0 && s->window <= 1)
+        got = est; /* so slow that only one frame at a time is under way: no backlog to measure, the fit has to do */
+    /* Short of frames because the link is too slow for this level?  Then it
+     * delivered less than the level wanted.  After a stall (a lost packet) the
+     * backlog comes through much faster than that: not the link's speed. */
+    bool limited = est > 0 && got > 0 && fps > 0 && fps < target - 3 &&
+                   (float)got < (float)bytes * (float)target / (float)fps * 1.15f;
+    if (limited) {
+        p->held = p->held > 0.0f && now - p->held_at < 3000 ? 0.5f * p->held + 0.5f * (float)got : (float)got;
+        p->held_at = now;
+    }
+    int link = limited ? got : est;
+    if (!adapt)
+        return link;
+    p->peak = (float)bytes > p->peak * 0.95f ? (float)bytes : p->peak * 0.95f;
+    if (limited) {
+        p->good_secs = 0;
+        if (p->level >= PACE_LEVELS - 1)
+            return link;
+        /* this level got fps/target of its frames through: go to one that needs no more than that */
+        float fits = PACE_LOAD[p->level].cost * (float)fps / (float)target * 0.97f;
+        int to = p->level + 1;
+        while (to < PACE_LEVELS - 1 && PACE_LOAD[to].cost > fits)
+            to++;
+        /* every failure doubles the time before this level is tried again */
+        p->ban_for[p->level] = p->ban_for[p->level] ? (p->ban_for[p->level] < 240000 ? p->ban_for[p->level] * 2 : 480000) : 30000;
+        p->ban_until[p->level] = now + p->ban_for[p->level];
+        p->peak *= PACE_LOAD[to].cost / PACE_LOAD[p->level].cost;
+        p->level = to;
+        return link;
+    }
+    if (fps < target - 2) { /* short of frames, but not because of the link's speed (a stall, a far link warming up) */
+        p->good_secs = 0;
+        return link;
+    }
+    p->good_secs++;
+    if (p->level == 0) {
+        if (p->good_secs > 90)
+            memset(p->ban_for, 0, sizeof p->ban_for); /* a long time without trouble: forget old failures */
+        return link;
+    }
+    /* Running smoothly.  One step back up when it is not barred and - as long as
+     * the link's capacity is known from a recent limit - should fit into it. */
+    int to = p->level - 1;
+    if (p->good_secs < 4 || now < p->ban_until[to])
+        return link;
+    if (p->held > 0.0f && now - p->held_at < 45000 && p->peak * PACE_LOAD[to].cost / PACE_LOAD[p->level].cost > p->held * 0.92f)
+        return link;
+    p->peak *= PACE_LOAD[to].cost / PACE_LOAD[p->level].cost;
+    p->level = to;
+    p->good_secs = 0;
+    return link;
+}

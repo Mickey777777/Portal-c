@@ -26,6 +26,7 @@
 #include "level.h"
 #include "keys.h"
 #include "look.h"
+#include "pace.h"
 #include "records.h"
 #include "ui.h"
 #include "view.h"
@@ -57,27 +58,7 @@ static bool g_qauto = true; /* adapt detail and frame rate to the link          
 static int g_div = 1;       /* a frame every g_div ticks: 1 = 60 fps, 2 = 30 fps */
 static Look g_look = { .mode = LOOK_MOVE, .sens = LOOK_SENS_DEF }; /* mouse look (look.c) */
 
-/*
- * What to give up when the terminal cannot display 60 full frames a second,
- * from "nothing" to "a lot".  Every frame is always sent complete and exact -
- * nothing is ever left over from an earlier frame.  Detail hardly changes how
- * a still picture looks but a moving one needs fewer bytes; the frame rate
- * goes last, and then to an even 30 rather than to whatever happens to fit.
- */
-typedef struct {
-    int div, detail;
-    bool motion; /* flat shading only while the view turns fast */
-    float cost;  /* measured bytes per second relative to level 0, turning at full speed */
-} Load;
-static const Load LOAD[] = {
-    { 1, 0, false, 1.00f }, { 1, 0, true, 0.76f }, { 1, 2, false, 0.72f },
-    { 2, 0, true, 0.38f },  { 2, 2, false, 0.34f }, { 3, 2, false, 0.24f },
-};
-#define NLOAD ((int)(sizeof LOAD / sizeof *LOAD))
-static int g_load;         /* current level; kept from one chamber to the next */
-static uint64_t g_ban_until[NLOAD], g_ban_for[NLOAD]; /* levels that just proved too much are left alone for a while */
-static float g_peak;       /* most bytes per second this level needed lately */
-static int g_good_secs;
+static Pace g_pace; /* the picture level and how it got there; kept from one chamber to the next */
 
 static void set_load(int level) /* -1: leave the fixed settings of PORTAL_C_QUALITY alone */
 {
@@ -87,11 +68,11 @@ static void set_load(int level) /* -1: leave the fixed settings of PORTAL_C_QUAL
         g_view_still = false;
         return;
     }
-    g_load = level;
+    g_pace.level = level;
     g_view_still = level > 0; /* a link that is the limit: the view and the caster stop bobbing as you walk */
-    g_div = LOAD[level].div;
-    g_view_detail = LOAD[level].detail;
-    g_view_motion = LOAD[level].motion;
+    g_div = PACE_LOAD[level].div;
+    g_view_detail = PACE_LOAD[level].detail;
+    g_view_motion = PACE_LOAD[level].motion;
     g_view_hd = false;
 }
 
@@ -131,79 +112,25 @@ static FILE *perf_log(void)
     return lg;
 }
 
-/*
- * Once a second while playing.  Going down is decided by what happened: frames
- * were held back, and the round-trip fit says it was the link's speed (not its
- * delay).  How far down, and when to come back up, is decided by figures: what
- * the link delivered while it was the limit, against what a level needs.
- */
+/* Once a second while playing: log the second and let pace.c pick the picture for the next. */
 static void adapt_picture(int fps, int bytes, uint64_t now, bool adapt)
 {
-    static float held;                /* bytes per second the link delivered when it last was the limit */
-    static uint64_t held_at;
-    int target = TICK_HZ / g_div;
-    int est = term_link_capacity(); /* from the round-trip fit; 0 = the link's speed is not what limits us */
-    int got = term_link_delivery(); /* measured over the backlogged part of this second */
-    if (got <= 0 && est > 0 && term_flow_window() <= 1)
-        got = est; /* so slow that only one frame at a time is under way: no backlog to measure, the fit has to do */
-    /* Short of frames because the link is too slow for this level?  Then it
-     * delivered less than the level wanted.  After a stall (a lost packet) the
-     * backlog comes through much faster than that: not the link's speed. */
-    bool limited = est > 0 && got > 0 && fps > 0 && fps < target - 3 &&
-                   (float)got < (float)bytes * (float)target / (float)fps * 1.15f;
-    if (limited) {
-        held = held > 0.0f && now - held_at < 3000 ? 0.5f * held + 0.5f * (float)got : (float)got;
-        held_at = now;
-    }
+    int target = TICK_HZ / g_div, level = g_pace.level;
+    PaceSecond sec = { .fps = fps, .target = target, .bytes = bytes, .capacity = term_link_capacity(),
+                       .delivery = term_link_delivery(), .window = term_flow_window(), .now = now };
+    int link = pace_second(&g_pace, &sec, adapt);
     FILE *lg = perf_log();
     if (lg) {
         /* input: Esc keys, escape codes that came in pieces, pieces dropped, focus lost/gained */
         fprintf(lg, "%d/%d  %d  %d  %d  %d  %s%d  %s key-up=%s clicks L%d M%d R%d ctrl%d  esc%d split%d drop%d focus%d/%d\n",
-                fps, target, bytes, limited ? got : est, term_link_rtt(), term_flow_window(), g_qauto ? "L" : "fixed Q",
-                g_qauto ? g_load : g_view_detail + 1, term_caps(), g_kitty_ok ? "yes" : g_win32_ok ? "win32" : "no", g_clicks[0], g_clicks[1],
+                fps, target, bytes, link, term_link_rtt(), term_flow_window(), g_qauto ? "L" : "fixed Q",
+                g_qauto ? level : g_view_detail + 1, term_caps(), g_kitty_ok ? "yes" : g_win32_ok ? "win32" : "no", g_clicks[0], g_clicks[1],
                 g_clicks[2], g_clicks[3], g_input_stat[IS_ESC], g_input_stat[IS_SPLIT], g_input_stat[IS_DROP],
                 g_input_stat[IS_FOCUS_OUT], g_input_stat[IS_FOCUS_IN]);
         fflush(lg);
     }
-    if (!adapt)
-        return;
-    g_peak = (float)bytes > g_peak * 0.95f ? (float)bytes : g_peak * 0.95f;
-    if (limited) {
-        g_good_secs = 0;
-        if (g_load >= NLOAD - 1)
-            return;
-        /* this level got fps/target of its frames through: go to one that needs no more than that */
-        float fits = LOAD[g_load].cost * (float)fps / (float)target * 0.97f;
-        int to = g_load + 1;
-        while (to < NLOAD - 1 && LOAD[to].cost > fits)
-            to++;
-        /* every failure doubles the time before this level is tried again */
-        g_ban_for[g_load] = g_ban_for[g_load] ? (g_ban_for[g_load] < 240000 ? g_ban_for[g_load] * 2 : 480000) : 30000;
-        g_ban_until[g_load] = now + g_ban_for[g_load];
-        g_peak *= LOAD[to].cost / LOAD[g_load].cost;
-        set_load(to);
-        return;
-    }
-    if (fps < target - 2) { /* short of frames, but not because of the link's speed (a stall, a far link warming up) */
-        g_good_secs = 0;
-        return;
-    }
-    g_good_secs++;
-    if (g_load == 0) {
-        if (g_good_secs > 90)
-            memset(g_ban_for, 0, sizeof g_ban_for); /* a long time without trouble: forget old failures */
-        return;
-    }
-    /* Running smoothly.  One step back up when it is not barred and - as long as
-     * the link's capacity is known from a recent limit - should fit into it. */
-    int to = g_load - 1;
-    if (g_good_secs < 4 || now < g_ban_until[to])
-        return;
-    if (held > 0.0f && now - held_at < 45000 && g_peak * LOAD[to].cost / LOAD[g_load].cost > held * 0.92f)
-        return;
-    g_peak *= LOAD[to].cost / LOAD[g_load].cost;
-    set_load(to);
-    g_good_secs = 0;
+    if (g_pace.level != level)
+        set_load(g_pace.level);
 }
 
 /* ---- HUD and text overlays ------------------------------------------------------ */
@@ -680,8 +607,8 @@ PlayResult play_level(const PlayOpts *o)
         g_qauto = false;
     }
     const char *lenv = getenv("PORTAL_C_LEVEL"); /* testing: stay on one automatic level */
-    bool pinned = lenv && g_qauto && atoi(lenv) >= 0 && atoi(lenv) < NLOAD;
-    set_load(pinned ? atoi(lenv) : g_qauto ? g_load : -1);
+    bool pinned = lenv && g_qauto && atoi(lenv) >= 0 && atoi(lenv) < PACE_LEVELS;
+    set_load(pinned ? atoi(lenv) : g_qauto ? g_pace.level : -1);
     uint32_t anim = 0;
     char toast[96] = "";
     uint16_t pend = 0;
