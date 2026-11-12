@@ -42,8 +42,11 @@ static size_t g_outlen, g_outcap;
 static const char SEQ_ENTER[] = "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[>3p";
 /* click + any-motion tracking, SGR extended coordinates */
 static const char SEQ_MOUSE_ON[] = "\x1b[?1000h\x1b[?1003h\x1b[?1006h\x1b[?1004h"; /* + focus events */
+/* ... and key reports off (see term_key_reports): left on, they would turn every
+ * key typed at the shell into an escape code */
 static const char SEQ_LEAVE[] =
-    "\x1b[>1p\x1b[<u\x1b[<u\x1b[?1004l\x1b[?1000l\x1b[?1003l\x1b[?1006l\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l";
+    "\x1b[>1p\x1b[<u\x1b[<u\x1b[?9001l\x1b[?1004l\x1b[?1000l\x1b[?1003l\x1b[?1006l\x1b[0m\x1b[?7h\x1b[?25h"
+    "\x1b[?1049l";
 
 /* Does the terminal know REP (CSI n b, "repeat the last character")?  It
  * turns a run of equal cells into a handful of bytes, but a terminal that
@@ -61,6 +64,18 @@ static const char SEQ_REP_BLANK[] = "\x1b[1;1H \x1b[3b\x1b[6n";
 static const char SEQ_REP_GLYPH[] = "\x1b[2;1H\xe2\x96\x88\x1b[3b\x1b[6n\r\x1b[2K"; /* ... and wipe the blocks again */
 static volatile sig_atomic_t g_sync; /* synchronized output (mode 2026): 0 not known, 1 yes, -1 no */
 static pthread_mutex_t g_out_mu = PTHREAD_MUTEX_INITIALIZER; /* held while a frame is written: nothing may land inside it */
+
+/* Key presses AND releases, which a terminal does not tell by itself.  Two
+ * protocols do; a terminal that knows neither ignores both requests.
+ *   - kitty keyboard protocol: push flags 1|2|8 (disambiguate, press / repeat /
+ *     release events, all keys as escape codes), then ask which flags are in
+ *     effect now (kitty, Ghostty, iTerm2, foot, WezTerm, ...).
+ *   - win32-input-mode (mode 9001): every key arrives as a Windows key event,
+ *     down or up (Windows Terminal, also through OpenSSH for Windows); then ask
+ *     whether that mode is on. */
+static const char SEQ_KEYS_ON[] = "\x1b[>11u\x1b[?u\x1b[?9001h\x1b[?9001$p";
+static const char SEQ_KEYS_OFF[] = "\x1b[<u\x1b[?9001l";
+static bool g_key_reports;
 
 void term_mode_report(int mode, int value) /* answer to "is mode N known?" (input thread) */
 {
@@ -104,6 +119,8 @@ static void raw_on(void)
     if (g_rep_glyph == 0 && !g_ascii && !getenv("PORTAL_C_NOREP"))
         write_all(STDOUT_FILENO, SEQ_REP_GLYPH, sizeof SEQ_REP_GLYPH - 1);
     write_all(STDOUT_FILENO, "\x1b[?2026$p", 9); /* does it know synchronized output? */
+    if (g_key_reports) /* back from Ctrl-Z in the middle of a game */
+        write_all(STDOUT_FILENO, SEQ_KEYS_ON, sizeof SEQ_KEYS_ON - 1);
     g_raw = 1;
     g_full_redraw = true;
 }
@@ -920,12 +937,11 @@ void term_ask_after_esc(void)
     pthread_mutex_unlock(&g_out_mu);
 }
 
-/* Kitty keyboard protocol: flags 1|2|8 = disambiguate + press/repeat/release
- * events + all keys as escape codes.  Terminals without support ignore it. */
-void term_kitty_keys(bool on)
+void term_key_reports(bool on)
 {
-    if (on) /* push our flags, then ask whether the terminal understood them */
-        write_all(STDOUT_FILENO, "\x1b[>11u\x1b[?u", 10);
+    g_key_reports = on;
+    if (on)
+        write_all(STDOUT_FILENO, SEQ_KEYS_ON, sizeof SEQ_KEYS_ON - 1);
     else
-        write_all(STDOUT_FILENO, "\x1b[<u", 4);
+        write_all(STDOUT_FILENO, SEQ_KEYS_OFF, sizeof SEQ_KEYS_OFF - 1);
 }

@@ -44,6 +44,7 @@ static int js_axis[8];
 static char js_name[64];
 static volatile bool js_on;
 volatile bool g_kitty_ok; /* terminal answered the kitty protocol query */
+volatile bool g_win32_ok; /* win32-input-mode is on, or one of its key reports arrived */
 volatile int g_clicks[4]; /* mouse presses received: left, middle, right, Ctrl+left */
 volatile int g_input_stat[IS_N];
 
@@ -66,8 +67,12 @@ typedef struct {
     size_t n;
     uint64_t last_rx; /* when its newest byte arrived */
     bool waited;      /* what is pending has been waiting for more bytes */
+    bool wire;        /* straight from the terminal: a lone ESC can be the Esc key */
 } Stream;
-static Stream g_wire;
+static Stream g_wire = { .wire = true };
+static Stream g_text; /* characters that arrived inside win32 key reports: see text_char() */
+
+static void parse(Stream *s, uint64_t idle);
 
 static void push(const Event *e)
 {
@@ -165,8 +170,140 @@ static int cursor_key(unsigned char fin)
     return 0;
 }
 
-/* b starts with ESC '['.  Returns bytes consumed, or 0 with *more = true. */
-static size_t parse_csi(const unsigned char *b, size_t n, bool *more)
+/* ---- win32-input-mode --------------------------------------------------
+ * Windows Terminal (mode 9001, see term_key_reports) sends every key as the
+ * Windows key event it was:
+ *     ESC [ Vk ; Sc ; Uc ; Kd ; Cs ; Rc _
+ * virtual key code, scan code, character (UTF-16 unit), down (1) or up (0),
+ * modifier state, repeat count; a value left out is 0.  A held key is a row of
+ * "down" reports and one "up" - which is all the game needs to know. */
+
+enum { W32_ALT = 0x01 | 0x02, W32_CTRL = 0x04 | 0x08, W32_SHIFT = 0x10, W32_REPEAT_MS = 1500 };
+enum { VK_BACK = 0x08, VK_TAB, VK_RETURN = 0x0D, VK_MENU = 0x12, VK_ESCAPE = 0x1B, VK_PRIOR = 0x21, VK_NEXT,
+       VK_END, VK_HOME, VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN, VK_INSERT = 0x2D, VK_DELETE, VK_F1 = 0x70,
+       VK_PACKET = 0xE7 };
+
+/* What the press of each key was passed on as, so that its release names the
+ * same key (a release often carries no character), and when it last reported
+ * "down": the keyboard's own repeats follow each other within a second. */
+static struct {
+    int key;
+    uint64_t at;
+} g_vk[256];
+
+/* A character that came in a key report but is not a key press: pasted or
+ * composed text, and - from older Windows console hosts - the terminal's own
+ * answers and mouse reports, handed over one character per report.  It is
+ * read like bytes from the terminal, which puts such an escape code together
+ * again. */
+static void text_char(uint32_t unit)
+{
+    static uint32_t high; /* first half of a UTF-16 pair */
+    Stream *s = &g_text;
+    uint32_t cp = unit;
+    if (unit >= 0xD800 && unit <= 0xDBFF) {
+        high = unit;
+        return;
+    }
+    if (unit >= 0xDC00 && unit <= 0xDFFF) {
+        if (!high)
+            return;
+        cp = 0x10000 + ((high - 0xD800) << 10) + (unit - 0xDC00);
+    }
+    high = 0;
+    if (cp > 0x10FFFF)
+        return;
+    if (s->n + 4 > sizeof s->b)
+        parse(s, CODE_STALE_MS); /* a "code" that fills the buffer is none */
+    if (cp < 0x80) {
+        s->b[s->n++] = (unsigned char)cp;
+    } else if (cp < 0x800) {
+        s->b[s->n++] = (unsigned char)(0xC0 | (cp >> 6));
+        s->b[s->n++] = (unsigned char)(0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+        s->b[s->n++] = (unsigned char)(0xE0 | (cp >> 12));
+        s->b[s->n++] = (unsigned char)(0x80 | ((cp >> 6) & 0x3F));
+        s->b[s->n++] = (unsigned char)(0x80 | (cp & 0x3F));
+    } else {
+        s->b[s->n++] = (unsigned char)(0xF0 | (cp >> 18));
+        s->b[s->n++] = (unsigned char)(0x80 | ((cp >> 12) & 0x3F));
+        s->b[s->n++] = (unsigned char)(0x80 | ((cp >> 6) & 0x3F));
+        s->b[s->n++] = (unsigned char)(0x80 | (cp & 0x3F));
+    }
+    s->last_rx = mono_ms();
+    parse(s, 0);
+}
+
+static int win32_named(int vk, bool shift)
+{
+    switch (vk) {
+    case VK_BACK: return K_BS;
+    case VK_TAB: return shift ? K_BTAB : K_TAB;
+    case VK_RETURN: return K_ENTER;
+    case VK_ESCAPE: return K_ESC;
+    case VK_PRIOR: return K_PGUP;
+    case VK_NEXT: return K_PGDN;
+    case VK_END: return K_END;
+    case VK_HOME: return K_HOME;
+    case VK_LEFT: return K_LEFT;
+    case VK_UP: return K_UP;
+    case VK_RIGHT: return K_RIGHT;
+    case VK_DOWN: return K_DOWN;
+    case VK_INSERT: return K_INS;
+    case VK_DELETE: return K_DEL;
+    case VK_F1: return K_F1;
+    }
+    return 0;
+}
+
+static void win32_key(int vk, uint32_t uc, bool down, int state)
+{
+    g_win32_ok = true;
+    if (vk < 0 || vk > 255)
+        return;
+    /* Text, not a key: a character without a key (also the form in which ESC
+     * starts a packed escape code - the Esc key has a key code), whatever
+     * follows while such a code is incomplete, and the character Windows
+     * attaches to the release of Alt after Alt+digits. */
+    if (uc && (down ? vk == 0 || vk == VK_PACKET || g_text.n : vk == VK_MENU)) {
+        text_char(uc);
+        return;
+    }
+    if (!down) {
+        if (g_vk[vk].key)
+            push_key_act(g_vk[vk].key, 3);
+        g_vk[vk].key = 0;
+        return;
+    }
+    bool shift = (state & W32_SHIFT) != 0;
+    int key = win32_named(vk, shift);
+    if (!key && vk >= 'A' && vk <= 'Z') {
+        /* by key, not by character: the same keys move in every keyboard layout */
+        if ((state & W32_CTRL) && !(state & W32_ALT))
+            key = vk - 'A' + 1; /* Ctrl-letter -> control code */
+        else
+            key = shift ? vk : vk - 'A' + 'a';
+    } else if (!key && !(uc >= 0xD800 && uc <= 0xDFFF)) {
+        key = (int)uc; /* 0 for Shift, Ctrl, Alt ... on their own: no key of the game */
+    }
+    if (key == 8)
+        key = K_BS; /* as the bytes of a terminal are read */
+    else if (key == '\n')
+        key = K_ENTER;
+    if (!key)
+        return;
+    uint64_t now = mono_ms();
+    /* A second "down" is the keyboard repeating a held key - unless the first
+     * one is old: then its "up" went missing (the window lost the keyboard). */
+    bool repeat = g_vk[vk].key && now - g_vk[vk].at < W32_REPEAT_MS;
+    g_vk[vk].key = key;
+    g_vk[vk].at = now;
+    push_key_act(key, repeat ? 2 : 1);
+}
+
+/* b starts with ESC '['.  Returns bytes consumed, or 0 with *more = true.
+ * wire: the bytes came straight from the terminal (see Stream). */
+static size_t parse_csi(const unsigned char *b, size_t n, bool *more, bool wire)
 {
     size_t i = 2;
     while (i < n && !(b[i] >= 0x40 && b[i] <= 0x7E))
@@ -196,7 +333,22 @@ static size_t parse_csi(const unsigned char *b, size_t n, bool *more)
             else if (b[j] >= '0' && b[j] <= '9')
                 v[k] = v[k] * 10 + (b[j] - '0');
         }
-        term_mode_report(v[0], v[1]);
+        if (v[0] == 9001) /* win32-input-mode: 1 on, 3 always on */
+            g_win32_ok = v[1] == 1 || v[1] == 3;
+        else
+            term_mode_report(v[0], v[1]);
+        return used;
+    }
+    if (fin == '_') { /* win32-input-mode key report */
+        int v[5] = { 0 }, k = 0;
+        for (size_t j = 2; j < i; j++) {
+            if (b[j] == ';')
+                k++;
+            else if (k < 5 && b[j] >= '0' && b[j] <= '9' && v[k] < 10000000)
+                v[k] = v[k] * 10 + (b[j] - '0');
+        }
+        if (wire) /* a key report inside the text of key reports is none */
+            win32_key(v[0], (uint32_t)v[2], v[3] != 0, v[4]);
         return used;
     }
     if (n > 2 && b[2] == '<') { /* SGR mouse: ESC [ < b ; x ; y M|m */
@@ -259,6 +411,7 @@ static size_t parse_csi(const unsigned char *b, size_t n, bool *more)
     case 'O': /* keys let go while another window had the keyboard were not reported */
         key = fin == 'I' ? K_FOCUS_IN : K_FOCUS_OUT;
         g_input_stat[fin == 'I' ? IS_FOCUS_IN : IS_FOCUS_OUT]++;
+        memset(g_vk, 0, sizeof g_vk);
         break;
     case 'n': /* status report answer: the terminal has shown a frame */
         if (num == 0)
@@ -316,7 +469,7 @@ static void parse(Stream *s, uint64_t idle)
                 bool more = false;
                 size_t used = 3;
                 if (b[i + 1] == '[') {
-                    used = parse_csi(b + i, rem, &more);
+                    used = parse_csi(b + i, rem, &more, s->wire);
                 } else if (rem < 3) {
                     more = true;
                 } else {
@@ -337,8 +490,12 @@ static void parse(Stream *s, uint64_t idle)
                 i += used;
                 continue;
             }
-            push_key(K_ESC); /* nothing belongs to this ESC: the key */
-            g_input_stat[IS_ESC]++;
+            /* Nothing belongs to this ESC.  From the terminal that is the Esc
+             * key; among the characters of key reports it is none - there the
+             * Esc key has its own report. */
+            if (s->wire)
+                push_key(K_ESC);
+            g_input_stat[s->wire ? IS_ESC : IS_DROP]++;
             i++;
             continue;
         }
@@ -479,7 +636,7 @@ static void *input_thread(void *arg)
             jsi = n;
             pfd[n++] = (struct pollfd){ .fd = js_fd, .events = POLLIN };
         }
-        int timeout = in->n ? 30 : 500;
+        int timeout = in->n || g_text.n ? 30 : 500;
         int r = poll(pfd, (nfds_t)n, timeout);
         if (r < 0) {
             if (errno == EINTR)
@@ -488,9 +645,14 @@ static void *input_thread(void *arg)
         }
         if (pfd[1].revents)
             break;
-        if (r == 0 && in->n) { /* no follow-up bytes yet */
-            in->waited = true;
-            parse(in, mono_ms() - in->last_rx);
+        if (r == 0) { /* no follow-up bytes yet */
+            Stream *pending[] = { in, &g_text };
+            for (int k = 0; k < 2; k++) {
+                if (!pending[k]->n)
+                    continue;
+                pending[k]->waited = true;
+                parse(pending[k], mono_ms() - pending[k]->last_rx);
+            }
         }
         if (pfd[0].revents & POLLIN) {
             if (in->n == sizeof in->b)

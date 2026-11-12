@@ -31,7 +31,7 @@ int      term_init(void);
 void     term_restore(void);
 void     term_suspend(void);
 bool     term_check_resize(void);
-void     term_kitty_keys(bool on); /* key press/release reporting (kitty protocol) */
+void     term_key_reports(bool on); /* key press/release reporting (kitty protocol, win32-input-mode) */
 bool     term_frame_ready(void);   /* flow control: may the next frame be sent?   */
 void     term_frame_ack(void);     /* the terminal answered a status report       */
 int      term_ack_fd(void);        /* eventfd that becomes readable on every ack   */

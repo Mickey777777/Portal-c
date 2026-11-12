@@ -159,7 +159,7 @@ static void adapt_picture(int fps, int bytes, uint64_t now, bool adapt)
         /* input: Esc keys, escape codes that came in pieces, pieces dropped, focus lost/gained */
         fprintf(lg, "%d/%d  %d  %d  %d  %d  %s%d  %s key-up=%s clicks L%d M%d R%d ctrl%d  esc%d split%d drop%d focus%d/%d\n",
                 fps, target, bytes, limited ? got : est, term_link_rtt(), term_flow_window(), g_qauto ? "L" : "fixed Q",
-                g_qauto ? g_load : g_view_detail + 1, term_caps(), g_kitty_ok ? "yes" : "no", g_clicks[0], g_clicks[1],
+                g_qauto ? g_load : g_view_detail + 1, term_caps(), g_kitty_ok ? "yes" : g_win32_ok ? "win32" : "no", g_clicks[0], g_clicks[1],
                 g_clicks[2], g_clicks[3], g_input_stat[IS_ESC], g_input_stat[IS_SPLIT], g_input_stat[IS_DROP],
                 g_input_stat[IS_FOCUS_OUT], g_input_stat[IS_FOCUS_IN]);
         fflush(lg);
@@ -684,7 +684,7 @@ PlayResult play_level(const PlayOpts *o)
     }
     struct itimerspec its = { { 0, 1000000000L / TICK_HZ }, { 0, 1000000000L / TICK_HZ } };
     timerfd_settime(tfd, 0, &its, NULL);
-    term_kitty_keys(true);
+    term_key_reports(true);
 
     const bool coop = o->mode == PM_COOP;
     int st = coop ? ST_COUNT : ST_PLAY;
@@ -1033,7 +1033,7 @@ PlayResult play_level(const PlayOpts *o)
                      g->deaths + g->peer.deaths);
         }
 
-        if (o->mode != PM_REPLAY && !g_kitty_ok && anim == 90 && !g_told_keys) {
+        if (o->mode != PM_REPLAY && !g_kitty_ok && !g_win32_ok && anim == 90 && !g_told_keys) {
             snprintf(toast, sizeof toast, "Tip: this terminal hides key releases - kitty, WezTerm or Ghostty give exact control");
             toast_t = 300;
             g_told_keys = true;
@@ -1236,7 +1236,7 @@ PlayResult play_level(const PlayOpts *o)
     }
     if (trace)
         fclose(trace);
-    term_kitty_keys(false);
+    term_key_reports(false);
     close(tfd);
     rp_rec_free(&rec);
     if (coop)
