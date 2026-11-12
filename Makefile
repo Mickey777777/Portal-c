@@ -17,7 +17,7 @@ TEST_BIN  := $(OBJDIR)/simtest
 TEST_OBJS := $(OBJDIR)/simtest.o $(OBJDIR)/game.o $(OBJDIR)/level.o $(OBJDIR)/util.o \
              $(OBJDIR)/replay.o $(OBJDIR)/records.o $(OBJDIR)/coop.o $(OBJDIR)/look.o
 
-.PHONY: all clean run test e2e lines FORCE
+.PHONY: all clean run test term-e2e e2e lines FORCE
 
 all: $(TARGET)
 	@echo "built $(TARGET)"
@@ -44,6 +44,10 @@ $(TEST_BIN): $(TEST_OBJS)
 
 test: $(TEST_BIN)
 	./$(TEST_BIN) levels
+
+# the same picture on terminals that repeat characters differently (needs python3)
+term-e2e: $(TARGET)
+	python3 tests/term_e2e.py ./$(TARGET)
 
 # two real game processes play every co-op chamber over TCP (needs python3)
 e2e: $(TARGET)
