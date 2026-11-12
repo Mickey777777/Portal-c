@@ -46,9 +46,18 @@ static const char SEQ_LEAVE[] =
 
 /* Does the terminal know REP (CSI n b, "repeat the last character")?  It
  * turns a run of equal cells into a handful of bytes, but a terminal that
- * ignores it would lose those cells - so ask: write one blank, repeat it three
- * times and request the cursor position.  Column 5 means REP works. */
-static volatile sig_atomic_t g_rep;  /* 0 not known (do not use), 1 yes, -1 no */
+ * ignores it would lose those cells - so ask: write one character, repeat it
+ * three times and request the cursor position.  Column 5 means REP works.
+ *
+ * One answer is not enough.  macOS Terminal and tmux 3.4 repeat a single-byte
+ * character but do nothing after a multi-byte one, and most runs in the
+ * picture are block glyphs: every cell after such a run then lands too far
+ * left.  So ask twice, with a blank in row 1 and with a full block in row 2;
+ * the row of the answer says which question it belongs to. */
+static volatile sig_atomic_t g_rep;       /* single-byte characters: 0 not known (do not use), 1 yes, -1 no */
+static volatile sig_atomic_t g_rep_glyph; /* multi-byte characters (block glyphs): likewise */
+static const char SEQ_REP_BLANK[] = "\x1b[1;1H \x1b[3b\x1b[6n";
+static const char SEQ_REP_GLYPH[] = "\x1b[2;1H\xe2\x96\x88\x1b[3b\x1b[6n\r\x1b[2K"; /* ... and wipe the blocks again */
 static volatile sig_atomic_t g_sync; /* synchronized output (mode 2026): 0 not known, 1 yes, -1 no */
 
 void term_mode_report(int mode, int value) /* answer to "is mode N known?" (input thread) */
@@ -61,8 +70,9 @@ void term_mode_report(int mode, int value) /* answer to "is mode N known?" (inpu
 const char *term_caps(void)
 {
     static char buf[48];
-    snprintf(buf, sizeof buf, "repeat=%s sync=%s", g_rep > 0 ? "yes" : g_rep < 0 ? "no" : "unknown",
-             g_sync > 0 ? "yes" : g_sync < 0 ? "no" : "unknown");
+    /* "ascii": blanks are repeated, block glyphs are written out one by one */
+    const char *rep = g_rep > 0 ? (g_rep_glyph > 0 ? "yes" : "ascii") : g_rep < 0 ? "no" : "unknown";
+    snprintf(buf, sizeof buf, "repeat=%s sync=%s", rep, g_sync > 0 ? "yes" : g_sync < 0 ? "no" : "unknown");
     return buf;
 }
 
@@ -70,6 +80,8 @@ void term_cursor_report(int row, int col) /* called from the input thread */
 {
     if (g_rep == 0 && row == 1 && (col == 5 || col == 2))
         g_rep = col == 5 ? 1 : -1;
+    if (g_rep_glyph == 0 && row == 2) /* anything but "one block and three more": write glyphs out */
+        g_rep_glyph = col == 5 ? 1 : -1;
 }
 
 static void raw_on(void)
@@ -86,7 +98,9 @@ static void raw_on(void)
     if (g_mouse)
         write_all(STDOUT_FILENO, SEQ_MOUSE_ON, sizeof SEQ_MOUSE_ON - 1);
     if (g_rep == 0 && !getenv("PORTAL_C_NOREP"))
-        write_all(STDOUT_FILENO, "\x1b[1;1H \x1b[3b\x1b[6n", sizeof "\x1b[1;1H \x1b[3b\x1b[6n" - 1);
+        write_all(STDOUT_FILENO, SEQ_REP_BLANK, sizeof SEQ_REP_BLANK - 1);
+    if (g_rep_glyph == 0 && !g_ascii && !getenv("PORTAL_C_NOREP"))
+        write_all(STDOUT_FILENO, SEQ_REP_GLYPH, sizeof SEQ_REP_GLYPH - 1);
     write_all(STDOUT_FILENO, "\x1b[?2026$p", 9); /* does it know synchronized output? */
     g_raw = 1;
     g_full_redraw = true;
@@ -708,7 +722,7 @@ void scr_flush(void)
     bool rev = false;                  /* ... shown the other way round (reverse video)       */
     uint32_t run_ch = 0;               /* last character written, and how often it repeats */
     int run_n = 0;
-    bool rep = g_rep == 1;
+    bool rep = g_rep == 1, rep_glyph = g_rep_glyph == 1;
     int fill_to = -1; /* unchanged cells up to here are rewritten: cheaper than moving the cursor */
     for (int y = 0; y < scr_h; y++) {
         fill_to = -1;
@@ -796,7 +810,7 @@ void scr_flush(void)
                 ch = '?';
             /* the same character again, right next to the last one, in the same
              * colours: count it and send one "repeat" for the whole run */
-            if (rep && run_ch == ch && cy == y && cx == x && sat == cat && !fgc && !bgc) {
+            if ((ch < 0x80 ? rep : rep_glyph) && run_ch == ch && cy == y && cx == x && sat == cat && !fgc && !bgc) {
                 run_n++;
                 *f = *b;
                 cx = x + 1;
