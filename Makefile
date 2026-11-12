@@ -14,6 +14,7 @@ DEPS    := $(OBJS:.o=.d)
 
 # headless physics tests (no terminal needed)
 TEST_BIN  := $(OBJDIR)/simtest
+KEY_TEST  := $(OBJDIR)/keystest
 TEST_OBJS := $(OBJDIR)/simtest.o $(OBJDIR)/game.o $(OBJDIR)/level.o $(OBJDIR)/util.o \
              $(OBJDIR)/replay.o $(OBJDIR)/records.o $(OBJDIR)/coop.o $(OBJDIR)/look.o
 
@@ -36,14 +37,21 @@ $(OBJDIR)/%.o: $(SRCDIR)/%.c $(FLAGS_STAMP) | $(OBJDIR)
 $(OBJDIR)/simtest.o: tests/simtest.c $(FLAGS_STAMP) | $(OBJDIR)
 	$(CC) $(CFLAGS) -I$(SRCDIR) -MMD -MP -c -o $@ $<
 
+$(OBJDIR)/keystest.o: tests/keystest.c $(FLAGS_STAMP) | $(OBJDIR)
+	$(CC) $(CFLAGS) -I$(SRCDIR) -MMD -MP -c -o $@ $<
+
 $(OBJDIR):
 	mkdir -p $(OBJDIR)
 
 $(TEST_BIN): $(TEST_OBJS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-test: $(TEST_BIN)
+$(KEY_TEST): $(OBJDIR)/keystest.o $(OBJDIR)/keys.o
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+test: $(TEST_BIN) $(KEY_TEST)
 	./$(TEST_BIN) levels
+	./$(KEY_TEST)
 
 # the same picture on terminals that repeat characters differently (needs python3)
 term-e2e: $(TARGET)
@@ -66,4 +74,4 @@ lines:
 clean:
 	rm -rf $(OBJDIR) $(TARGET)
 
--include $(DEPS)
+-include $(DEPS) $(OBJDIR)/simtest.d $(OBJDIR)/keystest.d

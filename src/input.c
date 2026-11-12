@@ -96,14 +96,26 @@ static void push(const Event *e)
     pthread_mutex_unlock(&g_mu);
 }
 
-static void push_key_act(int k, int act)
+static void push_key_source(int k, int act, bool gamepad)
 {
     Event e;
     memset(&e, 0, sizeof e);
     e.type = EV_KEY;
     e.key = k;
     e.act = act;
+    e.gamepad = gamepad;
+    e.time_ms = mono_ms();
     push(&e);
+}
+
+static void push_key_act(int k, int act)
+{
+    push_key_source(k, act, false);
+}
+
+static void push_gamepad_act(int k, int act)
+{
+    push_key_source(k, act, true);
 }
 
 static void push_key(int k)
@@ -402,8 +414,6 @@ static size_t parse_csi(const unsigned char *b, size_t n, bool *more, bool wire)
     int num = prm[0][0];
     int mods = prm[1][0] ? prm[1][0] - 1 : 0;
     int act = has_evt ? (prm[1][1] ? prm[1][1] : 1) : 0;
-    if (fin == 'u' && !has_evt && np >= 0)
-        act = g_kitty_ok ? 1 : 0; /* CSI u without event type = press - if releases will follow */
     int key = cursor_key(fin);
     switch (fin) {
     case 'Z': key = K_BTAB; break;
@@ -449,8 +459,13 @@ static size_t parse_csi(const unsigned char *b, size_t n, bool *more, bool wire)
         }
         break;
     }
-    if (key)
+    if (key) {
+        /* Kitty may omit the default press type on CSI arrows and ~ keys,
+         * as well as CSI u. Only latch them when releases were negotiated. */
+        if (!has_evt && g_kitty_ok)
+            act = 1;
         push_key_act(key, act);
+    }
     return used;
 }
 
@@ -555,7 +570,7 @@ static void js_try_open(void)
     name[sizeof name - 1] = '\0';
     memcpy(js_name, name, sizeof js_name);
     js_fd = fd;
-    js_hdir = js_vdir = js_tdir = 0;
+    js_hdir = js_vdir = js_tdir = js_ldir = 0;
     js_on = true;
 }
 
@@ -569,9 +584,9 @@ static void js_direction(int *previous, int d, int negative, int positive)
     if (d == *previous)
         return;
     if (*previous)
-        push_key_act(*previous < 0 ? negative : positive, 3);
+        push_gamepad_act(*previous < 0 ? negative : positive, 3);
     if (d)
-        push_key_act(d < 0 ? negative : positive, 1);
+        push_gamepad_act(d < 0 ? negative : positive, 1);
     *previous = d;
 }
 
@@ -586,7 +601,10 @@ static void js_read(void)
             close(js_fd); /* unplugged */
             js_fd = -1;
             js_on = false;
-            js_hdir = js_vdir = js_tdir = 0;
+            js_direction(&js_hdir, 0, K_STRAFE_L, K_STRAFE_R);
+            js_direction(&js_vdir, 0, 'w', 's');
+            js_direction(&js_tdir, 0, K_LEFT, K_RIGHT);
+            js_direction(&js_ldir, 0, K_UP, K_DOWN);
             return;
         }
         if (e.type & JS_EVENT_INIT)
@@ -595,7 +613,7 @@ static void js_read(void)
             /* A=jump  B=orange  X=blue  Y=grab  LB=clear  RB=blue  Back=restart  Start=menu */
             static const int map[] = { ' ', 'x', 'z', 'e', 'c', 'z', 'r', K_ESC, K_ENTER };
             if (e.number < sizeof map / sizeof *map)
-                push_key_act(map[e.number], e.value ? 1 : 3);
+                push_gamepad_act(map[e.number], e.value ? 1 : 3);
         } else if (e.type == JS_EVENT_AXIS) {
             int v = e.value;
             if (e.number < 8)

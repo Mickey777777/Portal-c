@@ -40,6 +40,8 @@ typedef struct {
     bool motion;    /* EV_MOUSE: pointer moved */
     float aim;      /* EV_AIM: analog stick angle (radians) */
     int act;        /* 0 legacy (no key-up info), 1 press, 2 repeat, 3 release */
+    bool gamepad;   /* EV_KEY: the joystick, independent of the keyboard */
+    uint64_t time_ms; /* EV_KEY: CLOCK_MONOTONIC time at receipt, before queueing */
 } Event;
 
 int         input_start(void);

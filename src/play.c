@@ -24,6 +24,7 @@
 #include "play.h"
 #include "coop.h"
 #include "level.h"
+#include "keys.h"
 #include "look.h"
 #include "records.h"
 #include "ui.h"
@@ -214,15 +215,20 @@ static void hud_hint(const Game *g, int room)
 {
     const char *hint = g->lv.hint[0] ? g->lv.hint : "Find the green exit door.";
     int len = utf8_len(hint);
+    int start = 1;
     if (room < 4)
         return;
+    if (!g_kitty_ok && !g_win32_ok && room >= 20) {
+        start += scr_text(start, scr_h - 1, "B stop | ", C_GOLD, C_PANEL, AT_BOLD);
+        room -= start - 1;
+    }
     if (len <= room) {
-        scr_text(1, scr_h - 1, hint, C_DIM, C_PANEL, 0);
+        scr_text(start, scr_h - 1, hint, C_DIM, C_PANEL, 0);
     } else {
         int span = len + 8, off = (int)((g->tick / 8) % (uint32_t)span);
         for (int i = 0; i < room; i++) {
             int k = (off + i) % span;
-            scr_put(1 + i, scr_h - 1, k < len ? (uint32_t)(unsigned char)hint[k] : ' ', C_DIM, C_PANEL, 0);
+            scr_put(start + i, scr_h - 1, k < len ? (uint32_t)(unsigned char)hint[k] : ' ', C_DIM, C_PANEL, 0);
         }
     }
 }
@@ -315,6 +321,7 @@ static void overlay_lines(const char *title, const char *const *lines, int n, ui
 
 static const char *HELP_LINES[] = {
     "!Move           W A S D",
+    "~No key releases: combine WASD; B / Backspace stops immediately.",
     "!Look           arrow keys  or  J L (turn) I K (up/down)",
     "!Mouse          move it to look; near the edges of the window the view keeps turning",
     "~               [ ] sensitivity    T joystick mode (pointer offset from centre = turn)",
@@ -364,36 +371,6 @@ static void draw_menu(const char *title, const char *const *items, int n, int se
 }
 
 /* ---- input ----------------------------------------------------------------------- */
-
-enum { HK_FWD, HK_BACK, HK_LEFT, HK_RIGHT, HK_TURN_L, HK_TURN_R, HK_UP, HK_DOWN, HK_N };
-static const uint16_t HK_BIT[HK_N] = { IN_FWD, IN_BACK, IN_LEFT, IN_RIGHT, IN_TURN_L, IN_TURN_R, IN_LOOK_UP, IN_LOOK_DOWN };
-
-/*
- * Terminals without the kitty protocol never say when a key is released;
- * all we get is the press and then the keyboard's auto-repeat.  We learn the
- * user's repeat timing (delay before repeating, interval between repeats)
- * from the events themselves and keep a key "held" exactly long enough to
- * bridge those gaps - so walking is continuous and stops promptly.
- */
-static float g_rep_delay = 28.0f; /* ticks before auto-repeat starts (learned) */
-static float g_rep_gap = 5.0f;    /* ticks between repeats (learned)            */
-
-static int hold_key(int k)
-{
-    if (k >= 'A' && k <= 'Z')
-        k += 32;
-    switch (k) {
-    case 'w': return HK_FWD;
-    case 's': return HK_BACK;
-    case 'a': case K_STRAFE_L: return HK_LEFT;
-    case 'd': case K_STRAFE_R: return HK_RIGHT;
-    case 'j': case K_LEFT: return HK_TURN_L;
-    case 'l': case K_RIGHT: return HK_TURN_R;
-    case 'i': case K_UP: return HK_UP;
-    case 'k': case K_DOWN: return HK_DOWN;
-    }
-    return -1;
-}
 
 static uint16_t tap_bits(int k)
 {
@@ -708,8 +685,8 @@ PlayResult play_level(const PlayOpts *o)
     uint32_t anim = 0;
     char toast[96] = "";
     uint16_t pend = 0;
-    uint32_t hold_until[HK_N] = { 0 }, last_evt[HK_N] = { 0 }, seq[HK_N] = { 0 };
-    bool sprint_key[HK_N] = { false }; /* pressed with Shift (W A S D in capitals) = run */
+    Keys keys;
+    keys_reset(&keys);
     size_t ri = 0;
     /* co-op: the round this chamber is in (a restart begins a new one), the
      * partner's newest snapshot of that round, and what we already told the player */
@@ -822,50 +799,18 @@ PlayResult play_level(const PlayOpts *o)
         while (!done && ui_get_raw(&ev, 0)) {
             bool release = ev.type == EV_KEY && ev.act == 3;
             if (ev.type == EV_KEY && (ev.key == K_FOCUS_OUT || ev.key == K_FOCUS_IN)) {
+                keys_reset(&keys);
+                pend = 0;
                 look_away(); /* the window lost the focus or got it back */
                 continue;
             }
             if (ev.type == EV_MOUSE && (st != ST_PLAY || paused || help || ch.lost || o->mode == PM_REPLAY))
                 look_away(); /* the pointer is busy with something else than looking */
-            if (ev.type == EV_KEY) { /* movement keys: held state for the simulation */
-                int hk = hold_key(ev.key);
-                if (hk >= 0) {
-                    if (!release && hk <= HK_RIGHT)
-                        sprint_key[hk] = ev.key >= 'A' && ev.key <= 'Z';
-                    if (release)
-                        hold_until[hk] = 0;
-                    else if (ev.act)
-                        hold_until[hk] = UINT32_MAX; /* terminal reports releases */
-                    else { /* legacy terminal: no key-up, bridge the auto-repeat gaps */
-                        bool look = hk >= HK_TURN_L;
-                        uint32_t dt = anim - last_evt[hk];
-                        /* the terminal only auto-repeats the newest key, so a newly pressed
-                         * movement key means the others are not repeating any more: drop
-                         * them now instead of drifting the old way until they time out */
-                        if (!look)
-                            for (int h = 0; h <= HK_RIGHT; h++)
-                                if (h != hk) {
-                                    hold_until[h] = 0;
-                                    seq[h] = 0;
-                                }
-                        if (seq[hk] == 0 || hold_until[hk] + 2 < anim || dt > 70) {
-                            seq[hk] = 1; /* a fresh press */
-                            /* walking: carry on through the repeat delay; looking: a tap is a nudge */
-                            hold_until[hk] = anim + (look ? 5u : (uint32_t)(g_rep_delay + 3.0f));
-                        } else {
-                            if (seq[hk] == 1) /* first repeat: learn the delay */
-                                g_rep_delay = 0.6f * g_rep_delay + 0.4f * (float)dt;
-                            else /* later repeats: learn the interval */
-                                g_rep_gap = 0.8f * g_rep_gap + 0.2f * (float)dt;
-                            seq[hk]++;
-                            hold_until[hk] = anim + (uint32_t)(g_rep_gap * 1.4f + 2.0f);
-                        }
-                        last_evt[hk] = anim;
-                    }
-                    if (st == ST_PLAY && !paused && !help && o->mode != PM_REPLAY)
-                        continue;
-                }
-            }
+            /* Menus consume their own keys. Only play can start a held input;
+             * releases may always clear one, including after a pause. */
+            if (ev.type == EV_KEY && (release || (st == ST_PLAY && !paused && !help && !ch.lost && o->mode != PM_REPLAY)))
+                if (keys_event(&keys, &ev))
+                    continue;
             if (release || (ev.type == EV_KEY && ev.act == 2 && tap_bits(ev.key)))
                 continue;
             if (ch.lost) { /* nothing left to do here without a partner */
@@ -946,6 +891,8 @@ PlayResult play_level(const PlayOpts *o)
                 }
                 if (k == 'r' || k == 'R') {
                     restart_run(g, o, &rec);
+                    keys_reset(&keys);
+                    pend = 0;
                     st = ST_PLAY;
                 } else if ((k == 'v' || k == 'V') && o->mode == PM_NORMAL) {
                     char path[PATH_CAP + 32];
@@ -972,11 +919,17 @@ PlayResult play_level(const PlayOpts *o)
                     paused = true;
                     psel = 0;
                     look_away();
+                    keys_reset(&keys);
+                    pend = 0;
                 } else if ((k == 'r' || k == 'R') && !coop) { /* co-op: from the pause menu, it restarts both */
                     restart_run(g, o, &rec);
+                    keys_reset(&keys);
+                    pend = 0;
                 } else if (k == K_F1 || k == '?' || k == 'h' || k == 'H') {
                     help = true;
                     look_away();
+                    keys_reset(&keys);
+                    pend = 0;
                 } else if (k == 'm' || k == 'M') {
                     g_view_minimap = !g_view_minimap;
                 } else if (k == 't' || k == 'T') {
@@ -1013,6 +966,8 @@ PlayResult play_level(const PlayOpts *o)
             break;
         if (coop_restart) { /* both sides begin the same round from the start */
             restart_run(g, o, &rec);
+            keys_reset(&keys);
+            pend = 0;
             st = ST_PLAY;
             have_snap = said_wait = said_partner = false;
             memset(&wi, 0, sizeof wi);
@@ -1033,13 +988,18 @@ PlayResult play_level(const PlayOpts *o)
                      g->deaths + g->peer.deaths);
         }
 
-        if (o->mode != PM_REPLAY && !g_kitty_ok && !g_win32_ok && anim == 90 && !g_told_keys) {
-            snprintf(toast, sizeof toast, "Tip: this terminal hides key releases - kitty, WezTerm or Ghostty give exact control");
+        if (o->mode != PM_REPLAY && !g_kitty_ok && !g_win32_ok && anim >= 90 && !g_told_keys) {
+            snprintf(toast, sizeof toast, "Keyboard: hold/combine WASD to move; B stops immediately (no key releases).");
             toast_t = 300;
             g_told_keys = true;
         }
 
         /* ---------- simulation ---------- */
+        if (st != ST_PLAY || paused || help || ch.lost) {
+            keys_reset(&keys);
+            pend = 0;
+        }
+        uint64_t key_now = mono_ms();
         int nt = exp > 5 ? 5 : (int)exp;
         for (int k = 0; k < nt; k++) {
             anim++;
@@ -1105,12 +1065,7 @@ PlayResult play_level(const PlayOpts *o)
                     pend = 0;
                 } else {
                     in.btn = pend;
-                    for (int h = 0; h < HK_N; h++)
-                        if (hold_until[h] > anim)
-                            in.btn |= HK_BIT[h];
-                    for (int h = 0; h <= HK_RIGHT; h++)
-                        if (hold_until[h] > anim && sprint_key[h])
-                            in.btn |= IN_SPRINT;
+                    in.btn |= keys_buttons(&keys, key_now);
                     bool tired = g_look.tired;
                     look_tick(&g_look, g->yaw, g->pitch, &in);
                     g_view_steer = g_look.steer;
