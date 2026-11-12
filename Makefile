@@ -15,6 +15,7 @@ DEPS    := $(OBJS:.o=.d)
 # headless physics tests (no terminal needed)
 TEST_BIN  := $(OBJDIR)/simtest
 KEY_TEST  := $(OBJDIR)/keystest
+PACE_TEST := $(OBJDIR)/pacetest
 TEST_OBJS := $(OBJDIR)/simtest.o $(OBJDIR)/game.o $(OBJDIR)/level.o $(OBJDIR)/util.o \
              $(OBJDIR)/replay.o $(OBJDIR)/records.o $(OBJDIR)/coop.o $(OBJDIR)/look.o
 
@@ -40,6 +41,9 @@ $(OBJDIR)/simtest.o: tests/simtest.c $(FLAGS_STAMP) | $(OBJDIR)
 $(OBJDIR)/keystest.o: tests/keystest.c $(FLAGS_STAMP) | $(OBJDIR)
 	$(CC) $(CFLAGS) -I$(SRCDIR) -MMD -MP -c -o $@ $<
 
+$(OBJDIR)/pacetest.o: tests/pacetest.c $(FLAGS_STAMP) | $(OBJDIR)
+	$(CC) $(CFLAGS) -I$(SRCDIR) -MMD -MP -c -o $@ $<
+
 $(OBJDIR):
 	mkdir -p $(OBJDIR)
 
@@ -49,9 +53,13 @@ $(TEST_BIN): $(TEST_OBJS)
 $(KEY_TEST): $(OBJDIR)/keystest.o $(OBJDIR)/keys.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-test: $(TEST_BIN) $(KEY_TEST)
+$(PACE_TEST): $(OBJDIR)/pacetest.o $(OBJDIR)/pace.o
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+test: $(TEST_BIN) $(KEY_TEST) $(PACE_TEST)
 	./$(TEST_BIN) levels
 	./$(KEY_TEST)
+	./$(PACE_TEST)
 
 # actual legacy, kitty and win32-input-mode key bytes through a pseudo terminal (needs python3)
 input-e2e: $(TARGET)
@@ -78,4 +86,4 @@ lines:
 clean:
 	rm -rf $(OBJDIR) $(TARGET)
 
--include $(DEPS) $(OBJDIR)/simtest.d $(OBJDIR)/keystest.d
+-include $(DEPS) $(OBJDIR)/simtest.d $(OBJDIR)/keystest.d $(OBJDIR)/pacetest.d
