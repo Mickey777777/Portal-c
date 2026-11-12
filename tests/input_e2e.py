@@ -1,0 +1,465 @@
+#!/usr/bin/env python3
+"""Exercise real terminal bytes through the input thread and game loop.
+
+Usage: python3 tests/input_e2e.py [GAME_BINARY]
+No terminal emulator, joystick, or external Python packages are required.
+"""
+import fcntl
+import os
+from pathlib import Path
+import pty
+import select
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+
+
+FWD, BACK, RIGHT, TURN_LEFT, SPRINT = 1, 2, 8, 16, 8192
+MOVE = 15
+ROOT = Path(__file__).resolve().parents[1]
+GAME = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / "portal-c").resolve()
+
+
+class Terminal:
+    def __init__(self, directory, win32=False):
+        self.home = Path(directory)
+        self.knows_win32 = win32        # Windows Terminal: mode 9001 turns keys into press/release reports
+        self.win32 = False              # ... and that mode is on
+        self.answers_attributes = True  # a terminal answers "what are you?" (ESC [ c)
+        self.holding = False            # see split(): answers wait behind unfinished input
+        self.held = b""
+        self.trace = Path(directory) / "input.trace"
+        master, slave = pty.openpty()
+        self.fd = master
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+        env = dict(os.environ, HOME=str(directory), TERM="xterm-256color",
+                   PORTAL_C_TRACE=str(self.trace), PORTAL_C_QUALITY="1",
+                   PORTAL_C_LOG=str(Path(directory) / "perf.log"),
+                   PORTAL_C_JOYSTICK=str(Path(directory) / "no-joystick"))
+        env.pop("PORTAL_C_AUTOPILOT", None)
+        self.proc = subprocess.Popen(
+            [str(GAME), "--play", str(ROOT / "levels/01_first_rift.lvl"),
+             "--no-mouse", "--ascii"], stdin=slave, stdout=slave, stderr=slave,
+            env=env, cwd=ROOT, start_new_session=True)
+        os.close(slave)
+        self.rows = []
+        self.output = b""
+        self.reader = None
+        self.partial = ""
+
+    def send(self, data):
+        self.pump(0)
+        mark = len(self.rows)
+        os.write(self.fd, data)
+        return mark
+
+    def pump(self, timeout=0.02):
+        if select.select([self.fd], [], [], timeout)[0]:
+            try:
+                data = os.read(self.fd, 131072)
+            except OSError:
+                data = b""
+            self.output += data
+            if self.knows_win32:
+                on, off = self.output.rfind(b"\x1b[?9001h"), self.output.rfind(b"\x1b[?9001l")
+                if on != off:
+                    self.win32 = on > off
+                    self.output = self.output.replace(b"\x1b[?9001h", b"").replace(b"\x1b[?9001l", b"")
+            # Match across read boundaries; answer only complete queries.
+            for query, reply in ((b"\x1b[5n", b"\x1b[0n"),
+                                 (b"\x1b[6n", b"\x1b[1;5R"),
+                                 (b"\x1b[c", b"\x1b[?1;2c" if self.answers_attributes else b""),
+                                 (b"\x1b[?2026$p", b"\x1b[?2026;2$y"),
+                                 (b"\x1b[?9001$p", b"\x1b[?9001;%d$y" %
+                                  ((1 if self.win32 else 2) if self.knows_win32 else 0))):
+                while query in self.output:
+                    self.output = self.output.replace(query, b"", 1)
+                    if self.holding:
+                        self.held += reply
+                    elif reply:
+                        os.write(self.fd, reply)
+            self.output = self.output[-128:]
+        if self.reader is None and self.trace.exists():
+            self.reader = self.trace.open()
+        if self.reader is not None:
+            self.partial += self.reader.read()
+            lines = self.partial.split("\n")
+            self.partial = lines.pop()
+            for line in lines:
+                fields = line.split()
+                if fields:
+                    self.rows.append((int(fields[0]), int(fields[-1])))
+        if self.proc.poll() is not None:
+            raise AssertionError("game exited unexpectedly (%s)" % self.proc.returncode)
+
+    def until(self, condition, message, timeout=2.0):
+        deadline = time.monotonic() + timeout
+        while not condition():
+            if time.monotonic() >= deadline:
+                raise AssertionError(message + "; recent trace: " + repr(self.rows[-12:]))
+            self.pump()
+
+    def ticks(self, count):
+        target = len(self.rows) + count
+        self.until(lambda: len(self.rows) >= target, "simulation stopped")
+
+    def delay(self, seconds):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            self.pump(min(0.02, max(0, deadline - time.monotonic())))
+
+    def saw(self, mark, mask, expected):
+        self.until(lambda: any(btn & mask == expected for _, btn in self.rows[mark:]),
+                   "input %d did not become %d" % (mask, expected))
+        return next(i for i in range(mark, len(self.rows))
+                    if self.rows[i][1] & mask == expected)
+
+    def neutral(self):
+        self.ticks(14)
+        assert all(btn & MOVE == 0 for _, btn in self.rows[-2:]), "movement did not expire"
+
+    def close(self):
+        if self.proc.poll() is None:
+            self.proc.send_signal(signal.SIGTERM)
+            try:
+                self.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        if self.reader is not None:
+            self.reader.close()
+        os.close(self.fd)
+
+
+def continuous(t, start, mask, expected, message):
+    rows = t.rows[start:]
+    assert rows, "no simulation ticks while checking " + message
+    missing = [(tick, btn) for tick, btn in rows if btn & mask != expected]
+    assert not missing, message + "; missing input at: " + repr(missing[:8])
+
+
+def brake(t, code=b"b"):
+    mark = t.send(code)
+    stop = t.saw(mark, MOVE | TURN_LEFT, 0)
+    assert stop - mark <= 2, "brake did not stop legacy movement immediately"
+    t.ticks(3)
+    assert all(btn & (MOVE | TURN_LEFT) == 0 for _, btn in t.rows[-3:]), "brake retained legacy input"
+
+
+def test_legacy_start(t):
+    # A held key must move continuously through the initial OS repeat delay.
+    start = t.saw(t.send(b"w"), MOVE, FWD)
+    t.delay(0.5)
+    continuous(t, start, MOVE, FWD, "movement stopped before the first repeat")
+    for _ in range(15):
+        t.send(b"w")
+        t.delay(1 / 30)
+    continuous(t, start, MOVE, FWD, "movement stopped between the press and keyboard repeats")
+    last = len(t.rows)
+    stop = t.saw(last, MOVE, 0)
+    assert stop - last <= 12, "repeat kept walking after release"
+    t.neutral()
+    print("legacy start: uninterrupted through 500 ms repeat delay and repeated movement")
+
+
+def test_legacy_diagonal(t):
+    # Ordinary terminals repeat only the newest held key. Both axes must stay
+    # active throughout its initial delay and the following repeat stream.
+    t.saw(t.send(b"w"), MOVE, FWD)
+    t.delay(0.1)
+    start = t.saw(t.send(b"d"), MOVE, FWD | RIGHT)
+    t.delay(0.5)
+    continuous(t, start, MOVE, FWD | RIGHT, "diagonal stopped before the newest key repeated")
+    for _ in range(36):
+        t.send(b"d")
+        t.delay(1 / 30)
+    continuous(t, start, MOVE, FWD | RIGHT, "newest-key repeats lost the other diagonal axis")
+    last = len(t.rows)
+    stop = t.saw(last, MOVE, 0)
+    assert stop - last <= 12, "diagonal stayed active after repetition stopped"
+    t.neutral()
+    print("legacy diagonal: W+D stays continuous with only D repeating")
+
+    # Adding a new axis while already walking must wait for its first repeat
+    # without allowing the old direction's shorter repeat lease to expire.
+    t.saw(t.send(b"w"), MOVE, FWD)
+    for _ in range(8):
+        t.delay(1 / 30)
+        t.send(b"w")
+    start = t.saw(t.send(b"d"), MOVE, FWD | RIGHT)
+    t.delay(0.5)
+    for _ in range(8):
+        t.send(b"d")
+        t.delay(1 / 30)
+    continuous(t, start, MOVE, FWD | RIGHT, "adding an axis interrupted a running diagonal")
+
+    # An older chord member selecting again returns to that single direction.
+    start = t.saw(t.send(b"w"), MOVE, FWD)
+    t.ticks(5)
+    continuous(t, start, MOVE, FWD, "reselecting W did not clear the diagonal")
+    brake(t)
+    print("legacy direction changes: add an axis while walking, reselect one direction, brake")
+
+
+def split(t, head, tail, gap):
+    """One escape code that the network delivers in two pieces, `gap` seconds
+    apart.  A terminal sends such a code in one go and its bytes stay in order,
+    so anything it says afterwards - answers included - comes behind the tail."""
+    t.holding = True
+    t.send(head)
+    t.delay(gap)
+    t.send(tail)
+    t.holding = False
+    if t.held:
+        os.write(t.fd, t.held)
+        t.held = b""
+
+
+def halted(t, message, settle=0.15, watch=0.25):
+    t.delay(settle)
+    before = len(t.rows)
+    t.delay(watch)
+    assert len(t.rows) == before, message
+
+
+def test_split_codes(t):
+    # On a link with jitter and loss the two halves of an escape code can lie
+    # far apart.  They are still one code: no Esc key (the pause menu), no key
+    # presses made of its pieces ("[" lowers the mouse sensitivity and saves it).
+    settings = t.home / ".portal-c" / "mouse"
+    for head, tail in ((b"\x1b[<35;4", b"0;12M"), (b"\x1b", b"[<35;41;12M"),
+                       (b"\x1b[<35;42;1", b"2M"), (b"\x1b", b"[<35;43;12M"),
+                       (b"\x1b[", b"0n"), (b"\x1b", b"[0n")):
+        before = len(t.rows)
+        split(t, head, tail, 0.2)
+        t.ticks(10)
+        assert len(t.rows) - before >= 16, "the game stood still while %r + %r arrived" % (head, tail)
+    assert not settings.exists(), "pieces of an escape code were taken for key presses"
+    print("split escape codes: mouse reports and answers in two pieces 200 ms apart stay one code")
+
+    # The Esc key itself is a lone ESC byte too.  What tells it apart is that
+    # nothing belongs to it: the terminal's next answer follows instead.
+    t.send(b"\x1b")
+    halted(t, "Esc did not open the menu")
+    t.send(b"\x1b")
+    t.ticks(6)
+    t.answers_attributes = False  # a terminal that says nothing: the key still works, later
+    t.send(b"\x1b")
+    halted(t, "Esc did not open the menu on a silent terminal", settle=0.8)
+    t.send(b"\x1b")
+    t.delay(0.8)
+    t.ticks(6)
+    t.answers_attributes = True
+    print("Esc key: opens and closes the menu, also on a terminal that answers nothing")
+
+
+def test_focus(t):
+    # Only the window that has the keyboard can send a key.  A "focus gained"
+    # report that went missing must not leave the game deaf and frozen.
+    t.send(b"\x1b[O")
+    halted(t, "losing the focus did not stop the game")
+    t.saw(t.send(b"w"), MOVE, FWD)
+    brake(t)
+    print("focus: a key press ends a lost focus without a focus report")
+
+
+def run(t):
+    test_split_codes(t)
+    test_focus(t)
+    test_legacy_start(t)
+    test_legacy_diagonal(t)
+
+    mark = t.send(b"wds")
+    start = t.saw(mark, MOVE, BACK | RIGHT)
+    t.ticks(4)
+    continuous(t, start, MOVE, BACK | RIGHT, "opposite key must replace only its own axis")
+    brake(t, b"B")
+    t.saw(t.send(b"w"), MOVE, FWD)
+    brake(t, b"\x7f")
+    t.saw(t.send(b"wj"), FWD | TURN_LEFT, FWD | TURN_LEFT)
+    brake(t)
+    print("legacy stop: B and Backspace stop movement; brake clears looking too")
+
+    # The same parser must preserve real press/repeat/release reports.
+    t.send(b"\x1b[?11u\x1b[119;2:1u")  # Shift-W, explicit press
+    mark = t.saw(len(t.rows), FWD | SPRINT, FWD | SPRINT)
+    t.ticks(35)
+    assert all(btn & (FWD | SPRINT) == FWD | SPRINT for _, btn in t.rows[mark:]), "explicit press expired"
+    mark = t.send(b"\x1b[119;2:2u")
+    t.saw(mark, FWD | SPRINT, FWD | SPRINT)
+    mark = t.send(b"\x1b[119;2:3u")
+    stop = t.saw(mark, FWD | SPRINT, 0)
+    assert stop - mark <= 2, "explicit release was delayed"
+    print("kitty reports: held movement, repeat, sprint and immediate release")
+
+    # CSI cursor keys may omit the default press type, just like CSI u.
+    mark = t.send(b"\x1b[D")
+    start = t.saw(mark, TURN_LEFT, TURN_LEFT)
+    t.ticks(10)
+    assert all(btn & TURN_LEFT for _, btn in t.rows[start:]), "kitty arrow press expired"
+    mark = t.send(b"\x1b[1;1:3D")
+    stop = t.saw(mark, TURN_LEFT, 0)
+    assert stop - mark <= 2, "kitty arrow release was delayed"
+
+    t.saw(t.send(b"\x1b[119;1:1u"), FWD, FWD)
+    mark = t.send(b"\x1b[O\x1b[I")
+    t.saw(mark, MOVE, 0)
+    t.ticks(8)
+    assert all(btn & MOVE == 0 for _, btn in t.rows[-8:]), "focus change retained a key"
+
+    t.saw(t.send(b"\x1b[119;1:1u"), FWD, FWD)
+    t.send(b"p")
+    t.delay(0.1)
+    t.send(b"sw")  # menu navigation must never become movement on resume
+    t.delay(0.05)
+    mark = t.send(b"p")
+    t.saw(mark, MOVE, 0)
+    t.ticks(4)
+    assert all(btn & MOVE == 0 for _, btn in t.rows[-4:]), "pause leaked navigation into movement"
+
+    t.saw(t.send(b"\x1b[119;1:1u"), FWD, FWD)
+    t.send(b"h")
+    t.delay(0.1)
+    mark = t.send(b"w")  # dismiss help
+    t.saw(mark, MOVE, 0)
+    t.ticks(4)
+    assert all(btn & MOVE == 0 for _, btn in t.rows[-4:]), "help dismissal leaked movement"
+
+    t.saw(t.send(b"\x1b[119;1:1u"), FWD, FWD)
+    mark = t.send(b"r")
+    t.saw(mark, MOVE, 0)
+    t.ticks(4)
+    assert all(btn & MOVE == 0 for _, btn in t.rows[-4:]), "restart retained a key"
+    print("focus, pause, help and restart: no stuck keys or menu input leaks")
+
+
+# win32-input-mode: Windows Terminal reports every key as a Windows key event,
+#   ESC [ virtual key ; scan code ; character ; down ; modifier state ; repeats _
+VK_SHIFT, VK_ESC, VK_LEFT, VK_D, VK_W = 0x10, 0x1B, 0x25, 0x44, 0x57
+SHIFT_DOWN, EXTENDED = 0x10, 0x100
+
+
+def key(vk, char=0, down=True, state=0, scan=0):
+    if isinstance(char, str):
+        char = ord(char)
+    return b"\x1b[%d;%d;%d;%d;%d;1_" % (vk, scan, char, 1 if down else 0, state)
+
+
+def packed(text):
+    """Characters that are not key presses, handed over as key events anyway:
+    older Windows console hosts pass a terminal's answers and mouse reports on
+    like this, ESC without a key and the rest with the key that would type it."""
+    keys = {"[": (0xDB, 0x1A, 0), "<": (0xBC, 0x33, SHIFT_DOWN), ";": (0xBA, 0x27, 0), "M": (0x4D, 0x32, SHIFT_DOWN)}
+    out = b""
+    for ch in text:
+        vk, scan, state = keys.get(ch) or ((0, 0, 0) if ch == "\x1b" else (ord(ch.upper()), 0, 0))
+        out += key(vk, ch, True, state, scan) + key(vk, ch, False, state, scan)
+    return out
+
+
+def released(t, code, mask, message):
+    mark = t.send(code)
+    stop = t.saw(mark, mask, 0)
+    assert stop - mark <= 2, message
+
+
+def test_win32(t):
+    t.until(lambda: t.win32, "the game did not ask for key press and release reports (mode 9001)")
+
+    # Down means down until the release: no repeats are needed to keep walking,
+    # and nothing is left to guess when the key goes up.
+    start = t.saw(t.send(key(VK_W, "w")), MOVE, FWD)
+    t.delay(2.0)
+    continuous(t, start, MOVE, FWD, "a held key stopped although it was not released")
+    released(t, key(VK_W, "w", down=False), MOVE, "the release of a held key was delayed")
+    t.saw(t.send(key(VK_W, "w")), MOVE, FWD)
+    t.delay(0.05)
+    released(t, key(VK_W, "w", down=False), MOVE, "a tap kept walking after the key went up")
+    print("win32 key reports: a held key walks until its release, a tap stops at once")
+
+    # The keyboard repeats a held key as further presses; they change nothing.
+    start = t.saw(t.send(key(VK_W, "w")), MOVE, FWD)
+    for _ in range(12):
+        t.delay(1 / 30)
+        t.send(key(VK_W, "w"))
+    continuous(t, start, MOVE, FWD, "keyboard repeats interrupted a held key")
+    released(t, key(VK_W, down=False), MOVE, "a release that names no character was not understood")
+
+    t.saw(t.send(key(VK_W, "w")), MOVE, FWD)
+    start = t.saw(t.send(key(VK_D, "d")), MOVE, FWD | RIGHT)
+    t.delay(1.0)
+    continuous(t, start, MOVE, FWD | RIGHT, "two held keys did not stay a diagonal")
+    mark = t.send(key(VK_D, "d", down=False))
+    assert t.saw(mark, MOVE, FWD) - mark <= 2, "releasing one of two keys did not leave the other"
+    released(t, key(VK_W, "w", down=False), MOVE, "the second release was delayed")
+    print("win32 key reports: repeats, releases without a character, two keys at once")
+
+    # Shift is a key of its own here: its press must not be anything by itself.
+    t.send(key(VK_SHIFT, state=SHIFT_DOWN))
+    t.saw(t.send(key(VK_W, "W", state=SHIFT_DOWN)), FWD | SPRINT, FWD | SPRINT)
+    released(t, key(VK_W, "W", down=False, state=SHIFT_DOWN), FWD | SPRINT, "sprint release was delayed")
+    t.send(key(VK_SHIFT, down=False))
+    start = t.saw(t.send(key(VK_LEFT, state=EXTENDED)), TURN_LEFT, TURN_LEFT)
+    t.delay(0.5)
+    continuous(t, start, TURN_LEFT, TURN_LEFT, "a held arrow key stopped although it was not released")
+    released(t, key(VK_LEFT, down=False, state=EXTENDED), TURN_LEFT, "arrow key release was delayed")
+    print("win32 key reports: Shift sprints, arrow keys hold and release")
+
+    t.send(key(VK_ESC, 27))
+    halted(t, "the Esc key did not open the menu")
+    t.send(key(VK_ESC, 27, down=False) + key(VK_ESC, 27))
+    t.ticks(6)
+    t.send(key(VK_ESC, 27, down=False))
+
+    # An ESC that comes without a key is the start of an escape code, never the
+    # Esc key, and what follows it belongs to that code, not to the keyboard.
+    settings = t.home / ".portal-c" / "mouse"
+    for code in ("\x1b[0n", "\x1b[<35;40;12M", "\x1b[?1;2c"):
+        before = len(t.rows)
+        t.send(packed(code))
+        t.ticks(12)
+        assert len(t.rows) - before >= 12
+    assert not settings.exists(), "the characters of a packed escape code were taken for key presses"
+    start = t.saw(t.send(key(0, "w") + key(0, "w", down=False)), MOVE, FWD)  # text without a key still types
+    brake(t, key(0, "b"))
+    print("win32 key reports: Esc key, escape codes and text packed as key events")
+
+    # The mode must not outlive the game: the shell would get key reports.
+    t.delay(1.2)
+    log = (t.home / "perf.log").read_text()
+    assert "key-up=win32" in log, "the log does not say that key releases are reported: " + log[-200:]
+    t.proc.send_signal(signal.SIGTERM)
+    deadline = time.monotonic() + 2
+    while t.proc.poll() is None and time.monotonic() < deadline:
+        try:
+            t.pump()
+        except AssertionError:
+            break
+    try:
+        t.pump(0.2)
+    except AssertionError:
+        pass
+    assert not t.win32, "key reports were left on when the game ended"
+    print("win32 key reports: logged, and turned off when the game ends")
+
+
+def main():
+    for test, win32 in ((run, False), (test_win32, True)):
+        terminal = None
+        with tempfile.TemporaryDirectory(prefix="input-e2e-", dir=ROOT) as directory:
+            try:
+                terminal = Terminal(directory, win32)
+                terminal.until(lambda: len(terminal.rows) >= 3, "game did not start")
+                test(terminal)
+            finally:
+                if terminal is not None:
+                    terminal.close()
+    print("terminal input end to end: ALL PASSED")
+
+
+if __name__ == "__main__":
+    main()

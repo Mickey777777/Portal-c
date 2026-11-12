@@ -12,6 +12,7 @@
 #include "term.h"
 
 #include <errno.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,15 +42,40 @@ static size_t g_outlen, g_outcap;
 static const char SEQ_ENTER[] = "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[>3p";
 /* click + any-motion tracking, SGR extended coordinates */
 static const char SEQ_MOUSE_ON[] = "\x1b[?1000h\x1b[?1003h\x1b[?1006h\x1b[?1004h"; /* + focus events */
+/* ... and key reports off (see term_key_reports): left on, they would turn every
+ * key typed at the shell into an escape code */
 static const char SEQ_LEAVE[] =
-    "\x1b[>1p\x1b[<u\x1b[<u\x1b[?1004l\x1b[?1000l\x1b[?1003l\x1b[?1006l\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l";
+    "\x1b[>1p\x1b[<u\x1b[<u\x1b[?9001l\x1b[?1004l\x1b[?1000l\x1b[?1003l\x1b[?1006l\x1b[0m\x1b[?7h\x1b[?25h"
+    "\x1b[?1049l";
 
 /* Does the terminal know REP (CSI n b, "repeat the last character")?  It
  * turns a run of equal cells into a handful of bytes, but a terminal that
- * ignores it would lose those cells - so ask: write one blank, repeat it three
- * times and request the cursor position.  Column 5 means REP works. */
-static volatile sig_atomic_t g_rep;  /* 0 not known (do not use), 1 yes, -1 no */
+ * ignores it would lose those cells - so ask: write one character, repeat it
+ * three times and request the cursor position.  Column 5 means REP works.
+ *
+ * One answer is not enough.  macOS Terminal and tmux 3.4 repeat a single-byte
+ * character but do nothing after a multi-byte one, and most runs in the
+ * picture are block glyphs: every cell after such a run then lands too far
+ * left.  So ask twice, with a blank in row 1 and with a full block in row 2;
+ * the row of the answer says which question it belongs to. */
+static volatile sig_atomic_t g_rep;       /* single-byte characters: 0 not known (do not use), 1 yes, -1 no */
+static volatile sig_atomic_t g_rep_glyph; /* multi-byte characters (block glyphs): likewise */
+static const char SEQ_REP_BLANK[] = "\x1b[1;1H \x1b[3b\x1b[6n";
+static const char SEQ_REP_GLYPH[] = "\x1b[2;1H\xe2\x96\x88\x1b[3b\x1b[6n\r\x1b[2K"; /* ... and wipe the blocks again */
 static volatile sig_atomic_t g_sync; /* synchronized output (mode 2026): 0 not known, 1 yes, -1 no */
+static pthread_mutex_t g_out_mu = PTHREAD_MUTEX_INITIALIZER; /* held while a frame is written: nothing may land inside it */
+
+/* Key presses AND releases, which a terminal does not tell by itself.  Two
+ * protocols do; a terminal that knows neither ignores both requests.
+ *   - kitty keyboard protocol: push flags 1|2|8 (disambiguate, press / repeat /
+ *     release events, all keys as escape codes), then ask which flags are in
+ *     effect now (kitty, Ghostty, iTerm2, foot, WezTerm, ...).
+ *   - win32-input-mode (mode 9001): every key arrives as a Windows key event,
+ *     down or up (Windows Terminal, also through OpenSSH for Windows); then ask
+ *     whether that mode is on. */
+static const char SEQ_KEYS_ON[] = "\x1b[>11u\x1b[?u\x1b[?9001h\x1b[?9001$p";
+static const char SEQ_KEYS_OFF[] = "\x1b[<u\x1b[?9001l";
+static bool g_key_reports;
 
 void term_mode_report(int mode, int value) /* answer to "is mode N known?" (input thread) */
 {
@@ -61,8 +87,9 @@ void term_mode_report(int mode, int value) /* answer to "is mode N known?" (inpu
 const char *term_caps(void)
 {
     static char buf[48];
-    snprintf(buf, sizeof buf, "repeat=%s sync=%s", g_rep > 0 ? "yes" : g_rep < 0 ? "no" : "unknown",
-             g_sync > 0 ? "yes" : g_sync < 0 ? "no" : "unknown");
+    /* "ascii": blanks are repeated, block glyphs are written out one by one */
+    const char *rep = g_rep > 0 ? (g_rep_glyph > 0 ? "yes" : "ascii") : g_rep < 0 ? "no" : "unknown";
+    snprintf(buf, sizeof buf, "repeat=%s sync=%s", rep, g_sync > 0 ? "yes" : g_sync < 0 ? "no" : "unknown");
     return buf;
 }
 
@@ -70,6 +97,8 @@ void term_cursor_report(int row, int col) /* called from the input thread */
 {
     if (g_rep == 0 && row == 1 && (col == 5 || col == 2))
         g_rep = col == 5 ? 1 : -1;
+    if (g_rep_glyph == 0 && row == 2) /* anything but "one block and three more": write glyphs out */
+        g_rep_glyph = col == 5 ? 1 : -1;
 }
 
 static void raw_on(void)
@@ -86,8 +115,12 @@ static void raw_on(void)
     if (g_mouse)
         write_all(STDOUT_FILENO, SEQ_MOUSE_ON, sizeof SEQ_MOUSE_ON - 1);
     if (g_rep == 0 && !getenv("PORTAL_C_NOREP"))
-        write_all(STDOUT_FILENO, "\x1b[1;1H \x1b[3b\x1b[6n", sizeof "\x1b[1;1H \x1b[3b\x1b[6n" - 1);
+        write_all(STDOUT_FILENO, SEQ_REP_BLANK, sizeof SEQ_REP_BLANK - 1);
+    if (g_rep_glyph == 0 && !g_ascii && !getenv("PORTAL_C_NOREP"))
+        write_all(STDOUT_FILENO, SEQ_REP_GLYPH, sizeof SEQ_REP_GLYPH - 1);
     write_all(STDOUT_FILENO, "\x1b[?2026$p", 9); /* does it know synchronized output? */
+    if (g_key_reports) /* back from Ctrl-Z in the middle of a game */
+        write_all(STDOUT_FILENO, SEQ_KEYS_ON, sizeof SEQ_KEYS_ON - 1);
     g_raw = 1;
     g_full_redraw = true;
 }
@@ -708,7 +741,7 @@ void scr_flush(void)
     bool rev = false;                  /* ... shown the other way round (reverse video)       */
     uint32_t run_ch = 0;               /* last character written, and how often it repeats */
     int run_n = 0;
-    bool rep = g_rep == 1;
+    bool rep = g_rep == 1, rep_glyph = g_rep_glyph == 1;
     int fill_to = -1; /* unchanged cells up to here are rewritten: cheaper than moving the cursor */
     for (int y = 0; y < scr_h; y++) {
         fill_to = -1;
@@ -796,7 +829,7 @@ void scr_flush(void)
                 ch = '?';
             /* the same character again, right next to the last one, in the same
              * colours: count it and send one "repeat" for the whole run */
-            if (rep && run_ch == ch && cy == y && cx == x && sat == cat && !fgc && !bgc) {
+            if ((ch < 0x80 ? rep : rep_glyph) && run_ch == ch && cy == y && cx == x && sat == cat && !fgc && !bgc) {
                 run_n++;
                 *f = *b;
                 cx = x + 1;
@@ -882,16 +915,33 @@ void scr_flush(void)
             g_first_ms = g_sent_ms;
         __atomic_fetch_add(&g_inflight, 1, __ATOMIC_SEQ_CST);
         __atomic_store_n(&g_ring_head, (head + 1) & (RING - 1), __ATOMIC_SEQ_CST);
+        pthread_mutex_lock(&g_out_mu);
         write_all(STDOUT_FILENO, g_out, g_outlen); /* everything is noted before the answer can arrive */
+        pthread_mutex_unlock(&g_out_mu);
     }
 }
 
-/* Kitty keyboard protocol: flags 1|2|8 = disambiguate + press/repeat/release
- * events + all keys as escape codes.  Terminals without support ignore it. */
-void term_kitty_keys(bool on)
+/* Called by the input thread when all it holds is one ESC byte: the Esc key,
+ * or the start of an escape code whose rest is still under way.  The bytes of
+ * a terminal arrive in the order it sent them, so make it send something now
+ * (its device attributes, which every terminal answers): if that answer comes
+ * right behind the ESC, nothing belonged to it and it was the key.  While a
+ * frame is being written there is no need - the status report that ends every
+ * frame is answered behind the ESC just the same. */
+void term_ask_after_esc(void)
 {
-    if (on) /* push our flags, then ask whether the terminal understood them */
-        write_all(STDOUT_FILENO, "\x1b[>11u\x1b[?u", 10);
+    if (!g_raw || pthread_mutex_trylock(&g_out_mu) != 0)
+        return;
+    ssize_t r = write(STDOUT_FILENO, "\x1b[c", 3);
+    (void)r;
+    pthread_mutex_unlock(&g_out_mu);
+}
+
+void term_key_reports(bool on)
+{
+    g_key_reports = on;
+    if (on)
+        write_all(STDOUT_FILENO, SEQ_KEYS_ON, sizeof SEQ_KEYS_ON - 1);
     else
-        write_all(STDOUT_FILENO, "\x1b[<u", 4);
+        write_all(STDOUT_FILENO, SEQ_KEYS_OFF, sizeof SEQ_KEYS_OFF - 1);
 }

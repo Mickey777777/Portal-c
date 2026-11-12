@@ -31,7 +31,7 @@ int      term_init(void);
 void     term_restore(void);
 void     term_suspend(void);
 bool     term_check_resize(void);
-void     term_kitty_keys(bool on); /* key press/release reporting (kitty protocol) */
+void     term_key_reports(bool on); /* key press/release reporting (kitty protocol, win32-input-mode) */
 bool     term_frame_ready(void);   /* flow control: may the next frame be sent?   */
 void     term_frame_ack(void);     /* the terminal answered a status report       */
 int      term_ack_fd(void);        /* eventfd that becomes readable on every ack   */
@@ -44,6 +44,7 @@ int      term_rgb256(uint32_t rgb);  /* nearest xterm-256 palette index */
 void     term_cursor_report(int row, int col); /* answer to a cursor position request (input thread) */
 void     term_mode_report(int mode, int value); /* answer to a mode request (input thread)           */
 const char *term_caps(void);       /* what the terminal turned out to support        */
+void     term_ask_after_esc(void); /* a lone ESC arrived: have the terminal say something (input thread) */
 uint32_t term_pal_rgb(int idx);         /* xterm-256 palette entry -> 0xRRGGBB            */
 int      term_block_mask(uint32_t ch);  /* 2x2 coverage of a block glyph (1 TL, 2 TR, 4 BL, 8 BR), -1 = none */
 uint32_t term_block_glyph(int mask);    /* block glyph with that coverage                 */
