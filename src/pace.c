@@ -8,10 +8,9 @@
  */
 #include "pace.h"
 
-#include <string.h>
-
-#define PROBE_MS 5000 /* a level that fails this soon after it was stepped up to was the step too far */
-#define HELD_MS 10000 /* how long the link's speed measured at a limit keeps a higher level from being tried */
+#define PROBE_MS  5000  /* a level that fails this soon after it was stepped up to was the step too far */
+#define REPEAT_MS 60000 /* a level that fails again this soon after its bar ended is barred for twice as long */
+#define HELD_MS   10000 /* how long the link's speed measured at a limit keeps a higher level from being tried */
 
 const PaceLoad PACE_LOAD[PACE_LEVELS] = {
     { 1, 0, false, 1.00f }, { 1, 0, true, 0.76f }, { 1, 2, false, 0.72f },
@@ -60,10 +59,13 @@ int pace_second(Pace *p, const PaceSecond *s, bool adapt)
             if (to == p->level)
                 return link;
         }
-        /* Every failure doubles the time before this level is tried again - but
-         * a level passed on the way down has not had its try. */
+        /* A level that fails is left alone for a while, twice as long each time
+         * it fails again soon after it was let back in: that is a link too slow
+         * for it.  Failures further apart are each the first.  A level passed
+         * on the way down has not had its try. */
         if (!passing) {
-            p->ban_for[p->level] = p->ban_for[p->level] ? (p->ban_for[p->level] < 240000 ? p->ban_for[p->level] * 2 : 480000) : 30000;
+            bool repeat = p->ban_for[p->level] && now < p->ban_until[p->level] + REPEAT_MS;
+            p->ban_for[p->level] = repeat ? (p->ban_for[p->level] < 240000 ? p->ban_for[p->level] * 2 : 480000) : 30000;
             p->ban_until[p->level] = now + p->ban_for[p->level];
         }
         p->peak *= PACE_LOAD[to].cost / PACE_LOAD[p->level].cost;
@@ -76,11 +78,8 @@ int pace_second(Pace *p, const PaceSecond *s, bool adapt)
         return link;
     }
     p->good_secs++;
-    if (p->level == 0) {
-        if (p->good_secs > 90)
-            memset(p->ban_for, 0, sizeof p->ban_for); /* a long time without trouble: forget old failures */
+    if (p->level == 0)
         return link;
-    }
     /* Running smoothly.  One step back up when it is not barred and - as long as
      * the link's capacity is known from a recent limit - should fit into it.
      * That figure is not trusted for long: a stall of the network looks like a

@@ -160,6 +160,25 @@ static void test_two_slow_seconds(void)
           "level %d after two slow seconds needs more than the link carries", p.level);
 }
 
+/* Stalls that come minutes apart are each treated like the first. */
+static void test_stalls_minutes_apart(void)
+{
+    Pace p = { 0 };
+    int full = -1;
+    for (int round = 0; round < 3; round++) {
+        for (int s = 0; s < 100; s++)
+            turn(&p, FAST);
+        turn(&p, STALL);
+        turn(&p, STALL);
+    }
+    for (int s = 1; s <= 600 && full < 0; s++) {
+        turn(&p, FAST);
+        if (p.level == 0)
+            full = s;
+    }
+    CHECK(full >= 0 && full <= 35, "full detail again %d seconds after the third stall", full);
+}
+
 int main(void)
 {
     test_fast_link();
@@ -170,6 +189,7 @@ int main(void)
     test_short_stall();
     test_one_slow_second();
     test_two_slow_seconds();
+    test_stalls_minutes_apart();
     printf("picture level: %s (%d failures)\n", failures ? "FAILED" : "ALL PASSED", failures);
     return failures ? 1 : 0;
 }
