@@ -138,6 +138,28 @@ static void test_short_stall(void)
     CHECK(full >= 0 && full <= 35, "full detail again %d seconds after a two-second stall", full);
 }
 
+/* One slow second on a level that has been running costs detail, not frames. */
+static void test_one_slow_second(void)
+{
+    Pace p = { 0 };
+    for (int s = 0; s < 60; s++)
+        turn(&p, FAST);
+    second(&p, 19, 16212, 4500000, 26362); /* a player's log: Wi-Fi stalled while little was being sent */
+    CHECK(target_of(&p) == 60, "%d fps after a single slow second", target_of(&p));
+}
+
+/* ... and when the next second is slow too, the level follows the link at once. */
+static void test_two_slow_seconds(void)
+{
+    Pace p = { 0 };
+    for (int s = 0; s < 60; s++)
+        turn(&p, FAST);
+    turn(&p, SLOW);
+    turn(&p, SLOW);
+    CHECK((float)FULL * PACE_LOAD[p.level].cost <= (float)SLOW,
+          "level %d after two slow seconds needs more than the link carries", p.level);
+}
+
 int main(void)
 {
     test_fast_link();
@@ -146,6 +168,8 @@ int main(void)
     test_climbs_step_by_step();
     test_tries_again_soon();
     test_short_stall();
+    test_one_slow_second();
+    test_two_slow_seconds();
     printf("picture level: %s (%d failures)\n", failures ? "FAILED" : "ALL PASSED", failures);
     return failures ? 1 : 0;
 }

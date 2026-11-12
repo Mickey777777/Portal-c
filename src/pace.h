@@ -32,6 +32,7 @@ typedef struct {
     int good_secs;
     float held;                                  /* bytes per second the link delivered when it last was the limit */
     uint64_t held_at;
+    uint64_t slow_at, rose_at, fell_at;          /* the last second the link was the limit; the last step up, and down */
 } Pace;
 
 /* One second of play. */

@@ -10,6 +10,7 @@
 
 #include <string.h>
 
+#define PROBE_MS 5000 /* a level that fails this soon after it was stepped up to was the step too far */
 #define HELD_MS 10000 /* how long the link's speed measured at a limit keeps a higher level from being tried */
 
 const PaceLoad PACE_LOAD[PACE_LEVELS] = {
@@ -38,6 +39,10 @@ int pace_second(Pace *p, const PaceSecond *s, bool adapt)
         return link;
     p->peak = (float)bytes > p->peak * 0.95f ? (float)bytes : p->peak * 0.95f;
     if (limited) {
+        bool again = p->slow_at && now - p->slow_at < 2500;     /* the second before was like this too */
+        bool probe = p->rose_at && now - p->rose_at < PROBE_MS; /* this level was only just stepped up to */
+        bool passing = p->fell_at && now - p->fell_at < 2500;   /* ... or come down to, a second ago */
+        p->slow_at = now;
         p->good_secs = 0;
         if (p->level >= PACE_LEVELS - 1)
             return link;
@@ -46,11 +51,24 @@ int pace_second(Pace *p, const PaceSecond *s, bool adapt)
         int to = p->level + 1;
         while (to < PACE_LEVELS - 1 && PACE_LOAD[to].cost > fits)
             to++;
-        /* every failure doubles the time before this level is tried again */
-        p->ban_for[p->level] = p->ban_for[p->level] ? (p->ban_for[p->level] < 240000 ? p->ban_for[p->level] * 2 : 480000) : 30000;
-        p->ban_until[p->level] = now + p->ban_for[p->level];
+        if (!again && !probe) {
+            /* One slow second on a level that has been running is as likely a
+             * hiccup of the network as the link's speed: it costs detail, and
+             * frames only when the next second says the same. */
+            while (to > p->level && PACE_LOAD[to].div != PACE_LOAD[p->level].div)
+                to--;
+            if (to == p->level)
+                return link;
+        }
+        /* Every failure doubles the time before this level is tried again - but
+         * a level passed on the way down has not had its try. */
+        if (!passing) {
+            p->ban_for[p->level] = p->ban_for[p->level] ? (p->ban_for[p->level] < 240000 ? p->ban_for[p->level] * 2 : 480000) : 30000;
+            p->ban_until[p->level] = now + p->ban_for[p->level];
+        }
         p->peak *= PACE_LOAD[to].cost / PACE_LOAD[p->level].cost;
         p->level = to;
+        p->fell_at = now;
         return link;
     }
     if (fps < target - 2) { /* short of frames, but not because of the link's speed (a stall, a far link warming up) */
@@ -74,6 +92,7 @@ int pace_second(Pace *p, const PaceSecond *s, bool adapt)
         return link;
     p->peak *= PACE_LOAD[to].cost / PACE_LOAD[p->level].cost;
     p->level = to;
+    p->rose_at = now;
     p->good_secs = 0;
     return link;
 }
