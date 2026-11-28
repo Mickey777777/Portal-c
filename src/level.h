@@ -7,6 +7,9 @@
 #include "game.h"
 #include <time.h>
 
+/* Capacity for a serialized level, including metadata and the terminator. */
+#define LEVEL_TEXT_CAP ((size_t)(LV_MAX_W + 2) * LV_MAX_H + 1024)
+
 typedef struct {
     char file[128];
     char path[PATH_CAP];

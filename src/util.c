@@ -209,3 +209,12 @@ void id_to_filename(const char *id, char *out, size_t cap)
     }
     out[i] = '\0';
 }
+
+/* Copy a filename and remove its final extension. */
+void file_stem(const char *file, char *out, size_t cap)
+{
+    snprintf(out, cap, "%s", file);
+    char *dot = strrchr(out, '.');
+    if (dot)
+        *dot = '\0';
+}

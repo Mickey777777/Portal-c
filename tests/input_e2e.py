@@ -25,10 +25,13 @@ GAME = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / "portal-c").resolve()
 
 
 class Terminal:
-    def __init__(self, directory, win32=False):
+    def __init__(self, directory, win32=False, mouse=False, pixels=None, cell=(8, 16)):
         self.home = Path(directory)
         self.knows_win32 = win32        # Windows Terminal: mode 9001 turns keys into press/release reports
         self.win32 = False              # ... and that mode is on
+        self.knows_pixels = pixels      # mode 1016 (mouse reports in pixels): None = no answer, False = "unknown mode"
+        self.pixels = False             # ... and that mode is on
+        self.cell = cell                # the answer to "how big is a cell" (CSI 16 t), None = no answer
         self.answers_attributes = True  # a terminal answers "what are you?" (ESC [ c)
         self.holding = False            # see split(): answers wait behind unfinished input
         self.held = b""
@@ -42,11 +45,13 @@ class Terminal:
                    PORTAL_C_JOYSTICK=str(Path(directory) / "no-joystick"))
         env.pop("PORTAL_C_AUTOPILOT", None)
         self.proc = subprocess.Popen(
-            [str(GAME), "--play", str(ROOT / "levels/01_first_rift.lvl"),
-             "--no-mouse", "--ascii"], stdin=slave, stdout=slave, stderr=slave,
+            [str(GAME), "--play", str(ROOT / "levels/01_first_rift.lvl")] + ([] if mouse else ["--no-mouse"]) +
+            ["--ascii"], stdin=slave, stdout=slave, stderr=slave,
             env=env, cwd=ROOT, start_new_session=True)
         os.close(slave)
         self.rows = []
+        self.yaws = []
+        self.pixels_asked = False
         self.output = b""
         self.reader = None
         self.partial = ""
@@ -69,13 +74,21 @@ class Terminal:
                 if on != off:
                     self.win32 = on > off
                     self.output = self.output.replace(b"\x1b[?9001h", b"").replace(b"\x1b[?9001l", b"")
+            on, off = self.output.rfind(b"\x1b[?1016h"), self.output.rfind(b"\x1b[?1016l")
+            if on != off:
+                self.pixels = on > off and bool(self.knows_pixels)
+                self.pixels_asked = self.pixels_asked or on > off
+                self.output = self.output.replace(b"\x1b[?1016h", b"").replace(b"\x1b[?1016l", b"")
             # Match across read boundaries; answer only complete queries.
             for query, reply in ((b"\x1b[5n", b"\x1b[0n"),
                                  (b"\x1b[6n", b"\x1b[1;5R"),
                                  (b"\x1b[c", b"\x1b[?1;2c" if self.answers_attributes else b""),
                                  (b"\x1b[?2026$p", b"\x1b[?2026;2$y"),
                                  (b"\x1b[?9001$p", b"\x1b[?9001;%d$y" %
-                                  ((1 if self.win32 else 2) if self.knows_win32 else 0))):
+                                  ((1 if self.win32 else 2) if self.knows_win32 else 0)),
+                                 (b"\x1b[?1016$p", b"" if self.knows_pixels is None else b"\x1b[?1016;%d$y" %
+                                  ((1 if self.pixels else 2) if self.knows_pixels else 0)),
+                                 (b"\x1b[16t", b"\x1b[6;%d;%dt" % (self.cell[1], self.cell[0]) if self.cell else b"")):
                 while query in self.output:
                     self.output = self.output.replace(query, b"", 1)
                     if self.holding:
@@ -93,6 +106,7 @@ class Terminal:
                 fields = line.split()
                 if fields:
                     self.rows.append((int(fields[0]), int(fields[-1])))
+                    self.yaws.append(float(fields[2]))
         if self.proc.poll() is not None:
             raise AssertionError("game exited unexpectedly (%s)" % self.proc.returncode)
 
@@ -447,12 +461,89 @@ def test_win32(t):
     print("win32 key reports: logged, and turned off when the game ends")
 
 
+def glide(t, x0, x1, y, step):
+    """The pointer moves from x0 to x1 (in the terminal's units: cells or pixels), a few reports a tick."""
+    x = x0
+    while x != x1:
+        x += step if x1 > x else -step
+        t.send(b"\x1b[<35;%d;%dM" % (x, y))  # motion, no button
+        t.delay(1 / 200)
+
+
+def turned(t, before):
+    t.ticks(20)  # the view catches up with the pointer
+    return t.yaws[-1] - before
+
+
+def test_pixel_mouse(t):
+    # The terminal knows mode 1016 and the size of a cell: the game switches it
+    # on and reads reports as pixels - 80 pixels are 10 cells of 8, not 80 cells.
+    t.until(lambda: t.pixels, "mode 1016 was not switched on")
+    t.delay(0.2)
+    t.send(b"\x1b[<35;300;200M")  # where the pointer is
+    t.ticks(20)
+    yaw = t.yaws[-1]
+    glide(t, 300, 380, 200, 2)
+    got, want = turned(t, yaw), 10 * 4.5 / 80  # a window width (80 cells) turns 4.5 rad
+    assert abs(got - want) < 0.01, "80 pixels turned the view %.3f rad, 10 cells should be %.3f" % (got, want)
+    t.delay(1.2)
+    log = (t.home / "perf.log").read_text()
+    assert "mouse=pixels" in log, "the performance log should say mouse=pixels: " + log[-200:]
+    # The mode must not outlive the game: the shell would get pixels where it expects cells.
+    t.proc.send_signal(signal.SIGTERM)
+    deadline = time.monotonic() + 2
+    while t.proc.poll() is None and time.monotonic() < deadline:
+        try:
+            t.pump()
+        except AssertionError:
+            break
+    try:
+        t.pump(0.2)
+    except AssertionError:
+        pass
+    assert not t.pixels, "mouse reports in pixels were left on when the game ended"
+    print("pixel mouse: mode 1016 switched on, 80 pixels turn the view by 10 cells, off again at the end")
+
+
+def test_cell_mouse(t):
+    # A terminal that does not know mode 1016: never asked to switch it on, and
+    # reports stay cells.
+    t.delay(0.5)
+    assert not t.pixels_asked, "mode 1016 was switched on in a terminal that does not know it"
+    t.send(b"\x1b[<35;30;12M")
+    t.ticks(20)
+    yaw = t.yaws[-1]
+    glide(t, 30, 40, 12, 1)
+    got, want = turned(t, yaw), 10 * 4.5 / 80
+    assert abs(got - want) < 0.01, "10 cells turned the view %.3f rad, should be %.3f" % (got, want)
+    print("cell mouse: a terminal without mode 1016 keeps reporting cells")
+
+
+def test_no_cell_size(t):
+    # The terminal knows the mode but not how big its cells are: pixels could
+    # not be turned into cells, so the mode stays off.
+    t.delay(0.8)
+    assert not t.pixels_asked, "mode 1016 was switched on without knowing the size of a cell"
+    print("pixel mouse: stays off while the size of a cell is not known")
+
+
 def main():
     for test, win32 in ((run, False), (test_win32, True)):
         terminal = None
         with tempfile.TemporaryDirectory(prefix="input-e2e-", dir=ROOT) as directory:
             try:
                 terminal = Terminal(directory, win32)
+                terminal.until(lambda: len(terminal.rows) >= 3, "game did not start")
+                test(terminal)
+            finally:
+                if terminal is not None:
+                    terminal.close()
+    for test, pixels, cell in ((test_pixel_mouse, True, (8, 16)), (test_cell_mouse, False, (8, 16)),
+                               (test_no_cell_size, True, None)):
+        terminal = None
+        with tempfile.TemporaryDirectory(prefix="input-e2e-", dir=ROOT) as directory:
+            try:
+                terminal = Terminal(directory, mouse=True, pixels=pixels, cell=cell)
                 terminal.until(lambda: len(terminal.rows) >= 3, "game did not start")
                 test(terminal)
             finally:

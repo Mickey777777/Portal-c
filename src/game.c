@@ -7,6 +7,14 @@
  * partner rift, and its position, velocity and view direction are rotated by
  * the angle between the two faces - so momentum is conserved ("fling").
  *
+ * Rifts on floors and ceilings: over a linked one the floor (ceiling) does not
+ * hold the player, who sinks (rises) into it, is drawn to its middle and goes
+ * through once the eye crosses it.  The turn from one rift to the other is
+ * then one in three dimensions, so the speed of a fall becomes the speed of
+ * a flight out of a wall.  Out of a wall, such a flight leaves a little
+ * upwards (LIFT): walls are low, and without it a fall could only ever carry
+ * you a few cells, however fast it was.
+ *
  * Nothing here depends on time or randomness: the same level + the same
  * per-tick input always gives the same run (replays rely on this).
  */
@@ -27,8 +35,14 @@
 #define JUMP_V    4.4f
 #define PAD_V     5.0f
 #define PAD_H     10.0f
+#define PAD_UP_V  12.0f  /* the pad that throws you straight up */
+#define VZ_MAX    18.0f  /* falling never gets faster than this */
 #define Z_MAX     (WALL_H - 0.8f)
 #define HOLD_DIST 0.6f
+#define RIFT_CATCH 0.34f /* a floor / ceiling rift takes you when your centre is this close to its middle */
+#define FUNNEL    0.05f  /* ... and draws you to its middle by this much per tick */
+#define LIFT_C    0.940f /* out of a wall after a floor / ceiling rift: the flight */
+#define LIFT_S    0.342f /* leaves 20 degrees upwards                               */
 
 /* ---- tiles ------------------------------------------------------------- */
 
@@ -87,6 +101,15 @@ void game_face_center(const Portal *p, float *cx, float *cy)
     *cy = (float)p->y + 0.5f + 0.5f * (float)p->ny;
 }
 
+/* Signed distance from the face and distance along its horizontal axis. */
+static void portal_local(const Portal *p, float x, float y, float *s, float *u)
+{
+    float fx, fy;
+    game_face_center(p, &fx, &fy);
+    *s = (x - fx) * (float)p->nx + (y - fy) * (float)p->ny;
+    *u = (x - fx) * (float)-p->ny + (y - fy) * (float)p->nx;
+}
+
 /* rotation that maps "into rift `from`" (-n_from) onto "out of the other" (+n_to) */
 static void portal_rot(const Game *g, int from, float *c, float *s)
 {
@@ -119,22 +142,88 @@ void game_portal_xform(const Game *g, int from, float *x, float *y, float *dx, f
     }
 }
 
+void game_rift_frame(const Portal *p, float c[3], float n[3], float up[3], float right[3])
+{
+    if (p->nz) { /* lies on the floor (nz = 1) or the ceiling (nz = -1) of its cell */
+        c[0] = (float)p->x + 0.5f;
+        c[1] = (float)p->y + 0.5f;
+        c[2] = p->nz > 0 ? 0.0f : WALL_H;
+        n[0] = n[1] = 0.0f;
+        n[2] = (float)p->nz;
+        up[0] = (float)p->ux;
+        up[1] = (float)p->uy;
+    } else {
+        game_face_center(p, &c[0], &c[1]);
+        c[2] = RIFT_ZC;
+        n[0] = (float)p->nx;
+        n[1] = (float)p->ny;
+        n[2] = 0.0f;
+        up[0] = up[1] = 0.0f;
+    }
+    up[2] = p->nz ? 0.0f : 1.0f;
+    right[0] = up[1] * n[2] - up[2] * n[1];
+    right[1] = up[2] * n[0] - up[0] * n[2];
+    right[2] = up[0] * n[1] - up[1] * n[0];
+}
+
+/* Into one rift, out of the other: what goes in along -n comes out along +n,
+ * the tops are matched, and left and right swap like in a mirror turned
+ * round (a rotation: nothing is ever mirrored). */
+static void rift_map(const float na[3], const float ua[3], const float ra[3], const float nb[3], const float ub[3],
+                     const float rb[3], float v[3])
+{
+    float ln = v[0] * na[0] + v[1] * na[1] + v[2] * na[2];
+    float lu = v[0] * ua[0] + v[1] * ua[1] + v[2] * ua[2];
+    float lr = v[0] * ra[0] + v[1] * ra[1] + v[2] * ra[2];
+    for (int i = 0; i < 3; i++)
+        v[i] = -ln * nb[i] + lu * ub[i] - lr * rb[i];
+}
+
+void game_portal_xform3(const Game *g, int from, float p[3], float d[3])
+{
+    float ca[3], na[3], ua[3], ra[3], cb[3], nb[3], ub[3], rb[3];
+    game_rift_frame(&g->p[from], ca, na, ua, ra);
+    game_rift_frame(&g->p[from ^ 1], cb, nb, ub, rb);
+    if (p) {
+        float q[3] = { p[0] - ca[0], p[1] - ca[1], p[2] - ca[2] };
+        rift_map(na, ua, ra, nb, ub, rb, q);
+        for (int i = 0; i < 3; i++)
+            p[i] = cb[i] + q[i];
+    }
+    if (d)
+        rift_map(na, ua, ra, nb, ub, rb, d);
+}
+
 /* Can a circle at (x,y) move into wall cell (cx,cy) because a linked rift on
  * the face it is standing in front of opens it? */
 static bool portal_passable(const Game *g, int cx, int cy, float x, float y, float r)
 {
     for (int k = 0; k < MAX_PORTALS; k++) {
         const Portal *p = &g->p[k];
-        if (!game_linked(g, k) || p->x != cx || p->y != cy)
+        if (!game_linked(g, k) || p->nz || p->x != cx || p->y != cy)
             continue;
-        float fx, fy;
-        game_face_center(p, &fx, &fy);
-        float s = (x - fx) * (float)p->nx + (y - fy) * (float)p->ny;
-        float u = (x - fx) * (float)-p->ny + (y - fy) * (float)p->nx;
+        float s, u;
+        portal_local(p, x, y, &s, &u);
         if (s > -0.05f && fabsf(u) < 0.5f - r + 0.02f)
             return true;
     }
     return false;
+}
+
+/* The linked floor (nz = 1) or ceiling (nz = -1) rift whose middle a centre
+ * at (x,y) is close enough to to be taken by it, or -1. */
+static int flat_rift(const Game *g, float x, float y, int nz)
+{
+    int cx = (int)floorf(x), cy = (int)floorf(y);
+    for (int k = 0; k < MAX_PORTALS; k++) {
+        const Portal *p = &g->p[k];
+        if (p->nz != nz || p->x != cx || p->y != cy || !game_linked(g, k))
+            continue;
+        float dx = x - ((float)cx + 0.5f), dy = y - ((float)cy + 0.5f);
+        if (dx * dx + dy * dy < RIFT_CATCH * RIFT_CATCH)
+            return k;
+    }
+    return -1;
 }
 
 /* ---- collision ---------------------------------------------------------- */
@@ -177,41 +266,92 @@ static void win(Game *g)
         g->at_exit = true;
         return;
     }
-    if (!g->won) {
-        g->won = true;
-        g->win_tick = g->tick;
-        g->fx |= FX_WIN;
-    }
+    game_finish(g, 0);
 }
 
-/* Centre crossed a rift face: carry the player to the partner rift. */
-static bool try_teleport(Game *g)
+/* Through rift `from` when one of its ends lies flat: the eye, the velocity
+ * and the view all turn in three dimensions. */
+static void teleport3(Game *g, int from)
+{
+    const Portal *b = &g->p[from ^ 1];
+    float cy = cosf(g->yaw), sy = sinf(g->yaw), cp = cosf(g->pitch), sp = sinf(g->pitch);
+    float e[3] = { g->px, g->py, g->pz + EYE_H }, v[3] = { g->vx, g->vy, g->vz };
+    float f[3] = { cy * cp, sy * cp, sp }, u[3] = { -cy * sp, -sy * sp, cp }; /* where you look, the top of your view */
+    game_portal_xform3(g, from, e, v);
+    game_portal_xform3(g, from, NULL, f);
+    game_portal_xform3(g, from, NULL, u);
+    float c[3], n[3], up[3], r[3];
+    game_rift_frame(b, c, n, up, r);
+    if (b->nz) { /* out of a floor or a ceiling: just clear of it, inside its rim */
+        float ox = e[0] - c[0], oy = e[1] - c[1], o = sqrtf(ox * ox + oy * oy), lim = RIFT_R - PLAYER_R;
+        if (o > lim) {
+            e[0] = c[0] + ox * lim / o;
+            e[1] = c[1] + oy * lim / o;
+        }
+        e[2] = c[2] + n[2] * 0.01f;
+        /* the view turns with you, and then stands upright again: keep the
+         * way it looks and the side that was the top of the screen */
+        float hx = f[0] * u[2] - u[0] * f[2], hy = f[1] * u[2] - u[1] * f[2];
+        if (hx * hx + hy * hy > 1e-6f)
+            g->yaw = atan2f(hy, hx);
+        g->pitch = fminf(fmaxf(asinf(fminf(fmaxf(f[2], -1.0f), 1.0f)), -PITCH_MAX), PITCH_MAX);
+    } else { /* out of a wall (so in through a floor or a ceiling): upright, facing the way you fly */
+        float w = (e[0] - c[0]) * r[0] + (e[1] - c[1]) * r[1], lim = 0.5f - PLAYER_R - 0.03f;
+        w = fminf(fmaxf(w, -lim), lim);
+        e[0] = c[0] + n[0] * 0.01f + r[0] * w;
+        e[1] = c[1] + n[1] * 0.01f + r[1] * w;
+        e[2] = fminf(fmaxf(e[2], EYE_H), Z_MAX + EYE_H);
+        float out = v[0] * n[0] + v[1] * n[1];
+        if (out > 0.0f) { /* LIFT */
+            for (int i = 0; i < 2; i++)
+                v[i] += (LIFT_C - 1.0f) * out * n[i];
+            v[2] += LIFT_S * out;
+        }
+        g->yaw = atan2f(n[1], n[0]);
+        g->pitch = 0.0f;
+    }
+    g->px = e[0];
+    g->py = e[1];
+    g->pz = e[2] - EYE_H;
+    g->vx = v[0];
+    g->vy = v[1];
+    g->vz = fminf(fmaxf(v[2], -VZ_MAX), VZ_MAX);
+    g->ground = false;
+    g->beam = 0;
+    g->fx |= FX_TELEPORT;
+}
+
+/* Centre crossed a rift face: carry the player to the partner rift.
+ * 0 = no rift here, 1 = turned round the vertical, 2 = in three dimensions. */
+static int try_teleport(Game *g)
 {
     int cx = (int)floorf(g->px), cy = (int)floorf(g->py);
     if (!game_solid(g, cx, cy))
-        return false;
+        return 0;
     int best = -1;
     float best_s = -1e9f;
     for (int k = 0; k < MAX_PORTALS; k++) {
         const Portal *p = &g->p[k];
-        if (!game_linked(g, k) || p->x != cx || p->y != cy)
+        if (!game_linked(g, k) || p->nz || p->x != cx || p->y != cy)
             continue;
-        float fx, fy;
-        game_face_center(p, &fx, &fy);
-        float s = (g->px - fx) * (float)p->nx + (g->py - fy) * (float)p->ny;
-        float u = (g->px - fx) * (float)-p->ny + (g->py - fy) * (float)p->nx;
+        float s, u;
+        portal_local(p, g->px, g->py, &s, &u);
         if (s < 0 && s > best_s && fabsf(u) < 0.5f) {
             best = k;
             best_s = s;
         }
     }
     if (best < 0)
-        return false;
+        return 0;
+    if (g->p[best ^ 1].nz) {
+        teleport3(g, best);
+        return 2;
+    }
     game_portal_xform(g, best, &g->px, &g->py, &g->vx, &g->vy);
     g->yaw += game_portal_angle(g, best);
     g->yaw = atan2f(sinf(g->yaw), cosf(g->yaw));
     g->fx |= FX_TELEPORT;
-    return true;
+    return 1;
 }
 
 /* Pull the player towards the middle of a rift it is brushing against. */
@@ -219,12 +359,10 @@ static void portal_magnet(Game *g, int cx, int cy)
 {
     for (int k = 0; k < MAX_PORTALS; k++) {
         const Portal *p = &g->p[k];
-        if (!game_linked(g, k) || p->x != cx || p->y != cy)
+        if (!game_linked(g, k) || p->nz || p->x != cx || p->y != cy)
             continue;
-        float fx, fy;
-        game_face_center(p, &fx, &fy);
-        float s = (g->px - fx) * (float)p->nx + (g->py - fy) * (float)p->ny;
-        float u = (g->px - fx) * (float)-p->ny + (g->py - fy) * (float)p->nx;
+        float s, u;
+        portal_local(p, g->px, g->py, &s, &u);
         if (s < 0 || s > 0.5f || fabsf(u) > 0.5f)
             continue;
         float step = fminf(fabsf(u), 0.04f) * (u > 0 ? -1.0f : 1.0f);
@@ -286,7 +424,10 @@ static void move_player(Game *g)
                 sy = 0;
             }
         }
-        if (try_teleport(g)) {
+        int tele = try_teleport(g);
+        if (tele == 2)
+            break; /* out of a floor or a ceiling: the rest of the move is not along it */
+        if (tele) {
             /* the rest of this tick's motion continues in the rotated frame */
             float spd = sqrtf(g->vx * g->vx + g->vy * g->vy);
             if (spd > 0.0001f) {
@@ -562,19 +703,52 @@ static void update_cubes(Game *g)
 
 /* ---- shooting ------------------------------------------------------------ */
 
+/* the rift on the floor (nz = 1) or the ceiling (nz = -1) of a cell, or -1 */
+static int flat_at(const Game *g, int x, int y, int nz)
+{
+    for (int k = 0; k < MAX_PORTALS; k++) {
+        const Portal *p = &g->p[k];
+        if (p->on && p->nz == nz && p->x == x && p->y == y)
+            return k;
+    }
+    return -1;
+}
+
+/* A shot that went into rift k at (px,py,pz) flies on from the other end:
+ * its new start and way. */
+static void shot_through(const Game *g, int k, float px, float py, float pz, float *ox, float *oy, float *oz, float *dx,
+                         float *dy, float *slope)
+{
+    float p[3] = { px, py, pz }, d[3] = { *dx, *dy, *slope }, c[3], n[3], up[3], r[3];
+    game_portal_xform3(g, k, p, d);
+    game_rift_frame(&g->p[k ^ 1], c, n, up, r);
+    *ox = p[0] + n[0] * 0.001f;
+    *oy = p[1] + n[1] * 0.001f;
+    *oz = p[2] + n[2] * 0.001f;
+    float hl = sqrtf(d[0] * d[0] + d[1] * d[1]);
+    if (hl < 1e-4f) { /* straight up or down: the floor or ceiling of this very cell */
+        *dx = 1.0f;
+        *dy = 0.0f;
+        *slope = d[2] > 0.0f ? 1e4f : -1e4f;
+        return;
+    }
+    *dx = d[0] / hl;
+    *dy = d[1] / hl;
+    *slope = fminf(fmaxf(d[2] / hl, -1e4f), 1e4f);
+}
+
 /* Ray through the grid; it passes mesh and linked rifts.  The vertical
  * angle decides whether the shot reaches a wall or lands on the floor /
- * ceiling first (those never take a rift).  Returns true if the hit face
- * can take a rift. */
-bool game_trace_shot(const Game *g, float ox, float oy, float oz, float yaw, float pitch,
-                     int *hx, int *hy, int *nx, int *ny, float *ix, float *iy, float *iz)
+ * ceiling first; those only take a rift where they are white panels.
+ * Returns true if the hit face can take a rift. */
+bool game_trace_shot(const Game *g, float ox, float oy, float oz, float yaw, float pitch, ShotHit *h)
 {
     float dx = cosf(yaw), dy = sinf(yaw), slope = tanf(pitch);
-    *hx = *hy = -1;
-    *nx = *ny = 0;
-    *ix = ox;
-    *iy = oy;
-    *iz = oz;
+    memset(h, 0, sizeof *h);
+    h->x = h->y = -1;
+    h->ix = ox;
+    h->iy = oy;
+    h->iz = oz;
     for (int depth = 0; depth < 4; depth++) {
         /* distance (horizontal) until the floor or the ceiling is hit */
         float tv = slope < -1e-4f ? oz / -slope : slope > 1e-4f ? (WALL_H - oz) / slope : 1e30f;
@@ -607,23 +781,47 @@ bool game_trace_shot(const Game *g, float ox, float oy, float oz, float yaw, flo
                 break;
             }
         }
-        if (!hit) { /* splashed on the floor or ceiling */
+        if (!hit) { /* on the floor or the ceiling */
             float tt = tv < 200.0f ? tv : 0.0f;
-            *ix = ox + dx * tt;
-            *iy = oy + dy * tt;
-            *iz = oz + slope * tt;
-            return false;
+            float px = ox + dx * tt, py = oy + dy * tt, pz = oz + slope * tt;
+            h->ix = px;
+            h->iy = py;
+            h->iz = pz;
+            if (tv >= 200.0f)
+                return false;
+            int fx = (int)floorf(px), fy = (int)floorf(py), fz = slope < 0.0f ? 1 : -1;
+            int k = flat_at(g, fx, fy, fz);
+            float ex = px - ((float)fx + 0.5f), ey = py - ((float)fy + 0.5f);
+            if (k >= 0 && game_linked(g, k) && ex * ex + ey * ey < RIFT_R * RIFT_R) {
+                shot_through(g, k, px, py, pz, &ox, &oy, &oz, &dx, &dy, &slope);
+                continue;
+            }
+            int tile = game_tile(g, fx, fy);
+            if (!(fz > 0 ? tile_white_floor(tile) : tile_white_ceil(tile)))
+                return false; /* splashed */
+            h->x = fx;
+            h->y = fy;
+            h->nz = fz;
+            if (fabsf(dx) >= fabsf(dy))
+                h->ux = dx > 0.0f ? 1 : -1;
+            else
+                h->uy = dy > 0.0f ? 1 : -1;
+            return true;
         }
         int fnx = side == 0 ? -stx : 0, fny = side == 1 ? -sty : 0;
         float px = ox + dx * t, py = oy + dy * t, pz = oz + slope * t;
-        *hx = cx;
-        *hy = cy;
-        *nx = fnx;
-        *ny = fny;
-        *ix = px;
-        *iy = py;
-        *iz = pz;
+        h->x = cx;
+        h->y = cy;
+        h->nx = fnx;
+        h->ny = fny;
+        h->ix = px;
+        h->iy = py;
+        h->iz = pz;
         int k = game_portal_face(g, cx, cy, fnx, fny);
+        if (k >= 0 && game_linked(g, k) && g->p[k ^ 1].nz) {
+            shot_through(g, k, px, py, pz, &ox, &oy, &oz, &dx, &dy, &slope);
+            continue;
+        }
         if (k >= 0 && game_linked(g, k)) { /* shots fly through rifts too */
             game_portal_xform(g, k, &px, &py, &dx, &dy);
             const Portal *o = &g->p[k ^ 1];
@@ -640,23 +838,27 @@ bool game_trace_shot(const Game *g, float ox, float oy, float oz, float yaw, flo
 
 static void fire(Game *g, int which)
 {
-    int hx, hy, nx, ny;
-    float ix, iy, iz;
-    bool ok = game_trace_shot(g, g->px, g->py, g->pz + EYE_H, g->yaw, g->pitch, &hx, &hy, &nx, &ny, &ix, &iy, &iz);
+    ShotHit h;
+    bool ok = game_trace_shot(g, g->px, g->py, g->pz + EYE_H, g->yaw, g->pitch, &h);
     for (int k = 0; ok && k < MAX_PORTALS; k++) { /* one rift per face, whoever it belongs to */
         const Portal *o = &g->p[k];
-        if (k != which && o->on && o->x == hx && o->y == hy && o->nx == nx && o->ny == ny)
+        if (k != which && o->on && o->x == h.x && o->y == h.y && o->nx == h.nx && o->ny == h.ny && o->nz == h.nz)
             ok = false;
     }
     g->shots++;
-    g->shot_x = ix;
-    g->shot_y = iy;
-    g->shot_z = iz;
+    g->shot_x = h.ix;
+    g->shot_y = h.iy;
+    g->shot_z = h.iz;
     g->shot_life = 14;
     g->shot_who = which;
     g->shot_ok = ok;
+    const Portal *other = &g->p[which ^ 1];
+    if (ok && h.nz && other->on && other->nz) { /* two flat ends point the same way: falling between them never turns you */
+        h.ux = other->ux;
+        h.uy = other->uy;
+    }
     if (ok) {
-        g->p[which] = (Portal){ true, hx, hy, nx, ny };
+        g->p[which] = (Portal){ true, h.x, h.y, h.nx, h.ny, h.nz, h.ux, h.uy };
         g->fx |= FX_SHOT_OK;
     } else {
         g->fx |= FX_SHOT_FAIL;
@@ -679,6 +881,7 @@ static void respawn(Game *g)
     g->yaw = face_yaw(second ? g->lv.tface : g->lv.sface);
     g->pitch = 0;
     g->ground = true;
+    g->beam = 0;
     g->jump_buf = 0;
 }
 
@@ -757,29 +960,10 @@ bool game_take_coin(Game *g, int x, int y)
     return true;
 }
 
-void game_tick(Game *g, const TickInput *in)
+/* ---- tick phases -------------------------------------------------------- */
+
+static void update_look(Game *g, const TickInput *in)
 {
-    g->fx = 0;
-    g->tick++;
-    if (g->shot_life > 0)
-        g->shot_life--;
-    for (int k = 0; k < 2; k++)
-        if (g->ping[k].life > 0)
-            g->ping[k].life--;
-    if (g->won)
-        return;
-    g->at_exit = false;
-
-    if (g->dead > 0) {
-        if (--g->dead == 0)
-            respawn(g);
-        update_cubes(g);
-        update_doors(g);
-        update_bridge(g);
-        return;
-    }
-
-    /* look */
     if (in->has_aim) {
         g->yaw = in->aim;
         g->pitch = fminf(fmaxf(in->pitch, -PITCH_MAX), PITCH_MAX);
@@ -793,8 +977,10 @@ void game_tick(Game *g, const TickInput *in)
     if (in->btn & IN_LOOK_DOWN)
         g->pitch = fmaxf(g->pitch - LOOK * DT, -PITCH_MAX);
     g->yaw = atan2f(sinf(g->yaw), cosf(g->yaw));
+}
 
-    /* actions */
+static void apply_actions(Game *g, const TickInput *in)
+{
     if (in->btn & IN_FIRE_A)
         fire(g, 0);
     if (in->btn & IN_FIRE_B)
@@ -804,16 +990,22 @@ void game_tick(Game *g, const TickInput *in)
     if (in->btn & IN_CLEAR)
         g->p[0].on = g->p[1].on = false;
     if (in->btn & IN_PING) { /* mark the spot you are looking at for your partner */
-        int hx, hy, nx, ny;
+        ShotHit h;
         Ping *q = &g->ping[0];
-        game_trace_shot(g, g->px, g->py, g->pz + EYE_H, g->yaw, g->pitch, &hx, &hy, &nx, &ny, &q->x, &q->y, &q->z);
+        game_trace_shot(g, g->px, g->py, g->pz + EYE_H, g->yaw, g->pitch, &h);
+        q->x = h.ix;
+        q->y = h.iy;
+        q->z = h.iz;
         q->life = PING_LIFE;
         g->fx |= FX_PING;
     }
     if (in->btn & IN_JUMP)
         g->jump_buf = 8;
+}
 
-    /* walking: accelerate towards the wished velocity */
+/* Accelerate towards the wished velocity, preserving air momentum. */
+static void update_velocity(Game *g, const TickInput *in)
+{
     float fx = cosf(g->yaw), fy = sinf(g->yaw);
     float f = (float)(!!(in->btn & IN_FWD) - !!(in->btn & IN_BACK));
     float s = (float)(!!(in->btn & IN_RIGHT) - !!(in->btn & IN_LEFT));
@@ -846,8 +1038,26 @@ void game_tick(Game *g, const TickInput *in)
             g->vy *= cap / after;
         }
     }
+}
 
-    /* vertical */
+/* Draw the player towards the middle of cell (cx,cy), at most step a tick,
+ * and take its sideways speed: inside a flat rift, over an up pad. */
+static void funnel(Game *g, int cx, int cy, float step)
+{
+    g->vx = g->vy = 0.0f;
+    float dx = (float)cx + 0.5f - g->px, dy = (float)cy + 0.5f - g->py, d = sqrtf(dx * dx + dy * dy);
+    if (d < 1e-4f)
+        return;
+    step = fminf(step, d);
+    float nx = g->px + dx / d * step, ny = g->py + dy / d * step;
+    if (!circle_hits(g, nx, ny, PLAYER_R, -1, true, NULL, NULL)) {
+        g->px = nx;
+        g->py = ny;
+    }
+}
+
+static void update_vertical(Game *g)
+{
     if (g->jump_buf > 0) {
         g->jump_buf--;
         if (g->ground) {
@@ -857,25 +1067,43 @@ void game_tick(Game *g, const TickInput *in)
             g->fx |= FX_JUMP;
         }
     }
+    if (g->ground && flat_rift(g, g->px, g->py, 1) >= 0)
+        g->ground = false; /* a rift opened under you, or you stepped onto one */
     if (!g->ground) {
         g->vz -= GRAV * DT;
+        if (g->vz < -VZ_MAX)
+            g->vz = -VZ_MAX;
         g->pz += g->vz * DT;
-        if (g->pz > Z_MAX) {
+        int down = flat_rift(g, g->px, g->py, 1), up = flat_rift(g, g->px, g->py, -1);
+        if (g->pz > Z_MAX && up < 0) {
             g->pz = Z_MAX;
             if (g->vz > 0)
                 g->vz = 0;
         }
-        if (g->pz <= 0.0f) {
+        if (g->pz <= 0.0f && down < 0) { /* also: the rift you were sinking into closed */
             g->pz = 0.0f;
             g->vz = 0.0f;
             g->ground = true;
         }
+        int cx = (int)floorf(g->px), cy = (int)floorf(g->py);
+        if (g->beam > 0 && g->vz > 0.0f && game_tile(g, cx, cy) == T_PAD_UP) {
+            g->beam--;
+            funnel(g, cx, cy, 0.08f); /* the pad throws you straight up into the middle of its ceiling */
+        } else {
+            g->beam = 0;
+        }
+        if ((down >= 0 && g->pz < 0.0f) || (up >= 0 && g->pz > Z_MAX))
+            funnel(g, cx, cy, FUNNEL);
+        if (down >= 0 && g->pz + EYE_H < 0.0f)
+            teleport3(g, down);
+        else if (up >= 0 && g->pz + EYE_H > WALL_H)
+            teleport3(g, up);
     }
+}
 
-    unstick(g);
-    move_player(g);
-
-    /* floor effects */
+/* Floor hazards, launch pads, coins and nearby exits, after movement. */
+static void update_floor(Game *g)
+{
     int cx = (int)floorf(g->px), cy = (int)floorf(g->py);
     int tile = game_tile(g, cx, cy);
     if (g->ground) {
@@ -889,13 +1117,18 @@ void game_tick(Game *g, const TickInput *in)
             g->vz = PAD_V;
             g->ground = false;
             g->fx |= FX_PAD;
+        } else if (tile == T_PAD_UP) {
+            g->vx = g->vy = 0.0f;
+            g->vz = PAD_UP_V;
+            g->ground = false;
+            g->beam = 20;
+            g->fx |= FX_PAD;
         }
     }
     if (tile == T_COIN && g->pz < 1.0f) {
         float dx = g->px - ((float)cx + 0.5f), dy = g->py - ((float)cy + 0.5f);
         if (dx * dx + dy * dy < 0.2f) {
-            g->t[cy][cx] = T_EMPTY;
-            g->coins++;
+            game_take_coin(g, cx, cy);
             g->coin_x = cx;
             g->coin_y = cy;
             g->fx |= FX_COIN;
@@ -917,8 +1150,42 @@ void game_tick(Game *g, const TickInput *in)
         g->at_exit = false;
     if (g->coop && g->at_exit && g->peer.on && g->peer.at_exit && !g->peer.dead)
         game_finish(g, 0);
+}
 
+/* Cubes settle before buttons and bridges respond to this tick's world. */
+static void update_world(Game *g)
+{
     update_cubes(g);
     update_doors(g);
     update_bridge(g);
+}
+
+void game_tick(Game *g, const TickInput *in)
+{
+    g->fx = 0;
+    g->tick++;
+    if (g->shot_life > 0)
+        g->shot_life--;
+    for (int k = 0; k < 2; k++)
+        if (g->ping[k].life > 0)
+            g->ping[k].life--;
+    if (g->won)
+        return;
+    g->at_exit = false;
+
+    if (g->dead > 0) {
+        if (--g->dead == 0)
+            respawn(g);
+        update_world(g);
+        return;
+    }
+
+    update_look(g, in);
+    apply_actions(g, in);
+    update_velocity(g, in);
+    update_vertical(g);
+    unstick(g);
+    move_player(g);
+    update_floor(g);
+    update_world(g);
 }

@@ -283,6 +283,12 @@ bool ui_confirm(const char *title, const char *msg)
     }
 }
 
+void ui_message_one(const char *title, const char *line)
+{
+    const char *l[] = { line };
+    ui_message(title, l, 1);
+}
+
 void ui_message(const char *title, const char *const *lines, int n)
 {
     int anim = 0;

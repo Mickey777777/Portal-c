@@ -26,6 +26,7 @@
  *               clock_gettime, open, flock, ftruncate (+ write via term.c)
  */
 #include "play.h"
+#include "autopilot.h"
 #include "coop.h"
 #include "level.h"
 #include "keys.h"
@@ -38,7 +39,6 @@
 #include <fcntl.h>
 #include <math.h>
 #include <poll.h>
-#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -273,6 +273,8 @@ static const char *HELP_LINES[] = {
     "Rifts stick to WHITE panels only - dark metal makes them fizzle.",
     "Look through a rift to see where it leads. Walk in to go there.",
     "Speed is kept: a launch pad into a rift flings you out the other.",
+    "White floors and ceilings take rifts too: a fall into a floor rift flies",
+    "out of a wall rift as fast as it fell. The ringed pad throws you straight up.",
     "Shots fly through grates and through rifts.",
     "Cubes and players press buttons. A door opens while EVERY button",
     "of its colour is down: red - orange door, cyan - cyan, yellow - yellow.",
@@ -363,6 +365,13 @@ static void draw_clamp(const Game *g, const CoopHud *ch)
 
 /* ---- input ----------------------------------------------------------------------- */
 
+/* Drop held movement and one-shot actions together when play is interrupted. */
+static void clear_controls(Keys *keys, uint16_t *pending)
+{
+    keys_reset(keys);
+    *pending = 0;
+}
+
 static uint16_t tap_bits(int k)
 {
     if (k >= 'A' && k <= 'Z')
@@ -376,145 +385,6 @@ static uint16_t tap_bits(int k)
     case 'q': return IN_PING; /* co-op only */
     }
     return 0;
-}
-
-/* ---- autopilot (testing) -----------------------------------------------------------
- * PORTAL_C_AUTOPILOT holds a script in the language of tests/simtest.c that
- * plays instead of the keyboard, so that two real game processes can be run
- * through the co-op chambers over a real connection.  One script per chamber,
- * separated by '|'.  Besides simtest's words (g t f w A B e J):
- *   d MASK   wait until the doors of these colours are open (1 orange, 2 cyan, 4 yellow)
- *   p        wait until the partner's rifts are linked
- *   n X Y    wait until the partner is near (X,Y)        x   ... is at the exit
- *   q        ping                                        R   restart the chamber (once)
- *   s PCT    wait until this window is squeezed PCT percent: a script cannot drag the
- *            edge of a window, so it asks for that with a line "squeeze CHAMBER PCT"
- *            in the log, and whoever runs it resizes the terminal (tests/coop_e2e.py)
- *   b        wait until the halves of the bridge have met
- * PORTAL_C_AUTOLOG names a file that gets a line per cleared chamber.
- */
-typedef struct {
-    bool active, first, fresh, restarted;
-    char buf[1536], *save;
-    char op;
-    float a, b;
-    int left, won_ticks, chamber;
-} Autopilot;
-
-static void auto_begin(Autopilot *ap, int chamber)
-{
-    const char *s = getenv("PORTAL_C_AUTOPILOT");
-    ap->active = false;
-    for (int i = 0; s && i < chamber; i++) {
-        s = strchr(s, '|');
-        s = s ? s + 1 : NULL;
-    }
-    if (!s)
-        return;
-    size_t n = strcspn(s, "|");
-    if (n >= sizeof ap->buf)
-        n = sizeof ap->buf - 1;
-    memcpy(ap->buf, s, n);
-    ap->buf[n] = '\0';
-    ap->save = NULL;
-    ap->first = ap->active = true;
-    ap->op = 0;
-    ap->won_ticks = 0;
-    ap->chamber = chamber;
-}
-
-static void auto_log(const char *fmt, ...)
-{
-    const char *path = getenv("PORTAL_C_AUTOLOG");
-    FILE *f = path ? fopen(path, "a") : NULL;
-    if (!f)
-        return;
-    va_list va;
-    va_start(va, fmt);
-    vfprintf(f, fmt, va);
-    va_end(va);
-    fclose(f);
-}
-
-/* the input of one tick; *restart is set when the script asks for a restart */
-static void auto_step(Autopilot *ap, const Game *g, TickInput *in, bool *restart)
-{
-    for (int guard = 0; guard < 6; guard++) { /* words that take no time lead straight on to the next */
-        if (!ap->op) {
-            char *w = strtok_r(ap->first ? ap->buf : NULL, " ", &ap->save), *x = NULL, *y = NULL;
-            ap->first = false;
-            if (!w) {
-                ap->op = '.';
-                return;
-            }
-            ap->op = w[0];
-            if (strchr("gJn", ap->op)) {
-                x = strtok_r(NULL, " ", &ap->save);
-                y = strtok_r(NULL, " ", &ap->save);
-            } else if (strchr("tfwds", ap->op)) {
-                x = strtok_r(NULL, " ", &ap->save);
-            }
-            ap->a = x ? (float)atof(x) : 0.0f;
-            ap->b = y ? (float)atof(y) : 0.0f;
-            ap->left = ap->op == 'f' || ap->op == 'w' ? (int)ap->a : 900;
-            ap->fresh = true;
-        }
-        float dx = ap->a - g->px, dy = ap->b - g->py, qx = ap->a - g->peer.x, qy = ap->b - g->peer.y;
-        bool next = false;
-        switch (ap->op) {
-        case '.': return;
-        case 'g':
-        case 'J':
-            if (dx * dx + dy * dy < 0.12f * 0.12f || ap->left-- <= 0) {
-                next = true;
-                break;
-            }
-            in->btn = (uint16_t)(IN_FWD | (ap->op == 'J' && ap->fresh ? IN_JUMP : 0));
-            in->has_aim = true;
-            in->aim = atan2f(dy, dx);
-            ap->fresh = false;
-            return;
-        case 't':
-            in->has_aim = true;
-            in->aim = ap->a * (float)M_PI / 180.0f;
-            ap->op = 0;
-            return;
-        case 'f':
-        case 'w':
-            if (ap->left-- <= 0) {
-                next = true;
-                break;
-            }
-            in->btn = ap->op == 'f' ? IN_FWD : 0;
-            return;
-        case 'A': in->btn = IN_FIRE_A; ap->op = 0; return;
-        case 'B': in->btn = IN_FIRE_B; ap->op = 0; return;
-        case 'e': in->btn = IN_USE; ap->op = 0; return;
-        case 'q': in->btn = IN_PING; ap->op = 0; return;
-        case 'd': next = (game_door_mask(g) & (int)ap->a) == (int)ap->a; break;
-        case 'p': next = game_linked(g, 2); break;
-        case 'b': next = g->bridge >= 1.0f; break;
-        case 's':
-            if (ap->fresh)
-                auto_log("squeeze %d %d\n", ap->chamber + 1, (int)ap->a);
-            ap->fresh = false;
-            next = fabsf(g->squeeze * 100.0f - ap->a) < 5.0f;
-            break;
-        case 'x': next = g->peer.on && g->peer.at_exit; break;
-        case 'n': next = g->peer.on && qx * qx + qy * qy < 0.7f * 0.7f; break;
-        case 'R':
-            ap->op = 0;
-            if (!ap->restarted) {
-                ap->restarted = true;
-                *restart = true;
-            }
-            return;
-        default: next = true; break;
-        }
-        if (!next)
-            return; /* still waiting */
-        ap->op = 0;
-    }
 }
 
 /* ---- results ------------------------------------------------------------------- */
@@ -805,8 +675,7 @@ PlayResult play_level(const PlayOpts *o)
             bool release = ev.type == EV_KEY && ev.act == 3;
             if (ev.type == EV_KEY && (ev.key == K_FOCUS_OUT || ev.key == K_FOCUS_IN)) {
                 focused = ev.key == K_FOCUS_IN;
-                keys_reset(&keys);
-                pend = 0;
+                clear_controls(&keys, &pend);
                 look_away(); /* the window lost the focus or got it back */
                 continue;
             }
@@ -905,8 +774,7 @@ PlayResult play_level(const PlayOpts *o)
                 }
                 if (k == 'r' || k == 'R') {
                     restart_run(g, o, &rec);
-                    keys_reset(&keys);
-                    pend = 0;
+                    clear_controls(&keys, &pend);
                     st = ST_PLAY;
                 } else if ((k == 'v' || k == 'V') && o->mode == PM_NORMAL) {
                     char path[PATH_CAP + 32];
@@ -933,17 +801,14 @@ PlayResult play_level(const PlayOpts *o)
                     paused = true;
                     psel = 0;
                     look_away();
-                    keys_reset(&keys);
-                    pend = 0;
+                    clear_controls(&keys, &pend);
                 } else if ((k == 'r' || k == 'R') && !coop) { /* co-op: from the pause menu, it restarts both */
                     restart_run(g, o, &rec);
-                    keys_reset(&keys);
-                    pend = 0;
+                    clear_controls(&keys, &pend);
                 } else if (k == K_F1 || k == '?' || k == 'h' || k == 'H') {
                     help = true;
                     look_away();
-                    keys_reset(&keys);
-                    pend = 0;
+                    clear_controls(&keys, &pend);
                 } else if (k == 'm' || k == 'M') {
                     g_view_minimap = !g_view_minimap;
                 } else if (k == 't' || k == 'T') {
@@ -965,7 +830,7 @@ PlayResult play_level(const PlayOpts *o)
                     pend |= tap_bits(k) & (coop ? 0xFFFF : ~IN_PING);
                 }
             } else if (ev.type == EV_MOUSE && st == ST_PLAY) {
-                look_pointer(&g_look, ev.mx, ev.my, scr_w, scr_h); /* presses and releases say where it is, too */
+                look_pointer(&g_look, ev.fx, ev.fy, scr_w, scr_h); /* presses and releases say where it is, too */
                 if (ev.down && !ev.motion) {
                     if (ev.mb == MB_LEFT)
                         pend |= IN_FIRE_A;
@@ -980,8 +845,7 @@ PlayResult play_level(const PlayOpts *o)
             break;
         if (coop_restart) { /* both sides begin the same round from the start */
             restart_run(g, o, &rec);
-            keys_reset(&keys);
-            pend = 0;
+            clear_controls(&keys, &pend);
             st = ST_PLAY;
             have_snap = said_wait = said_partner = false;
             widest = scr_w;
@@ -1012,8 +876,7 @@ PlayResult play_level(const PlayOpts *o)
 
         /* ---------- simulation ---------- */
         if (st != ST_PLAY || paused || help || ch.lost || !focused) {
-            keys_reset(&keys);
-            pend = 0;
+            clear_controls(&keys, &pend);
         }
         if (squeezes) { /* the window itself is an input: it goes on counting behind a menu, too */
             if (scr_w > widest)

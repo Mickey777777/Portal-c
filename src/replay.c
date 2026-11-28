@@ -24,6 +24,12 @@
 _Static_assert(sizeof(RpEvent) == 16, "RpEvent must be 16 bytes");
 _Static_assert(sizeof(RpHeader) == 128, "RpHeader must be 128 bytes");
 
+/* Event records begin on a four-byte boundary after the embedded level. */
+static size_t event_offset(size_t level_len)
+{
+    return sizeof(RpHeader) + ((level_len + 3) & ~(size_t)3);
+}
+
 void rp_rec_reset(RpRecorder *r)
 {
     r->n = 0;
@@ -54,7 +60,7 @@ void rp_rec_push(RpRecorder *r, uint32_t tick, const TickInput *in)
 int rp_save(const char *path, const RpRecorder *r, const char *level_id, const Level *lv,
             uint32_t total_ticks, int deaths, int shots, int coins)
 {
-    size_t lcap = (size_t)(LV_MAX_W + 2) * LV_MAX_H + 1024;
+    size_t lcap = LEVEL_TEXT_CAP;
     size_t total = sizeof(RpHeader) + lcap + r->n * sizeof(RpEvent);
     char *buf = malloc(total);
     if (!buf)
@@ -74,7 +80,7 @@ int rp_save(const char *path, const RpRecorder *r, const char *level_id, const L
     h->coins = (uint32_t)coins;
     h->when = (int64_t)time(NULL);
     /* keep the event array 4-byte aligned inside the file */
-    size_t evoff = sizeof *h + ((llen + 3) & ~(size_t)3);
+    size_t evoff = event_offset(llen);
     memset(buf + sizeof *h + llen, 0, evoff - sizeof *h - llen);
     if (r->n)
         memcpy(buf + evoff, r->ev, r->n * sizeof(RpEvent));
@@ -99,7 +105,7 @@ int rp_open(const char *path, Replay *rp)
     if (m == MAP_FAILED)
         return -1;
     const RpHeader *h = m;
-    size_t evoff = sizeof *h + (((size_t)h->level_len + 3) & ~(size_t)3);
+    size_t evoff = event_offset(h->level_len);
     if (memcmp(h->magic, RP_MAGIC, 4) != 0 || h->version != 5 ||
         evoff + (size_t)h->nevents * sizeof(RpEvent) > (size_t)st.st_size) {
         munmap(m, (size_t)st.st_size);

@@ -8,7 +8,7 @@
 #include <pthread.h>
 
 #define NET_DEFAULT_PORT 4620
-#define NET_VERSION      4
+#define NET_VERSION      5 /* v5: rifts on floors and ceilings */
 #define NET_MAX_EVENTS   32
 
 /* things that happen once (snapshots are sent over and over instead) */

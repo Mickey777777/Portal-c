@@ -1,0 +1,12 @@
+name: Trapdoor
+hint: White floor panels take rifts too. Open one under the far room's white ceiling and one at your feet, then step in.
+par: 25
+face: E
+map:
+XXXXXXXXXXXXXX
+X....X.......X
+X.S..:..uuu..X
+X..o.:..uuu..E
+X....:..uuu.*X
+X....X.......X
+XXXXXXXXXXXXXX

@@ -14,6 +14,8 @@
  * Map characters: see TILE_CHARS, plus S / T = start of the first / second
  * player and B = a cube.  A map with a T is a co-op chamber.  H = a cell of a
  * bridge over acid, W = a clamp plate (the squeezed window, see game.c).
+ * o / u / O = a white floor / ceiling / both, which take rifts; A = a pad
+ * that throws you straight up (its ceiling is white).
  *
  * System calls: opendir, readdir, closedir, stat (+ open/read/write/fsync/
  *               rename through util.c)
@@ -32,6 +34,7 @@ static const char TILE_CHARS[T_COUNT] = {
     [T_EXIT] = 'E',  [T_BUTTON] = '_', [T_DOOR] = 'D',  [T_PAD_N] = '^', [T_PAD_E] = '>',
     [T_PAD_S] = 'v', [T_PAD_W] = '<',  [T_COIN] = '*', [T_BUTTON2] = 'c', [T_DOOR2] = 'C',
     [T_BUTTON3] = 'y', [T_DOOR3] = 'Y', [T_BRIDGE] = 'H', [T_CLAMP] = 'W',
+    [T_FLOOR_W] = 'o', [T_CEIL_W] = 'u', [T_SHAFT] = 'O', [T_PAD_UP] = 'A',
 };
 static const char FACE_CHARS[4] = { 'E', 'S', 'W', 'N' };
 
@@ -241,7 +244,7 @@ int level_load(const char *path, Level *lv, char *err, size_t errcap)
 
 int level_save(const char *path, const Level *lv)
 {
-    size_t cap = (size_t)(LV_MAX_W + 2) * LV_MAX_H + 1024;
+    size_t cap = LEVEL_TEXT_CAP;
     char *buf = malloc(cap);
     if (!buf)
         return -1;
