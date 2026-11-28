@@ -559,6 +559,43 @@ static Look look_at_centre(int mode, int w, int h)
     return L;
 }
 
+/* The pointer moves steadily, cps cells a second, and is reported every time it
+ * crosses a 1/sub of a cell (1: a terminal that reports cells, 8: one that
+ * reports pixels).  The turn per tick from warm to cold, as a share of the mean,
+ * and whether the view ends up exactly where the pointer did. */
+static void look_steady(int sub, float cps, float *lo, float *hi, bool *exact)
+{
+    const int W = 200, H = 50;
+    Look L;
+    memset(&L, 0, sizeof L);
+    L.sens = LOOK_SENS_DEF;
+    look_reset(&L);
+    LYAW = LPITCH = 0.0f;
+    float pos = 25.0f, last = pos, sum = 0.0f, mn = 1e9f, mx = 0.0f; /* left of the middle, right of the band */
+    look_pointer(&L, pos, H / 2, W, H);
+    int n = 0;
+    for (int t = 0; t < 200; t++) { /* 40 cells a second end 133 cells further: still short of the band */
+        pos += cps / TICK_HZ;
+        float q = floorf(pos * (float)sub) / (float)sub;
+        if (q != last)
+            look_pointer(&L, q, H / 2, W, H);
+        last = q;
+        float before = LYAW;
+        look_run(&L, 1);
+        if (t >= 90) { /* warm: the time between reports is known by now */
+            float d = LYAW - before;
+            sum += d;
+            mn = fminf(mn, d);
+            mx = fmaxf(mx, d);
+            n++;
+        }
+    }
+    look_run(&L, 20); /* stopped: the view catches up */
+    *lo = mn / (sum / (float)n);
+    *hi = mx / (sum / (float)n);
+    *exact = fabsf(LYAW - (last - 25.0f) * 4.5f / (float)W) < 1e-4f;
+}
+
 static void test_look(void)
 {
     const int W = 200, H = 50;
@@ -702,6 +739,29 @@ static void test_look(void)
         total += LYAW - before;
     }
     CHECK(L.tired && total > 9.0f && total < 9.8f, "joystick left alone for a minute turned %.2f rad", total);
+
+    /* a mouse that moves steadily turns the view steadily: each step is shown
+     * over the time to the next one - with reports in cells (every 2.4 ticks
+     * at 25 cells a second, so 2 and 3 ticks apart) and in pixels */
+    static const struct { int sub; float cps, spread; } STEADY[] = {
+        { 1, 10.0f, 0.05f }, { 1, 25.0f, 0.30f }, { 1, 40.0f, 0.45f }, { 8, 3.0f, 0.25f }, { 8, 10.0f, 0.25f }, { 8, 25.0f, 0.15f },
+    };
+    for (size_t i = 0; i < sizeof STEADY / sizeof *STEADY; i++) {
+        float lo, hi;
+        bool exact;
+        look_steady(STEADY[i].sub, STEADY[i].cps, &lo, &hi, &exact);
+        CHECK(lo > 1.0f - STEADY[i].spread && hi < 1.0f + STEADY[i].spread,
+              "%.0f cells a second in steps of 1/%d cell: the turn per tick goes from %.2f to %.2f of the mean", STEADY[i].cps,
+              STEADY[i].sub, lo, hi);
+        CHECK(exact, "%.0f cells a second in steps of 1/%d cell: the view should end where the pointer did", STEADY[i].cps,
+              STEADY[i].sub);
+    }
+    /* a single step after a rest shows at once */
+    L = look_at_centre(LOOK_MOVE, W, H);
+    look_run(&L, 60);
+    look_pointer(&L, W / 2 + 1, H / 2, W, H);
+    look_run(&L, 3);
+    CHECK(fabsf(LYAW - cell) < 1e-4f, "one cell after a rest should be shown within 3 ticks (%.4f of %.4f)", LYAW, cell);
 
     /* whatever arrives - reports from outside the window, resizes, resets, mode changes - the view stays sane */
     unsigned rnd = 12345u;

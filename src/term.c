@@ -45,8 +45,8 @@ static const char SEQ_MOUSE_ON[] = "\x1b[?1000h\x1b[?1003h\x1b[?1006h\x1b[?1004h
 /* ... and key reports off (see term_key_reports): left on, they would turn every
  * key typed at the shell into an escape code */
 static const char SEQ_LEAVE[] =
-    "\x1b[>1p\x1b[<u\x1b[<u\x1b[?9001l\x1b[?1004l\x1b[?1000l\x1b[?1003l\x1b[?1006l\x1b[0m\x1b[?7h\x1b[?25h"
-    "\x1b[?1049l";
+    "\x1b[>1p\x1b[<u\x1b[<u\x1b[?9001l\x1b[?1004l\x1b[?1000l\x1b[?1003l\x1b[?1016l\x1b[?1006l\x1b[0m\x1b[?7h"
+    "\x1b[?25h\x1b[?1049l";
 
 /* Does the terminal know REP (CSI n b, "repeat the last character")?  It
  * turns a run of equal cells into a handful of bytes, but a terminal that
@@ -63,6 +63,21 @@ static volatile sig_atomic_t g_rep_glyph; /* multi-byte characters (block glyphs
 static const char SEQ_REP_BLANK[] = "\x1b[1;1H \x1b[3b\x1b[6n";
 static const char SEQ_REP_GLYPH[] = "\x1b[2;1H\xe2\x96\x88\x1b[3b\x1b[6n\r\x1b[2K"; /* ... and wipe the blocks again */
 static volatile sig_atomic_t g_sync; /* synchronized output (mode 2026): 0 not known, 1 yes, -1 no */
+
+/* Mouse reports to the pixel (SGR-Pixels, mode 1016: xterm, kitty, foot,
+ * WezTerm, Ghostty, iTerm2, ...).  A cell is 8 - 10 pixels wide, so a slow
+ * mouse moves the view in small even steps instead of a cell at a time.
+ * Such a report looks exactly like one in cells, so nothing is guessed: the
+ * mode is switched on only once the terminal said it knows it and the size of
+ * a cell is known (answer to CSI 16 t, else the window's pixel size), and the
+ * reports are read as pixels only once it said the mode is on.  The request
+ * and that question go out together, so no report can come in between. */
+enum { PX_ASK, PX_NO, PX_KNOWN, PX_ASKED, PX_ON };
+static const char SEQ_PX_ASK[] = "\x1b[?1016$p\x1b[16t";  /* known?  and how big is a cell? */
+static const char SEQ_PX_ON[] = "\x1b[?1016h\x1b[?1016$p"; /* on - and is it on now?          */
+static volatile sig_atomic_t g_px = PX_ASK;
+static volatile sig_atomic_t g_cell_w, g_cell_h; /* pixels per cell, from CSI 16 t (0 = no answer)  */
+static volatile sig_atomic_t g_ws_cw, g_ws_ch;   /* ... from the window size in pixels (TIOCGWINSZ) */
 static pthread_mutex_t g_out_mu = PTHREAD_MUTEX_INITIALIZER; /* held while a frame is written: nothing may land inside it */
 
 /* Key presses AND releases, which a terminal does not tell by itself.  Two
@@ -81,6 +96,43 @@ void term_mode_report(int mode, int value) /* answer to "is mode N known?" (inpu
 {
     if (mode == 2026)
         g_sync = value == 1 || value == 2 || value == 3 ? 1 : -1;
+    if (mode == 1016 && g_px == PX_ASK) /* 1 / 2 set / reset, 3 / 4 permanently so, 0 unknown */
+        g_px = value >= 1 && value <= 4 ? PX_KNOWN : PX_NO;
+    else if (mode == 1016 && g_px == PX_ASKED)
+        g_px = value == 1 || value == 3 ? PX_ON : PX_NO;
+}
+
+void term_cell_report(int h, int w) /* answer to CSI 16 t (input thread) */
+{
+    if (w > 0 && h > 0 && w < 1000 && h < 1000) {
+        g_cell_w = w;
+        g_cell_h = h;
+    }
+}
+
+void term_mouse_pos(int x, int y, float *fx, float *fy)
+{
+    int cw = g_cell_w ? g_cell_w : g_ws_cw, ch = g_cell_h ? g_cell_h : g_ws_ch;
+    if (g_px == PX_ON && cw > 0 && ch > 0) {
+        *fx = ((float)x - 0.5f) / (float)cw;
+        *fy = ((float)y - 0.5f) / (float)ch;
+    } else { /* the middle of the cell */
+        *fx = (float)x - 0.5f;
+        *fy = (float)y - 0.5f;
+    }
+    *fx = *fx < 0.0f ? 0.0f : *fx;
+    *fy = *fy < 0.0f ? 0.0f : *fy;
+}
+
+/* The terminal knows mode 1016 and the size of a cell is known: ask for it (main thread). */
+static void pixels_on(void)
+{
+    if (g_px != PX_KNOWN || !g_mouse || !(g_cell_w || g_ws_cw))
+        return;
+    g_px = PX_ASKED;
+    pthread_mutex_lock(&g_out_mu);
+    write_all(STDOUT_FILENO, SEQ_PX_ON, sizeof SEQ_PX_ON - 1);
+    pthread_mutex_unlock(&g_out_mu);
 }
 
 /* what the terminal turned out to support: for the performance log */
@@ -89,7 +141,8 @@ const char *term_caps(void)
     static char buf[48];
     /* "ascii": blanks are repeated, block glyphs are written out one by one */
     const char *rep = g_rep > 0 ? (g_rep_glyph > 0 ? "yes" : "ascii") : g_rep < 0 ? "no" : "unknown";
-    snprintf(buf, sizeof buf, "repeat=%s sync=%s", rep, g_sync > 0 ? "yes" : g_sync < 0 ? "no" : "unknown");
+    snprintf(buf, sizeof buf, "repeat=%s sync=%s mouse=%s", rep, g_sync > 0 ? "yes" : g_sync < 0 ? "no" : "unknown",
+             g_px == PX_ON ? "pixels" : "cells");
     return buf;
 }
 
@@ -112,8 +165,11 @@ static void raw_on(void)
     t.c_cc[VTIME] = 0;
     tcsetattr(STDIN_FILENO, TCSAFLUSH, &t);
     write_all(STDOUT_FILENO, SEQ_ENTER, sizeof SEQ_ENTER - 1);
-    if (g_mouse)
+    if (g_mouse) {
         write_all(STDOUT_FILENO, SEQ_MOUSE_ON, sizeof SEQ_MOUSE_ON - 1);
+        g_px = PX_ASK; /* (again after Ctrl-Z: the terminal was left with the mode off) */
+        write_all(STDOUT_FILENO, SEQ_PX_ASK, sizeof SEQ_PX_ASK - 1);
+    }
     if (g_rep == 0 && !getenv("PORTAL_C_NOREP"))
         write_all(STDOUT_FILENO, SEQ_REP_BLANK, sizeof SEQ_REP_BLANK - 1);
     if (g_rep_glyph == 0 && !g_ascii && !getenv("PORTAL_C_NOREP"))
@@ -159,6 +215,8 @@ static void query_size(void)
     if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0) {
         scr_w = ws.ws_col;
         scr_h = ws.ws_row;
+        g_ws_cw = ws.ws_xpixel / ws.ws_col; /* 0 where the terminal does not tell */
+        g_ws_ch = ws.ws_ypixel / ws.ws_row;
     }
     if (scr_w < 20)
         scr_w = 20;
@@ -251,6 +309,11 @@ bool term_check_resize(void)
     g_winch = 0;
     query_size();
     alloc_buffers();
+    if (g_px == PX_ON || g_px == PX_ASKED) { /* a bigger font has bigger cells */
+        pthread_mutex_lock(&g_out_mu);
+        write_all(STDOUT_FILENO, "\x1b[16t", 5);
+        pthread_mutex_unlock(&g_out_mu);
+    }
     return true;
 }
 
@@ -727,6 +790,7 @@ static void out_run(uint32_t ch, int n)
 
 void scr_flush(void)
 {
+    pixels_on();
     g_outlen = 0;
     /* synchronized output (DEC mode 2026): the terminal shows the frame only
      * when it is complete - no tearing.  Terminals without it ignore this. */

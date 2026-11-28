@@ -36,7 +36,7 @@
 #include <string.h>
 #include <time.h>
 
-#define PLANE     0.72f /* tan(fov/2): ~72 degree horizontal field of view */
+#define PLANE     0.90f /* tan(fov/2): ~84 degree horizontal field of view */
 #define MAX_DEPTH 10    /* rifts seen through rifts */
 #define MAX_MESH  6
 #define FIG_PARTS 10    /* boxes a figure is built from */

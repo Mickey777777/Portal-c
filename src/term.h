@@ -43,6 +43,9 @@ int      term_frame_bytes(void);   /* size of the last frame sent               
 int      term_rgb256(uint32_t rgb);  /* nearest xterm-256 palette index */
 void     term_cursor_report(int row, int col); /* answer to a cursor position request (input thread) */
 void     term_mode_report(int mode, int value); /* answer to a mode request (input thread)           */
+void     term_cell_report(int h, int w);        /* answer to CSI 16 t: a cell in pixels (input thread) */
+/* a mouse report's coordinates as they came (1-based, cells or pixels) -> 0-based cells with fractions */
+void     term_mouse_pos(int x, int y, float *fx, float *fy);
 const char *term_caps(void);       /* what the terminal turned out to support        */
 void     term_ask_after_esc(void); /* a lone ESC arrived: have the terminal say something (input thread) */
 uint32_t term_pal_rgb(int idx);         /* xterm-256 palette entry -> 0xRRGGBB            */

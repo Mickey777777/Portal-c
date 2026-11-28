@@ -341,6 +341,20 @@ static void parse_csi_mode(const unsigned char *b, size_t end)
         term_mode_report(v[0], v[1]);
 }
 
+/* window report: ESC [ 6 ; height ; width t is the size of a cell in pixels */
+static void parse_csi_winop(const unsigned char *b, size_t end)
+{
+    int v[3] = { 0, 0, 0 }, k = 0;
+    for (size_t j = 2; j < end; j++) {
+        if (b[j] == ';')
+            k++;
+        else if (k < 3 && b[j] >= '0' && b[j] <= '9' && v[k] < 100000)
+            v[k] = v[k] * 10 + (b[j] - '0');
+    }
+    if (k == 2 && v[0] == 6)
+        term_cell_report(v[1], v[2]);
+}
+
 /* win32-input-mode key report */
 static void parse_csi_win32(const unsigned char *b, size_t end, bool wire)
 {
@@ -355,7 +369,7 @@ static void parse_csi_win32(const unsigned char *b, size_t end, bool wire)
         win32_key(v[0], (uint32_t)v[2], v[3] != 0, v[4]);
 }
 
-/* SGR mouse: ESC [ < b ; x ; y M|m */
+/* SGR mouse: ESC [ < b ; x ; y M|m  (x, y in cells, or in pixels: see term_mouse_pos) */
 static void parse_csi_mouse(const unsigned char *b, size_t end, unsigned char fin)
 {
     int p[3] = { 0, 0, 0 }, k = 0;
@@ -370,8 +384,9 @@ static void parse_csi_mouse(const unsigned char *b, size_t end, unsigned char fi
     Event e;
     memset(&e, 0, sizeof e);
     e.type = EV_MOUSE;
-    e.mx = p[1] - 1;
-    e.my = p[2] - 1;
+    term_mouse_pos(p[1], p[2], &e.fx, &e.fy);
+    e.mx = (int)e.fx;
+    e.my = (int)e.fy;
     e.motion = (p[0] & 32) != 0;
     e.mb = (p[0] & 64) ? ((p[0] & 1) ? MB_WDOWN : MB_WUP) : (p[0] & 3);
     e.down = fin == 'M';
@@ -485,6 +500,8 @@ static size_t parse_csi(const unsigned char *b, size_t n, bool *more, bool wire)
         parse_csi_win32(b, i, wire);
     else if (n > 2 && b[2] == '<')
         parse_csi_mouse(b, i, fin);
+    else if (fin == 't')
+        parse_csi_winop(b, i);
     else
         parse_csi_key(b, i, fin);
     return used;

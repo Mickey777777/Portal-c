@@ -828,7 +828,7 @@ PlayResult play_level(const PlayOpts *o)
                     pend |= tap_bits(k) & (coop ? 0xFFFF : ~IN_PING);
                 }
             } else if (ev.type == EV_MOUSE && st == ST_PLAY) {
-                look_pointer(&g_look, ev.mx, ev.my, scr_w, scr_h); /* presses and releases say where it is, too */
+                look_pointer(&g_look, ev.fx, ev.fy, scr_w, scr_h); /* presses and releases say where it is, too */
                 if (ev.down && !ev.motion) {
                     if (ev.mb == MB_LEFT)
                         pend |= IN_FIRE_A;

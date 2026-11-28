@@ -36,6 +36,7 @@ typedef struct {
     int type;
     int key;        /* EV_KEY: unicode or K_* */
     int mx, my, mb; /* EV_MOUSE: 0-based cell + button */
+    float fx, fy;   /* EV_MOUSE: the same place in cells with fractions - to the pixel where the terminal says */
     bool down;      /* EV_MOUSE: press (true) / release */
     bool motion;    /* EV_MOUSE: pointer moved */
     float aim;      /* EV_AIM: analog stick angle (radians) */
