@@ -87,6 +87,15 @@ void game_face_center(const Portal *p, float *cx, float *cy)
     *cy = (float)p->y + 0.5f + 0.5f * (float)p->ny;
 }
 
+/* Signed distance from the face and distance along its horizontal axis. */
+static void portal_local(const Portal *p, float x, float y, float *s, float *u)
+{
+    float fx, fy;
+    game_face_center(p, &fx, &fy);
+    *s = (x - fx) * (float)p->nx + (y - fy) * (float)p->ny;
+    *u = (x - fx) * (float)-p->ny + (y - fy) * (float)p->nx;
+}
+
 /* rotation that maps "into rift `from`" (-n_from) onto "out of the other" (+n_to) */
 static void portal_rot(const Game *g, int from, float *c, float *s)
 {
@@ -127,10 +136,8 @@ static bool portal_passable(const Game *g, int cx, int cy, float x, float y, flo
         const Portal *p = &g->p[k];
         if (!game_linked(g, k) || p->x != cx || p->y != cy)
             continue;
-        float fx, fy;
-        game_face_center(p, &fx, &fy);
-        float s = (x - fx) * (float)p->nx + (y - fy) * (float)p->ny;
-        float u = (x - fx) * (float)-p->ny + (y - fy) * (float)p->nx;
+        float s, u;
+        portal_local(p, x, y, &s, &u);
         if (s > -0.05f && fabsf(u) < 0.5f - r + 0.02f)
             return true;
     }
@@ -177,11 +184,7 @@ static void win(Game *g)
         g->at_exit = true;
         return;
     }
-    if (!g->won) {
-        g->won = true;
-        g->win_tick = g->tick;
-        g->fx |= FX_WIN;
-    }
+    game_finish(g, 0);
 }
 
 /* Centre crossed a rift face: carry the player to the partner rift. */
@@ -196,10 +199,8 @@ static bool try_teleport(Game *g)
         const Portal *p = &g->p[k];
         if (!game_linked(g, k) || p->x != cx || p->y != cy)
             continue;
-        float fx, fy;
-        game_face_center(p, &fx, &fy);
-        float s = (g->px - fx) * (float)p->nx + (g->py - fy) * (float)p->ny;
-        float u = (g->px - fx) * (float)-p->ny + (g->py - fy) * (float)p->nx;
+        float s, u;
+        portal_local(p, g->px, g->py, &s, &u);
         if (s < 0 && s > best_s && fabsf(u) < 0.5f) {
             best = k;
             best_s = s;
@@ -221,10 +222,8 @@ static void portal_magnet(Game *g, int cx, int cy)
         const Portal *p = &g->p[k];
         if (!game_linked(g, k) || p->x != cx || p->y != cy)
             continue;
-        float fx, fy;
-        game_face_center(p, &fx, &fy);
-        float s = (g->px - fx) * (float)p->nx + (g->py - fy) * (float)p->ny;
-        float u = (g->px - fx) * (float)-p->ny + (g->py - fy) * (float)p->nx;
+        float s, u;
+        portal_local(p, g->px, g->py, &s, &u);
         if (s < 0 || s > 0.5f || fabsf(u) > 0.5f)
             continue;
         float step = fminf(fabsf(u), 0.04f) * (u > 0 ? -1.0f : 1.0f);
@@ -757,29 +756,10 @@ bool game_take_coin(Game *g, int x, int y)
     return true;
 }
 
-void game_tick(Game *g, const TickInput *in)
+/* ---- tick phases -------------------------------------------------------- */
+
+static void update_look(Game *g, const TickInput *in)
 {
-    g->fx = 0;
-    g->tick++;
-    if (g->shot_life > 0)
-        g->shot_life--;
-    for (int k = 0; k < 2; k++)
-        if (g->ping[k].life > 0)
-            g->ping[k].life--;
-    if (g->won)
-        return;
-    g->at_exit = false;
-
-    if (g->dead > 0) {
-        if (--g->dead == 0)
-            respawn(g);
-        update_cubes(g);
-        update_doors(g);
-        update_bridge(g);
-        return;
-    }
-
-    /* look */
     if (in->has_aim) {
         g->yaw = in->aim;
         g->pitch = fminf(fmaxf(in->pitch, -PITCH_MAX), PITCH_MAX);
@@ -793,8 +773,10 @@ void game_tick(Game *g, const TickInput *in)
     if (in->btn & IN_LOOK_DOWN)
         g->pitch = fmaxf(g->pitch - LOOK * DT, -PITCH_MAX);
     g->yaw = atan2f(sinf(g->yaw), cosf(g->yaw));
+}
 
-    /* actions */
+static void apply_actions(Game *g, const TickInput *in)
+{
     if (in->btn & IN_FIRE_A)
         fire(g, 0);
     if (in->btn & IN_FIRE_B)
@@ -812,8 +794,11 @@ void game_tick(Game *g, const TickInput *in)
     }
     if (in->btn & IN_JUMP)
         g->jump_buf = 8;
+}
 
-    /* walking: accelerate towards the wished velocity */
+/* Accelerate towards the wished velocity, preserving air momentum. */
+static void update_velocity(Game *g, const TickInput *in)
+{
     float fx = cosf(g->yaw), fy = sinf(g->yaw);
     float f = (float)(!!(in->btn & IN_FWD) - !!(in->btn & IN_BACK));
     float s = (float)(!!(in->btn & IN_RIGHT) - !!(in->btn & IN_LEFT));
@@ -846,8 +831,10 @@ void game_tick(Game *g, const TickInput *in)
             g->vy *= cap / after;
         }
     }
+}
 
-    /* vertical */
+static void update_vertical(Game *g)
+{
     if (g->jump_buf > 0) {
         g->jump_buf--;
         if (g->ground) {
@@ -871,11 +858,11 @@ void game_tick(Game *g, const TickInput *in)
             g->ground = true;
         }
     }
+}
 
-    unstick(g);
-    move_player(g);
-
-    /* floor effects */
+/* Floor hazards, launch pads, coins and nearby exits, after movement. */
+static void update_floor(Game *g)
+{
     int cx = (int)floorf(g->px), cy = (int)floorf(g->py);
     int tile = game_tile(g, cx, cy);
     if (g->ground) {
@@ -894,8 +881,7 @@ void game_tick(Game *g, const TickInput *in)
     if (tile == T_COIN && g->pz < 1.0f) {
         float dx = g->px - ((float)cx + 0.5f), dy = g->py - ((float)cy + 0.5f);
         if (dx * dx + dy * dy < 0.2f) {
-            g->t[cy][cx] = T_EMPTY;
-            g->coins++;
+            game_take_coin(g, cx, cy);
             g->coin_x = cx;
             g->coin_y = cy;
             g->fx |= FX_COIN;
@@ -917,8 +903,42 @@ void game_tick(Game *g, const TickInput *in)
         g->at_exit = false;
     if (g->coop && g->at_exit && g->peer.on && g->peer.at_exit && !g->peer.dead)
         game_finish(g, 0);
+}
 
+/* Cubes settle before buttons and bridges respond to this tick's world. */
+static void update_world(Game *g)
+{
     update_cubes(g);
     update_doors(g);
     update_bridge(g);
+}
+
+void game_tick(Game *g, const TickInput *in)
+{
+    g->fx = 0;
+    g->tick++;
+    if (g->shot_life > 0)
+        g->shot_life--;
+    for (int k = 0; k < 2; k++)
+        if (g->ping[k].life > 0)
+            g->ping[k].life--;
+    if (g->won)
+        return;
+    g->at_exit = false;
+
+    if (g->dead > 0) {
+        if (--g->dead == 0)
+            respawn(g);
+        update_world(g);
+        return;
+    }
+
+    update_look(g, in);
+    apply_actions(g, in);
+    update_velocity(g, in);
+    update_vertical(g);
+    unstick(g);
+    move_player(g);
+    update_floor(g);
+    update_world(g);
 }

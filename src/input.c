@@ -313,90 +313,85 @@ static void win32_key(int vk, uint32_t uc, bool down, int state)
     push_key_act(key, repeat ? 2 : 1);
 }
 
-/* b starts with ESC '['.  Returns bytes consumed, or 0 with *more = true.
- * wire: the bytes came straight from the terminal (see Stream). */
-static size_t parse_csi(const unsigned char *b, size_t n, bool *more, bool wire)
+/* kitty keyboard protocol: the flags now in effect */
+static void parse_csi_kitty(const unsigned char *b, size_t end)
 {
-    size_t i = 2;
-    while (i < n && !(b[i] >= 0x40 && b[i] <= 0x7E))
-        i++;
-    if (i >= n) {
-        *more = true;
-        return 0;
-    }
-    unsigned char fin = b[i];
-    size_t used = i + 1;
+    int flags = 0;
+    for (size_t j = 3; j < end && b[j] >= '0' && b[j] <= '9'; j++)
+        flags = flags * 10 + (b[j] - '0');
+    /* Only "report event types" (2) tells us when a key goes up.  A terminal
+     * that took just part of the request must be treated like one without
+     * the protocol, or a held key would never be let go. */
+    g_kitty_ok = (flags & 2) != 0;
+}
 
-    if (n > 2 && b[2] == '?' && fin == 'u') { /* kitty keyboard protocol: the flags now in effect */
-        int flags = 0;
-        for (size_t j = 3; j < i && b[j] >= '0' && b[j] <= '9'; j++)
-            flags = flags * 10 + (b[j] - '0');
-        /* Only "report event types" (2) tells us when a key goes up.  A terminal
-         * that took just part of the request must be treated like one without
-         * the protocol, or a held key would never be let go. */
-        g_kitty_ok = (flags & 2) != 0;
-        return used;
+/* ESC [ ? mode ; value $ y: is that mode known */
+static void parse_csi_mode(const unsigned char *b, size_t end)
+{
+    int v[2] = { 0, 0 }, k = 0;
+    for (size_t j = 3; j < end; j++) {
+        if (b[j] == ';')
+            k = 1;
+        else if (b[j] >= '0' && b[j] <= '9')
+            v[k] = v[k] * 10 + (b[j] - '0');
     }
-    if (n > 2 && b[2] == '?' && fin == 'y') { /* ESC [ ? mode ; value $ y: is that mode known */
-        int v[2] = { 0, 0 }, k = 0;
-        for (size_t j = 3; j < i; j++) {
-            if (b[j] == ';')
-                k = 1;
-            else if (b[j] >= '0' && b[j] <= '9')
-                v[k] = v[k] * 10 + (b[j] - '0');
-        }
-        if (v[0] == 9001) /* win32-input-mode: 1 on, 3 always on */
-            g_win32_ok = v[1] == 1 || v[1] == 3;
-        else
-            term_mode_report(v[0], v[1]);
-        return used;
+    if (v[0] == 9001) /* win32-input-mode: 1 on, 3 always on */
+        g_win32_ok = v[1] == 1 || v[1] == 3;
+    else
+        term_mode_report(v[0], v[1]);
+}
+
+/* win32-input-mode key report */
+static void parse_csi_win32(const unsigned char *b, size_t end, bool wire)
+{
+    int v[5] = { 0 }, k = 0;
+    for (size_t j = 2; j < end; j++) {
+        if (b[j] == ';')
+            k++;
+        else if (k < 5 && b[j] >= '0' && b[j] <= '9' && v[k] < 10000000)
+            v[k] = v[k] * 10 + (b[j] - '0');
     }
-    if (fin == '_') { /* win32-input-mode key report */
-        int v[5] = { 0 }, k = 0;
-        for (size_t j = 2; j < i; j++) {
-            if (b[j] == ';')
+    if (wire) /* a key report inside the text of key reports is none */
+        win32_key(v[0], (uint32_t)v[2], v[3] != 0, v[4]);
+}
+
+/* SGR mouse: ESC [ < b ; x ; y M|m */
+static void parse_csi_mouse(const unsigned char *b, size_t end, unsigned char fin)
+{
+    int p[3] = { 0, 0, 0 }, k = 0;
+    for (size_t j = 3; j < end; j++) {
+        if (b[j] == ';') {
+            if (k < 2)
                 k++;
-            else if (k < 5 && b[j] >= '0' && b[j] <= '9' && v[k] < 10000000)
-                v[k] = v[k] * 10 + (b[j] - '0');
+        } else if (b[j] >= '0' && b[j] <= '9') {
+            p[k] = p[k] * 10 + (b[j] - '0');
         }
-        if (wire) /* a key report inside the text of key reports is none */
-            win32_key(v[0], (uint32_t)v[2], v[3] != 0, v[4]);
-        return used;
     }
-    if (n > 2 && b[2] == '<') { /* SGR mouse: ESC [ < b ; x ; y M|m */
-        int p[3] = { 0, 0, 0 }, k = 0;
-        for (size_t j = 3; j < i; j++) {
-            if (b[j] == ';') {
-                if (k < 2)
-                    k++;
-            } else if (b[j] >= '0' && b[j] <= '9') {
-                p[k] = p[k] * 10 + (b[j] - '0');
-            }
-        }
-        Event e;
-        memset(&e, 0, sizeof e);
-        e.type = EV_MOUSE;
-        e.mx = p[1] - 1;
-        e.my = p[2] - 1;
-        e.motion = (p[0] & 32) != 0;
-        e.mb = (p[0] & 64) ? ((p[0] & 1) ? MB_WDOWN : MB_WUP) : (p[0] & 3);
-        e.down = fin == 'M';
-        /* Ctrl-click is the Mac's "secondary click"; terminals that pass it on
-         * report it as the left button with the Ctrl bit: treat it as the right one */
-        bool ctrl_left = !(p[0] & 64) && (p[0] & 3) == MB_LEFT && (p[0] & 16);
-        if (ctrl_left)
-            e.mb = MB_RIGHT;
-        if (e.down && !e.motion && !(p[0] & 64)) /* what arrived, for the performance log */
-            g_clicks[ctrl_left ? 3 : (p[0] & 3) == MB_LEFT ? 0 : (p[0] & 3) == MB_MIDDLE ? 1 : 2]++;
-        push(&e);
-        return used;
-    }
+    Event e;
+    memset(&e, 0, sizeof e);
+    e.type = EV_MOUSE;
+    e.mx = p[1] - 1;
+    e.my = p[2] - 1;
+    e.motion = (p[0] & 32) != 0;
+    e.mb = (p[0] & 64) ? ((p[0] & 1) ? MB_WDOWN : MB_WUP) : (p[0] & 3);
+    e.down = fin == 'M';
+    /* Ctrl-click is the Mac's "secondary click"; terminals that pass it on
+     * report it as the left button with the Ctrl bit: treat it as the right one */
+    bool ctrl_left = !(p[0] & 64) && (p[0] & 3) == MB_LEFT && (p[0] & 16);
+    if (ctrl_left)
+        e.mb = MB_RIGHT;
+    if (e.down && !e.motion && !(p[0] & 64)) /* what arrived, for the performance log */
+        g_clicks[ctrl_left ? 3 : (p[0] & 3) == MB_LEFT ? 0 : (p[0] & 3) == MB_MIDDLE ? 1 : 2]++;
+    push(&e);
+}
 
+static void parse_csi_key(const unsigned char *b, size_t end, unsigned char fin)
+{
     /* params: a[;b[:event]] ...  (kitty protocol adds event types and CSI u) */
     int prm[3][3] = { { 0 } };
     int np = 0, ns = 0;
     bool has_evt = false;
-    for (size_t j = 2; j < i; j++) {
+    for (size_t j = 2; j < end; j++) {
         unsigned char ch = b[j];
         if (ch >= '0' && ch <= '9') {
             prm[np][ns] = prm[np][ns] * 10 + (ch - '0');
@@ -426,10 +421,10 @@ static size_t parse_csi(const unsigned char *b, size_t n, bool *more, bool wire)
     case 'n': /* status report answer: the terminal has shown a frame */
         if (num == 0)
             term_frame_ack();
-        return used;
+        return;
     case 'R': /* cursor position report: the answer to term.c's capability probe */
         term_cursor_report(num, prm[1][0]);
-        return used;
+        return;
     case '~':
         switch (num) {
         case 1: case 7: key = K_HOME; break;
@@ -466,6 +461,32 @@ static size_t parse_csi(const unsigned char *b, size_t n, bool *more, bool wire)
             act = 1;
         push_key_act(key, act);
     }
+}
+
+/* b starts with ESC '['.  Returns bytes consumed, or 0 with *more = true.
+ * wire: the bytes came straight from the terminal (see Stream). */
+static size_t parse_csi(const unsigned char *b, size_t n, bool *more, bool wire)
+{
+    size_t i = 2;
+    while (i < n && !(b[i] >= 0x40 && b[i] <= 0x7E))
+        i++;
+    if (i >= n) {
+        *more = true;
+        return 0;
+    }
+    unsigned char fin = b[i];
+    size_t used = i + 1;
+
+    if (n > 2 && b[2] == '?' && fin == 'u')
+        parse_csi_kitty(b, i);
+    else if (n > 2 && b[2] == '?' && fin == 'y')
+        parse_csi_mode(b, i);
+    else if (fin == '_')
+        parse_csi_win32(b, i, wire);
+    else if (n > 2 && b[2] == '<')
+        parse_csi_mouse(b, i, fin);
+    else
+        parse_csi_key(b, i, fin);
     return used;
 }
 

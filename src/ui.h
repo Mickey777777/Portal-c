@@ -46,6 +46,7 @@ void ui_logo(int y, int anim);
 int  ui_list(UiList *L);
 bool ui_prompt(const char *title, const char *label, char *buf, size_t cap);
 bool ui_confirm(const char *title, const char *msg);
+void ui_message_one(const char *title, const char *line);
 void ui_message(const char *title, const char *const *lines, int n);
 void ui_panel(int x, int y, int w, int h, const char *title, uint32_t fg);
 void ui_footer(const char *text);

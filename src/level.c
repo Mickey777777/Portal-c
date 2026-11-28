@@ -241,7 +241,7 @@ int level_load(const char *path, Level *lv, char *err, size_t errcap)
 
 int level_save(const char *path, const Level *lv)
 {
-    size_t cap = (size_t)(LV_MAX_W + 2) * LV_MAX_H + 1024;
+    size_t cap = LEVEL_TEXT_CAP;
     char *buf = malloc(cap);
     if (!buf)
         return -1;

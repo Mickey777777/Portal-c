@@ -26,10 +26,12 @@
  *               clock_gettime, open, flock, ftruncate (+ write via term.c)
  */
 #include "play.h"
+#include "autopilot.h"
 #include "coop.h"
 #include "level.h"
 #include "keys.h"
 #include "look.h"
+#include "pace.h"
 #include "records.h"
 #include "ui.h"
 #include "view.h"
@@ -37,7 +39,6 @@
 #include <fcntl.h>
 #include <math.h>
 #include <poll.h>
-#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -61,27 +62,7 @@ static bool g_qauto = true; /* adapt detail and frame rate to the link          
 static int g_div = 1;       /* a frame every g_div ticks: 1 = 60 fps, 2 = 30 fps */
 static Look g_look = { .mode = LOOK_MOVE, .sens = LOOK_SENS_DEF }; /* mouse look (look.c) */
 
-/*
- * What to give up when the terminal cannot display 60 full frames a second,
- * from "nothing" to "a lot".  Every frame is always sent complete and exact -
- * nothing is ever left over from an earlier frame.  Detail hardly changes how
- * a still picture looks but a moving one needs fewer bytes; the frame rate
- * goes last, and then to an even 30 rather than to whatever happens to fit.
- */
-typedef struct {
-    int div, detail;
-    bool motion; /* flat shading only while the view turns fast */
-    float cost;  /* measured bytes per second relative to level 0, turning at full speed */
-} Load;
-static const Load LOAD[] = {
-    { 1, 0, false, 1.00f }, { 1, 0, true, 0.76f }, { 1, 2, false, 0.72f },
-    { 2, 0, true, 0.38f },  { 2, 2, false, 0.34f }, { 3, 2, false, 0.24f },
-};
-#define NLOAD ((int)(sizeof LOAD / sizeof *LOAD))
-static int g_load;         /* current level; kept from one chamber to the next */
-static uint64_t g_ban_until[NLOAD], g_ban_for[NLOAD]; /* levels that just proved too much are left alone for a while */
-static float g_peak;       /* most bytes per second this level needed lately */
-static int g_good_secs;
+static Pace g_pace; /* the picture level and how it got there; kept from one chamber to the next */
 
 static void set_load(int level) /* -1: leave the fixed settings of PORTAL_C_QUALITY alone */
 {
@@ -91,11 +72,11 @@ static void set_load(int level) /* -1: leave the fixed settings of PORTAL_C_QUAL
         g_view_still = false;
         return;
     }
-    g_load = level;
+    g_pace.level = level;
     g_view_still = level > 0; /* a link that is the limit: the view and the caster stop bobbing as you walk */
-    g_div = LOAD[level].div;
-    g_view_detail = LOAD[level].detail;
-    g_view_motion = LOAD[level].motion;
+    g_div = PACE_LOAD[level].div;
+    g_view_detail = PACE_LOAD[level].detail;
+    g_view_motion = PACE_LOAD[level].motion;
     g_view_hd = false;
 }
 
@@ -135,79 +116,25 @@ static FILE *perf_log(void)
     return lg;
 }
 
-/*
- * Once a second while playing.  Going down is decided by what happened: frames
- * were held back, and the round-trip fit says it was the link's speed (not its
- * delay).  How far down, and when to come back up, is decided by figures: what
- * the link delivered while it was the limit, against what a level needs.
- */
+/* Once a second while playing: log the second and let pace.c pick the picture for the next. */
 static void adapt_picture(int fps, int bytes, uint64_t now, bool adapt)
 {
-    static float held;                /* bytes per second the link delivered when it last was the limit */
-    static uint64_t held_at;
-    int target = TICK_HZ / g_div;
-    int est = term_link_capacity(); /* from the round-trip fit; 0 = the link's speed is not what limits us */
-    int got = term_link_delivery(); /* measured over the backlogged part of this second */
-    if (got <= 0 && est > 0 && term_flow_window() <= 1)
-        got = est; /* so slow that only one frame at a time is under way: no backlog to measure, the fit has to do */
-    /* Short of frames because the link is too slow for this level?  Then it
-     * delivered less than the level wanted.  After a stall (a lost packet) the
-     * backlog comes through much faster than that: not the link's speed. */
-    bool limited = est > 0 && got > 0 && fps > 0 && fps < target - 3 &&
-                   (float)got < (float)bytes * (float)target / (float)fps * 1.15f;
-    if (limited) {
-        held = held > 0.0f && now - held_at < 3000 ? 0.5f * held + 0.5f * (float)got : (float)got;
-        held_at = now;
-    }
+    int target = TICK_HZ / g_div, level = g_pace.level;
+    PaceSecond sec = { .fps = fps, .target = target, .bytes = bytes, .capacity = term_link_capacity(),
+                       .delivery = term_link_delivery(), .window = term_flow_window(), .now = now };
+    int link = pace_second(&g_pace, &sec, adapt);
     FILE *lg = perf_log();
     if (lg) {
         /* input: Esc keys, escape codes that came in pieces, pieces dropped, focus lost/gained */
         fprintf(lg, "%d/%d  %d  %d  %d  %d  %s%d  %s key-up=%s clicks L%d M%d R%d ctrl%d  esc%d split%d drop%d focus%d/%d\n",
-                fps, target, bytes, limited ? got : est, term_link_rtt(), term_flow_window(), g_qauto ? "L" : "fixed Q",
-                g_qauto ? g_load : g_view_detail + 1, term_caps(), g_kitty_ok ? "yes" : g_win32_ok ? "win32" : "no", g_clicks[0], g_clicks[1],
+                fps, target, bytes, link, term_link_rtt(), term_flow_window(), g_qauto ? "L" : "fixed Q",
+                g_qauto ? level : g_view_detail + 1, term_caps(), g_kitty_ok ? "yes" : g_win32_ok ? "win32" : "no", g_clicks[0], g_clicks[1],
                 g_clicks[2], g_clicks[3], g_input_stat[IS_ESC], g_input_stat[IS_SPLIT], g_input_stat[IS_DROP],
                 g_input_stat[IS_FOCUS_OUT], g_input_stat[IS_FOCUS_IN]);
         fflush(lg);
     }
-    if (!adapt)
-        return;
-    g_peak = (float)bytes > g_peak * 0.95f ? (float)bytes : g_peak * 0.95f;
-    if (limited) {
-        g_good_secs = 0;
-        if (g_load >= NLOAD - 1)
-            return;
-        /* this level got fps/target of its frames through: go to one that needs no more than that */
-        float fits = LOAD[g_load].cost * (float)fps / (float)target * 0.97f;
-        int to = g_load + 1;
-        while (to < NLOAD - 1 && LOAD[to].cost > fits)
-            to++;
-        /* every failure doubles the time before this level is tried again */
-        g_ban_for[g_load] = g_ban_for[g_load] ? (g_ban_for[g_load] < 240000 ? g_ban_for[g_load] * 2 : 480000) : 30000;
-        g_ban_until[g_load] = now + g_ban_for[g_load];
-        g_peak *= LOAD[to].cost / LOAD[g_load].cost;
-        set_load(to);
-        return;
-    }
-    if (fps < target - 2) { /* short of frames, but not because of the link's speed (a stall, a far link warming up) */
-        g_good_secs = 0;
-        return;
-    }
-    g_good_secs++;
-    if (g_load == 0) {
-        if (g_good_secs > 90)
-            memset(g_ban_for, 0, sizeof g_ban_for); /* a long time without trouble: forget old failures */
-        return;
-    }
-    /* Running smoothly.  One step back up when it is not barred and - as long as
-     * the link's capacity is known from a recent limit - should fit into it. */
-    int to = g_load - 1;
-    if (g_good_secs < 4 || now < g_ban_until[to])
-        return;
-    if (held > 0.0f && now - held_at < 45000 && g_peak * LOAD[to].cost / LOAD[g_load].cost > held * 0.92f)
-        return;
-    g_peak *= LOAD[to].cost / LOAD[g_load].cost;
-    set_load(to);
-    g_good_secs = 0;
+    if (g_pace.level != level)
+        set_load(g_pace.level);
 }
 
 /* ---- HUD and text overlays ------------------------------------------------------ */
@@ -436,6 +363,13 @@ static void draw_clamp(const Game *g, const CoopHud *ch)
 
 /* ---- input ----------------------------------------------------------------------- */
 
+/* Drop held movement and one-shot actions together when play is interrupted. */
+static void clear_controls(Keys *keys, uint16_t *pending)
+{
+    keys_reset(keys);
+    *pending = 0;
+}
+
 static uint16_t tap_bits(int k)
 {
     if (k >= 'A' && k <= 'Z')
@@ -449,145 +383,6 @@ static uint16_t tap_bits(int k)
     case 'q': return IN_PING; /* co-op only */
     }
     return 0;
-}
-
-/* ---- autopilot (testing) -----------------------------------------------------------
- * PORTAL_C_AUTOPILOT holds a script in the language of tests/simtest.c that
- * plays instead of the keyboard, so that two real game processes can be run
- * through the co-op chambers over a real connection.  One script per chamber,
- * separated by '|'.  Besides simtest's words (g t f w A B e J):
- *   d MASK   wait until the doors of these colours are open (1 orange, 2 cyan, 4 yellow)
- *   p        wait until the partner's rifts are linked
- *   n X Y    wait until the partner is near (X,Y)        x   ... is at the exit
- *   q        ping                                        R   restart the chamber (once)
- *   s PCT    wait until this window is squeezed PCT percent: a script cannot drag the
- *            edge of a window, so it asks for that with a line "squeeze CHAMBER PCT"
- *            in the log, and whoever runs it resizes the terminal (tests/coop_e2e.py)
- *   b        wait until the halves of the bridge have met
- * PORTAL_C_AUTOLOG names a file that gets a line per cleared chamber.
- */
-typedef struct {
-    bool active, first, fresh, restarted;
-    char buf[1536], *save;
-    char op;
-    float a, b;
-    int left, won_ticks, chamber;
-} Autopilot;
-
-static void auto_begin(Autopilot *ap, int chamber)
-{
-    const char *s = getenv("PORTAL_C_AUTOPILOT");
-    ap->active = false;
-    for (int i = 0; s && i < chamber; i++) {
-        s = strchr(s, '|');
-        s = s ? s + 1 : NULL;
-    }
-    if (!s)
-        return;
-    size_t n = strcspn(s, "|");
-    if (n >= sizeof ap->buf)
-        n = sizeof ap->buf - 1;
-    memcpy(ap->buf, s, n);
-    ap->buf[n] = '\0';
-    ap->save = NULL;
-    ap->first = ap->active = true;
-    ap->op = 0;
-    ap->won_ticks = 0;
-    ap->chamber = chamber;
-}
-
-static void auto_log(const char *fmt, ...)
-{
-    const char *path = getenv("PORTAL_C_AUTOLOG");
-    FILE *f = path ? fopen(path, "a") : NULL;
-    if (!f)
-        return;
-    va_list va;
-    va_start(va, fmt);
-    vfprintf(f, fmt, va);
-    va_end(va);
-    fclose(f);
-}
-
-/* the input of one tick; *restart is set when the script asks for a restart */
-static void auto_step(Autopilot *ap, const Game *g, TickInput *in, bool *restart)
-{
-    for (int guard = 0; guard < 6; guard++) { /* words that take no time lead straight on to the next */
-        if (!ap->op) {
-            char *w = strtok_r(ap->first ? ap->buf : NULL, " ", &ap->save), *x = NULL, *y = NULL;
-            ap->first = false;
-            if (!w) {
-                ap->op = '.';
-                return;
-            }
-            ap->op = w[0];
-            if (strchr("gJn", ap->op)) {
-                x = strtok_r(NULL, " ", &ap->save);
-                y = strtok_r(NULL, " ", &ap->save);
-            } else if (strchr("tfwds", ap->op)) {
-                x = strtok_r(NULL, " ", &ap->save);
-            }
-            ap->a = x ? (float)atof(x) : 0.0f;
-            ap->b = y ? (float)atof(y) : 0.0f;
-            ap->left = ap->op == 'f' || ap->op == 'w' ? (int)ap->a : 900;
-            ap->fresh = true;
-        }
-        float dx = ap->a - g->px, dy = ap->b - g->py, qx = ap->a - g->peer.x, qy = ap->b - g->peer.y;
-        bool next = false;
-        switch (ap->op) {
-        case '.': return;
-        case 'g':
-        case 'J':
-            if (dx * dx + dy * dy < 0.12f * 0.12f || ap->left-- <= 0) {
-                next = true;
-                break;
-            }
-            in->btn = (uint16_t)(IN_FWD | (ap->op == 'J' && ap->fresh ? IN_JUMP : 0));
-            in->has_aim = true;
-            in->aim = atan2f(dy, dx);
-            ap->fresh = false;
-            return;
-        case 't':
-            in->has_aim = true;
-            in->aim = ap->a * (float)M_PI / 180.0f;
-            ap->op = 0;
-            return;
-        case 'f':
-        case 'w':
-            if (ap->left-- <= 0) {
-                next = true;
-                break;
-            }
-            in->btn = ap->op == 'f' ? IN_FWD : 0;
-            return;
-        case 'A': in->btn = IN_FIRE_A; ap->op = 0; return;
-        case 'B': in->btn = IN_FIRE_B; ap->op = 0; return;
-        case 'e': in->btn = IN_USE; ap->op = 0; return;
-        case 'q': in->btn = IN_PING; ap->op = 0; return;
-        case 'd': next = (game_door_mask(g) & (int)ap->a) == (int)ap->a; break;
-        case 'p': next = game_linked(g, 2); break;
-        case 'b': next = g->bridge >= 1.0f; break;
-        case 's':
-            if (ap->fresh)
-                auto_log("squeeze %d %d\n", ap->chamber + 1, (int)ap->a);
-            ap->fresh = false;
-            next = fabsf(g->squeeze * 100.0f - ap->a) < 5.0f;
-            break;
-        case 'x': next = g->peer.on && g->peer.at_exit; break;
-        case 'n': next = g->peer.on && qx * qx + qy * qy < 0.7f * 0.7f; break;
-        case 'R':
-            ap->op = 0;
-            if (!ap->restarted) {
-                ap->restarted = true;
-                *restart = true;
-            }
-            return;
-        default: next = true; break;
-        }
-        if (!next)
-            return; /* still waiting */
-        ap->op = 0;
-    }
 }
 
 /* ---- results ------------------------------------------------------------------- */
@@ -756,8 +551,8 @@ PlayResult play_level(const PlayOpts *o)
         g_qauto = false;
     }
     const char *lenv = getenv("PORTAL_C_LEVEL"); /* testing: stay on one automatic level */
-    bool pinned = lenv && g_qauto && atoi(lenv) >= 0 && atoi(lenv) < NLOAD;
-    set_load(pinned ? atoi(lenv) : g_qauto ? g_load : -1);
+    bool pinned = lenv && g_qauto && atoi(lenv) >= 0 && atoi(lenv) < PACE_LEVELS;
+    set_load(pinned ? atoi(lenv) : g_qauto ? g_pace.level : -1);
     uint32_t anim = 0;
     char toast[96] = "";
     uint16_t pend = 0;
@@ -878,8 +673,7 @@ PlayResult play_level(const PlayOpts *o)
             bool release = ev.type == EV_KEY && ev.act == 3;
             if (ev.type == EV_KEY && (ev.key == K_FOCUS_OUT || ev.key == K_FOCUS_IN)) {
                 focused = ev.key == K_FOCUS_IN;
-                keys_reset(&keys);
-                pend = 0;
+                clear_controls(&keys, &pend);
                 look_away(); /* the window lost the focus or got it back */
                 continue;
             }
@@ -978,8 +772,7 @@ PlayResult play_level(const PlayOpts *o)
                 }
                 if (k == 'r' || k == 'R') {
                     restart_run(g, o, &rec);
-                    keys_reset(&keys);
-                    pend = 0;
+                    clear_controls(&keys, &pend);
                     st = ST_PLAY;
                 } else if ((k == 'v' || k == 'V') && o->mode == PM_NORMAL) {
                     char path[PATH_CAP + 32];
@@ -1006,17 +799,14 @@ PlayResult play_level(const PlayOpts *o)
                     paused = true;
                     psel = 0;
                     look_away();
-                    keys_reset(&keys);
-                    pend = 0;
+                    clear_controls(&keys, &pend);
                 } else if ((k == 'r' || k == 'R') && !coop) { /* co-op: from the pause menu, it restarts both */
                     restart_run(g, o, &rec);
-                    keys_reset(&keys);
-                    pend = 0;
+                    clear_controls(&keys, &pend);
                 } else if (k == K_F1 || k == '?' || k == 'h' || k == 'H') {
                     help = true;
                     look_away();
-                    keys_reset(&keys);
-                    pend = 0;
+                    clear_controls(&keys, &pend);
                 } else if (k == 'm' || k == 'M') {
                     g_view_minimap = !g_view_minimap;
                 } else if (k == 't' || k == 'T') {
@@ -1053,8 +843,7 @@ PlayResult play_level(const PlayOpts *o)
             break;
         if (coop_restart) { /* both sides begin the same round from the start */
             restart_run(g, o, &rec);
-            keys_reset(&keys);
-            pend = 0;
+            clear_controls(&keys, &pend);
             st = ST_PLAY;
             have_snap = said_wait = said_partner = false;
             widest = scr_w;
@@ -1085,8 +874,7 @@ PlayResult play_level(const PlayOpts *o)
 
         /* ---------- simulation ---------- */
         if (st != ST_PLAY || paused || help || ch.lost || !focused) {
-            keys_reset(&keys);
-            pend = 0;
+            clear_controls(&keys, &pend);
         }
         if (squeezes) { /* the window itself is an input: it goes on counting behind a menu, too */
             if (scr_w > widest)

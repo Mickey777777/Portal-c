@@ -41,6 +41,7 @@ int     ensure_dir(const char *path);
 char   *read_file(const char *path, size_t *len_out);
 int     atomic_write_file(const char *path, const void *data, size_t len);
 void    fmt_time(uint32_t ticks, char *out, size_t cap);
+void    file_stem(const char *file, char *out, size_t cap);
 void    id_to_filename(const char *id, char *out, size_t cap);
 
 #endif
