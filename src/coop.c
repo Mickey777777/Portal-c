@@ -7,8 +7,9 @@
  *     with).  Every grab raises the cube's version; a snapshot with a higher
  *     version takes the cube over, and when both grab in the same instant the
  *     first player keeps it;
- *   - buttons and doors are not sent at all: both sides work them out from
- *     the same bodies and cubes.
+ *   - buttons, doors and bridges are not sent at all: both sides work them
+ *     out from the same bodies and cubes, and from how far each player says
+ *     its window is squeezed.
  *
  * Everything in a snapshot comes from the network, so it is checked before
  * it is allowed into the world.
@@ -28,6 +29,7 @@ void coop_snap(const Game *g, CoopSnap *s)
     s->flags = (uint8_t)((g->dead ? CS_DEAD : 0) | (g->at_exit ? CS_AT_EXIT : 0));
     s->deaths = (uint16_t)g->deaths;
     s->shots = (uint16_t)g->shots;
+    s->squeeze = g->squeeze;
     s->p[0] = g->p[0];
     s->p[1] = g->p[1];
     for (int i = 0; i < g->ncube; i++) {
@@ -80,6 +82,7 @@ bool coop_apply(Game *g, const CoopSnap *s, bool host, float ease)
     q->at_exit = (s->flags & CS_AT_EXIT) != 0;
     q->deaths = s->deaths;
     q->shots = s->shots;
+    q->squeeze = isfinite(s->squeeze) ? fminf(fmaxf(s->squeeze, 0.0f), 1.0f) : 0.0f;
 
     /* its rifts.  One face holds one rift: if both players opened one on the
      * same face before they knew of the other's, the first player's stays. */

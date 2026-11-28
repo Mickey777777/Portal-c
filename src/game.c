@@ -373,6 +373,92 @@ static void update_doors(Game *g)
     }
 }
 
+/* ---- the squeezed window: clamp plates and bridges ----------------------------
+ * A bridge is a straight run of bridge cells over acid.  Its two halves rest
+ * in the banks and slide out towards each other; g->bridge says how far (1 =
+ * they meet in the middle).  What moves them is the width of a terminal
+ * window: the player standing on a clamp plate pushes the halves together by
+ * making their own window narrower (g->squeeze, measured by the game loop).
+ * Nobody can hold a bridge and walk on it - that takes two.
+ *
+ * Like the doors, the bridge is not sent over the network: both sides work
+ * it out from the same bodies and from the squeeze each player reports.
+ */
+#define BRIDGE_TRAVEL 40 /* ticks the halves take from apart to joined */
+
+static bool on_clamp(const Game *g, float x, float y, float z)
+{
+    return z < 0.05f && game_tile(g, (int)floorf(x), (int)floorf(y)) == T_CLAMP;
+}
+
+int game_on_clamp(const Game *g)
+{
+    const Peer *q = &g->peer;
+    return (!g->dead && on_clamp(g, g->px, g->py, g->pz) ? 1 : 0) |
+           (q->on && !q->dead && on_clamp(g, q->x, q->y, q->z) ? 2 : 0);
+}
+
+float game_clamp_squeeze(const Game *g, int x, int y)
+{
+    int who = game_on_clamp(g);
+    float s = -1.0f;
+    if ((who & 1) && (int)floorf(g->px) == x && (int)floorf(g->py) == y)
+        s = g->squeeze;
+    if ((who & 2) && (int)floorf(g->peer.x) == x && (int)floorf(g->peer.y) == y && g->peer.squeeze > s)
+        s = g->peer.squeeze;
+    return s;
+}
+
+static void update_bridge(Game *g)
+{
+    int who = game_on_clamp(g);
+    float want = 0.0f, step = 1.0f / BRIDGE_TRAVEL, was = g->bridge;
+    if (who & 1)
+        want = g->squeeze;
+    if ((who & 2) && g->peer.squeeze > want)
+        want = g->peer.squeeze;
+    want = fminf(fmaxf(want, 0.0f), 1.0f);
+    g->bridge = g->bridge < want ? fminf(g->bridge + step, want) : fmaxf(g->bridge - step, want);
+    if ((was >= 1.0f) != (g->bridge >= 1.0f))
+        g->fx |= FX_BRIDGE;
+}
+
+/* bridge cells in a row from (x,y), not counting it, in direction (dx,dy) */
+static int bridge_run(const Game *g, int x, int y, int dx, int dy)
+{
+    int n = 0;
+    while (game_tile(g, x + (n + 1) * dx, y + (n + 1) * dy) == T_BRIDGE)
+        n++;
+    return n;
+}
+
+/* A cell belongs to the longer of the two straight runs of bridge cells
+ * through it (west-east if they are alike), so a bridge may be several cells
+ * wide.  Each half covers reach = bridge * length / 2 cells from its bank. */
+float game_bridge_depth(const Game *g, float x, float y, bool *west_east)
+{
+    int cx = (int)floorf(x), cy = (int)floorf(y);
+    int w = bridge_run(g, cx, cy, -1, 0), e = bridge_run(g, cx, cy, 1, 0);
+    int n = bridge_run(g, cx, cy, 0, -1), s = bridge_run(g, cx, cy, 0, 1);
+    bool we = w + e >= n + s;
+    float len = (float)(we ? w + e + 1 : n + s + 1), u = we ? (float)w + x - (float)cx : (float)n + y - (float)cy;
+    if (west_east)
+        *west_east = we;
+    return g->bridge * len * 0.5f - fminf(u, len - u);
+}
+
+bool game_bridge_deck(const Game *g, float x, float y)
+{
+    return game_tile(g, (int)floorf(x), (int)floorf(y)) == T_BRIDGE && game_bridge_depth(g, x, y, NULL) >= 0.0f;
+}
+
+/* acid, or the gap between the halves of a bridge */
+static bool deadly_floor(const Game *g, float x, float y)
+{
+    int t = game_tile(g, (int)floorf(x), (int)floorf(y));
+    return t == T_ACID || (t == T_BRIDGE && game_bridge_depth(g, x, y, NULL) < 0.0f);
+}
+
 void game_held_pos(const Game *g, float *x, float *y)
 {
     float hx = g->px + cosf(g->yaw) * HOLD_DIST, hy = g->py + sinf(g->yaw) * HOLD_DIST;
@@ -469,7 +555,7 @@ static void update_cubes(Game *g)
                 c->vz = 0.0f;
             }
         }
-        if (c->z <= 0.0f && game_tile(g, (int)floorf(c->x), (int)floorf(c->y)) == T_ACID)
+        if (c->z <= 0.0f && deadly_floor(g, c->x, c->y))
             lose_cube(g, i);
     }
 }
@@ -689,6 +775,7 @@ void game_tick(Game *g, const TickInput *in)
             respawn(g);
         update_cubes(g);
         update_doors(g);
+        update_bridge(g);
         return;
     }
 
@@ -792,7 +879,7 @@ void game_tick(Game *g, const TickInput *in)
     int cx = (int)floorf(g->px), cy = (int)floorf(g->py);
     int tile = game_tile(g, cx, cy);
     if (g->ground) {
-        if (tile == T_ACID)
+        if (deadly_floor(g, g->px, g->py))
             die(g);
         else if (tile >= T_PAD_N && tile <= T_PAD_W) {
             float dx, dy;
@@ -833,4 +920,5 @@ void game_tick(Game *g, const TickInput *in)
 
     update_cubes(g);
     update_doors(g);
+    update_bridge(g);
 }

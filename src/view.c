@@ -484,6 +484,46 @@ static bool mesh_opaque(float u, float z, float fu, float fz)
     return frac(u / pu) * pu < wu || frac(z / pz) * pz < wz;
 }
 
+/* The deck of a bridge half (the squeezed window, game.c).  depth: how far
+ * behind the tip of its half the point is; v: where it is across this lane,
+ * lo / hi: the lane has an open side there (a kerb).
+ * fa / ha: footprint and line half-width along the span, fv: footprint across.
+ * The joints are counted from the tip, so they travel with the half as it
+ * slides; the tip is a lit strip that turns green once the halves have met. */
+static uint32_t tex_deck(const Game *g, float depth, float v, bool lo, bool hi, float fa, float ha, float fv)
+{
+    float kerb = fv > 0.07f ? fv : 0.07f, tip = fa * 1.1f > 0.09f ? fa * 1.1f : 0.09f;
+    if (depth < tip)
+        return (g->bridge >= 1.0f ? 0x00D75Fu : 0xFFFFFFu) | EMIT;
+    if ((lo && v < kerb) || (hi && v > 1.0f - kerb))
+        return 0xE4E4E4u;
+    float dj = frac(depth * 2.0f) * 0.5f; /* a joint every half cell */
+    if (dj > 0.25f)
+        dj = 0.5f - dj;
+    return mix(0x9E9E9Eu, 0x4E4E4Eu, dj < ha ? line_k(fa, 0.03f) : 0.0f);
+}
+
+/* A clamp plate: white, with a picture of what to do on it - a window between
+ * two arrows that push its sides in.  While somebody stands on it the picture
+ * is green (bright once the bridge is whole) and the window in it as narrow as
+ * that player's really is. */
+static uint32_t tex_clamp(const Game *g, int cx, int cy, float fx, float fy, float fp)
+{
+    float s = game_clamp_squeeze(g, cx, cy), ex = fabsf(fx - 0.5f), ey = fabsf(fy - 0.5f);
+    uint32_t ink = s < 0.0f ? 0x262626u : g->bridge >= 1.0f ? 0x00D75Fu | EMIT : 0x008700u;
+    if (ex > 0.45f || ey > 0.45f)
+        return 0x767676u; /* rim */
+    if (fp > 0.08f) /* too far away for the picture: a white plate, tinted while it is in use */
+        return s < 0.0f ? 0xE4E4E4u : mix(0xE4E4E4u, ink & 0xFFFFFFu, 0.4f);
+    float hw = 0.22f - 0.12f * (s > 0.0f ? s : 0.0f); /* half the width of the window in the picture */
+    if (ex < hw && ey < 0.24f && (ex > hw - 0.05f || ey > 0.19f))
+        return ink; /* its frame */
+    float a = ex - hw - 0.04f; /* outwards from the tip of an arrow */
+    if (a > 0.0f && ((a < 0.13f && ey < a * 0.9f) || (a < 0.19f && ey < 0.035f)))
+        return ink;
+    return 0xE4E4E4u;
+}
+
 /* fpx / fpy: sample footprint across a line x = const / y = const;
  * hx / hy: half the width such a line is drawn with */
 static uint32_t tex_floor(const Frame *F, float wx, float wy, float fpx, float fpy, float hx, float hy)
@@ -494,6 +534,16 @@ static uint32_t tex_floor(const Frame *F, float wx, float wy, float fpx, float f
     int t = game_tile(g, cx, cy);
     float fp = fpx > fpy ? fpx : fpy;
     uint32_t base = 0x5C5C5Cu;
+    if (t == T_BRIDGE) {
+        bool we;
+        float depth = game_bridge_depth(g, wx, wy, &we);
+        if (depth >= 0.0f) /* a wide bridge has kerbs along its two outer lanes only */
+            return we ? tex_deck(g, depth, fy, game_tile(g, cx, cy - 1) != T_BRIDGE, game_tile(g, cx, cy + 1) != T_BRIDGE, fpx, hx, fpy)
+                      : tex_deck(g, depth, fx, game_tile(g, cx - 1, cy) != T_BRIDGE, game_tile(g, cx + 1, cy) != T_BRIDGE, fpy, hy, fpx);
+        t = T_ACID; /* between the halves: the acid below */
+    } else if (t == T_CLAMP) {
+        return tex_clamp(g, cx, cy, fx, fy, fp);
+    }
     int btn = tile_button(t);
     if (btn >= 0) { /* the ring keeps the colour of its doors, the middle turns green under a weight */
         float d = hypotf(fx - 0.5f, fy - 0.5f);
@@ -1321,6 +1371,8 @@ static uint32_t map_color(const Game *g, int x, int y)
     case T_EXIT: return 0x5FFF87u;
     case T_PAD_N: case T_PAD_E: case T_PAD_S: case T_PAD_W: return 0xD7AF00u;
     case T_COIN: return 0xFFD700u;
+    case T_BRIDGE: return game_bridge_deck(g, (float)x + 0.5f, (float)y + 0.5f) ? 0xBCBCBCu : 0x005F00u;
+    case T_CLAMP: return 0xFFFFFFu;
     }
     return 0x1C1C1Cu;
 }

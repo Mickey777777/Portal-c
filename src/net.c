@@ -9,7 +9,7 @@
  *   LEVEL   round:1 index:1 total:1 idlen:1 id text    host -> guest
  *   READY                                     guest -> host once the level is parsed
  *   GO                                        host -> guest, both start the countdown
- *   SNAP    round:1 + body, rifts, cubes      ~30 times a second (see pack_snap)
+ *   SNAP    round:1 + body, rifts, squeeze, cubes   ~30 times a second (see pack_snap)
  *   COIN    round:1 x:1 y:1                   a coin was picked up
  *   PING    round:1 x:4 y:4 z:4               "look here"
  *   RESTART round:1                           start this chamber again, as round N
@@ -52,7 +52,7 @@
 
 enum { M_HELLO = 1, M_LEVEL, M_READY, M_GO, M_SNAP, M_COIN, M_PING, M_RESTART, M_FINISH, M_ECHO, M_ECHO_R, M_BYE };
 
-#define SNAP_HEAD   29    /* bytes before the cubes */
+#define SNAP_HEAD   30    /* bytes before the cubes */
 #define SNAP_CUBE   16
 #define SNAP_MAX    (SNAP_HEAD + MAX_CUBES * SNAP_CUBE)
 #define QUEUE_LIMIT 32768 /* unsent bytes above which snapshots are skipped */
@@ -166,6 +166,7 @@ static size_t pack_snap(uint8_t *b, uint8_t round, const CoopSnap *s)
     }
     int nc = s->ncube < MAX_CUBES ? s->ncube : MAX_CUBES;
     b[28] = (uint8_t)nc;
+    b[29] = (uint8_t)lroundf(fminf(fmaxf(s->squeeze, 0.0f), 1.0f) * 255.0f); /* how narrow the sender's window is */
     for (int i = 0; i < nc; i++) {
         const CoopCube *c = &s->cube[i];
         uint8_t *q = b + SNAP_HEAD + i * SNAP_CUBE;
@@ -197,6 +198,7 @@ static bool unpack_snap(const uint8_t *b, size_t len, uint8_t *round, CoopSnap *
         s->p[k] = (Portal){ (q[0] & 0x80) != 0, q[1], q[2], DIRS[q[0] & 3][0], DIRS[q[0] & 3][1] };
     }
     s->ncube = b[28];
+    s->squeeze = (float)b[29] / 255.0f;
     for (int i = 0; i < s->ncube; i++) {
         const uint8_t *q = b + SNAP_HEAD + i * SNAP_CUBE;
         s->cube[i] = (CoopCube){ q[0], q[1], get16(q + 2), getf(q + 4), getf(q + 8), getf(q + 12) };

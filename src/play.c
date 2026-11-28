@@ -18,6 +18,10 @@
  * that snapshot (coop.c), and every other tick our own snapshot goes out.
  * The chamber never pauses - a menu only stops your own input.
  *
+ * The squeezed window: in a co-op chamber the width of the terminal window is
+ * an input of its own (SIGWINCH + ioctl(TIOCGWINSZ), term.c).  From a clamp
+ * plate, a window made narrower pushes the halves of a bridge together.
+ *
  * System calls: timerfd_create, timerfd_settime, poll, read, close,
  *               clock_gettime, open, flock, ftruncate (+ write via term.c)
  */
@@ -175,10 +179,17 @@ static void draw_hud(const Game *g, const PlayOpts *o, const CoopHud *ch, int sp
         char q[4] = { 'Q', (char)('1' + g_view_detail), 0, 0 };
         snprintf(perf, sizeof perf, "%s%s %dfps  ", g_view_hd ? "HD" : q, g_qauto ? "" : "!", g_hud_fps);
     }
-    /* co-op: the two of you share the count */
-    snprintf(line, sizeof line, "%s%s  deaths %d  shots %d  coins %d/%d", perf, tbuf, g->deaths + (ch ? g->peer.deaths : 0),
-             g->shots + (ch ? g->peer.shots : 0), g->coins, g->coins_total);
-    scr_text(scr_w - utf8_len(line) - 9, 0, line, C_TEXT, C_PANEL, 0);
+    /* co-op: the two of you share the count.  A window that was made narrow
+     * (the squeezed window) keeps the chamber's name and drops figures instead. */
+    int deaths = g->deaths + (ch ? g->peer.deaths : 0), shots = g->shots + (ch ? g->peer.shots : 0);
+    int room = scr_w - 9 - x - utf8_len(g->lv.name) - 2;
+    snprintf(line, sizeof line, "%s%s  deaths %d  shots %d  coins %d/%d", perf, tbuf, deaths, shots, g->coins, g->coins_total);
+    if (utf8_len(line) > room)
+        snprintf(line, sizeof line, "%s  deaths %d  shots %d", tbuf, deaths, shots);
+    if (utf8_len(line) > room)
+        snprintf(line, sizeof line, "%s", tbuf);
+    if (utf8_len(line) <= room)
+        scr_text(scr_w - utf8_len(line) - 9, 0, line, C_TEXT, C_PANEL, 0);
     scr_text(scr_w - 8, 0, " Z ", 231, g->p[0].on ? C_BLUE : 240, AT_BOLD);
     scr_text(scr_w - 4, 0, " X ", 231, g->p[1].on ? C_ORANGE : 240, AT_BOLD);
 
@@ -267,6 +278,8 @@ static const char *HELP_LINES[] = {
     "of its colour is down: red - orange door, cyan - cyan, yellow - yellow.",
     "Co-op: your partner is purple, its rifts violet and pink - walk through",
     "them like your own. You leave together: both at the green exit.",
+    "Clamp plate (white, co-op): stand on it and make your terminal window",
+    "narrower, or its font bigger - the halves of the bridge slide together.",
 };
 
 void play_help(void)
@@ -297,6 +310,57 @@ static void draw_menu(const char *title, const char *const *items, int n, int se
     }
 }
 
+/* ---- the squeezed window ------------------------------------------------------------
+ * squeeze = how much narrower the window is now than it was at its widest in
+ * this chamber, 0..1.  Only the number of columns counts, so a bigger font
+ * squeezes just as well as dragging the edge of the window does - and every
+ * terminal reports its size.
+ */
+#define SQUEEZE_SPAN 0.40f /* a window this much narrower than at its widest joins the bridge */
+#define SQUEEZE_COLS 20    /* term.c never reports fewer columns than this */
+
+static float squeeze_of(int cols, int widest)
+{
+    float span = (float)widest * SQUEEZE_SPAN, room = (float)(widest - SQUEEZE_COLS);
+    if (span > room)
+        span = room; /* a small window cannot give up more than it has */
+    if (span < 1.0f)
+        return 0.0f;
+    float s = (float)(widest - cols) / span;
+    return s < 0.0f ? 0.0f : s > 1.0f ? 1.0f : s;
+}
+
+/* The clamp gauge, for both players while somebody stands on a plate: the two
+ * halves of the bridge as bars that grow towards each other.  It has to fit
+ * into a window that was just made narrow. */
+static void draw_clamp(const Game *g, const CoopHud *ch)
+{
+    int who = game_on_clamp(g);
+    if (!who || scr_h < 8)
+        return;
+    bool joined = g->bridge >= 1.0f;
+    char cap[64], num[8];
+    if (who & 1)
+        snprintf(cap, sizeof cap, "%s", joined ? "joined - keep this window narrow" : "make this window narrower");
+    else
+        snprintf(cap, sizeof cap, joined ? "%.20s holds the bridge - cross" : g->bridge > 0.0f ? "%.20s is squeezing the bridge"
+                                                                                               : "%.20s is on the clamp plate",
+                 ch->name);
+    snprintf(num, sizeof num, " %3d%% ", (int)(g->bridge * 100.0f + 0.5f));
+    int bar = scr_w - 10 < 24 ? (scr_w - 10) & ~1 : 24;
+    int w = 1 + bar + (int)strlen(num), capw = utf8_len(cap) + 1;
+    bool room = w + capw <= scr_w;
+    if (room)
+        w += capw;
+    int x = (scr_w - w) / 2, y = 3, out = (int)(g->bridge * (float)(bar / 2) + 0.5f);
+    scr_fill(x, y, w, 1, ' ', C_TEXT, C_PANEL);
+    for (int i = 0; i < bar; i++) /* deck white (green once it is whole), the gap acid green */
+        scr_put(x + 1 + i, y, ' ', 0, i < out || i >= bar - out ? (joined ? C_GOOD : 255u) : 22u, 0);
+    scr_text(x + 1 + bar, y, num, joined ? C_GOOD : 231, C_PANEL, AT_BOLD);
+    if (room)
+        scr_text(x + 1 + bar + (int)strlen(num), y, cap, C_TEXT, C_PANEL, 0);
+}
+
 /* ---- input ----------------------------------------------------------------------- */
 
 static uint16_t tap_bits(int k)
@@ -323,6 +387,10 @@ static uint16_t tap_bits(int k)
  *   p        wait until the partner's rifts are linked
  *   n X Y    wait until the partner is near (X,Y)        x   ... is at the exit
  *   q        ping                                        R   restart the chamber (once)
+ *   s PCT    wait until this window is squeezed PCT percent: a script cannot drag the
+ *            edge of a window, so it asks for that with a line "squeeze CHAMBER PCT"
+ *            in the log, and whoever runs it resizes the terminal (tests/coop_e2e.py)
+ *   b        wait until the halves of the bridge have met
  * PORTAL_C_AUTOLOG names a file that gets a line per cleared chamber.
  */
 typedef struct {
@@ -330,7 +398,7 @@ typedef struct {
     char buf[1536], *save;
     char op;
     float a, b;
-    int left, won_ticks;
+    int left, won_ticks, chamber;
 } Autopilot;
 
 static void auto_begin(Autopilot *ap, int chamber)
@@ -352,6 +420,7 @@ static void auto_begin(Autopilot *ap, int chamber)
     ap->first = ap->active = true;
     ap->op = 0;
     ap->won_ticks = 0;
+    ap->chamber = chamber;
 }
 
 static void auto_log(const char *fmt, ...)
@@ -382,7 +451,7 @@ static void auto_step(Autopilot *ap, const Game *g, TickInput *in, bool *restart
             if (strchr("gJn", ap->op)) {
                 x = strtok_r(NULL, " ", &ap->save);
                 y = strtok_r(NULL, " ", &ap->save);
-            } else if (strchr("tfwd", ap->op)) {
+            } else if (strchr("tfwds", ap->op)) {
                 x = strtok_r(NULL, " ", &ap->save);
             }
             ap->a = x ? (float)atof(x) : 0.0f;
@@ -424,6 +493,13 @@ static void auto_step(Autopilot *ap, const Game *g, TickInput *in, bool *restart
         case 'q': in->btn = IN_PING; ap->op = 0; return;
         case 'd': next = (game_door_mask(g) & (int)ap->a) == (int)ap->a; break;
         case 'p': next = game_linked(g, 2); break;
+        case 'b': next = g->bridge >= 1.0f; break;
+        case 's':
+            if (ap->fresh)
+                auto_log("squeeze %d %d\n", ap->chamber + 1, (int)ap->a);
+            ap->fresh = false;
+            next = fabsf(g->squeeze * 100.0f - ap->a) < 5.0f;
+            break;
         case 'x': next = g->peer.on && g->peer.at_exit; break;
         case 'n': next = g->peer.on && qx * qx + qy * qy < 0.7f * 0.7f; break;
         case 'R':
@@ -620,6 +696,8 @@ PlayResult play_level(const PlayOpts *o)
     uint8_t round = coop ? *o->round : 0;
     CoopSnap peer_snap;
     bool have_snap = false, said_wait = false, said_partner = false;
+    const bool squeezes = coop || o->mode == PM_TEST; /* not where a run is recorded: a replay knows nothing of windows */
+    int widest = scr_w, on_plate = 0;
     uint64_t last_echo = 0;
     bool pending_restart = false;
     CoopHud ch;
@@ -906,6 +984,8 @@ PlayResult play_level(const PlayOpts *o)
             pend = 0;
             st = ST_PLAY;
             have_snap = said_wait = said_partner = false;
+            widest = scr_w;
+            on_plate = 0;
             memset(&wi, 0, sizeof wi);
             if (ap.active) {
                 auto_begin(&ap, o->index);
@@ -934,6 +1014,11 @@ PlayResult play_level(const PlayOpts *o)
         if (st != ST_PLAY || paused || help || ch.lost || !focused) {
             keys_reset(&keys);
             pend = 0;
+        }
+        if (squeezes) { /* the window itself is an input: it goes on counting behind a menu, too */
+            if (scr_w > widest)
+                widest = scr_w;
+            g->squeeze = squeeze_of(scr_w, widest);
         }
         uint64_t key_now = mono_ms();
         int nt = exp > 5 ? 5 : (int)exp;
@@ -1030,6 +1115,21 @@ PlayResult play_level(const PlayOpts *o)
                     said_wait = g->at_exit;
                     said_partner = g->peer.at_exit;
                 }
+                if (squeezes) {
+                    int on = game_on_clamp(g);
+                    if ((on & 1) && !(on_plate & 1)) {
+                        snprintf(toast, sizeof toast, "Clamp plate - narrow this window (or enlarge its font): the bridge halves close.");
+                        toast_t = 240;
+                    }
+                    on_plate = on;
+                    if ((g->fx & FX_BRIDGE) && g->bridge < 1.0f) {
+                        snprintf(toast, sizeof toast, "The bridge has come apart.");
+                        toast_t = 120;
+                    } else if ((g->fx & FX_BRIDGE) && !(on & 1)) {
+                        snprintf(toast, sizeof toast, "The bridge is whole - cross while it is held.");
+                        toast_t = 150;
+                    }
+                }
                 if (trace)
                     fprintf(trace, "%u %.3f %.3f %.3f %u\n", g->tick, hypotf(g->vx, g->vy), g->yaw, g->pitch, in.btn);
                 if (g->fx & FX_DIE) {
@@ -1082,10 +1182,12 @@ PlayResult play_level(const PlayOpts *o)
         g_hud_fps = shown_fps;
         draw_hud(g, o, coop ? &ch : NULL, speed);
         if (toast_t > 0 && toast[0]) {
-            int len = utf8_len(toast) + 4, tx = (scr_w - len) / 2;
+            int len = utf8_len(toast) + 4, tx = len < scr_w ? (scr_w - len) / 2 : 0; /* a narrow window keeps its beginning */
             scr_fill(tx, 2, len, 1, ' ', 231, 52);
             scr_text(tx + 2, 2, toast, 231, 52, AT_BOLD);
         }
+        if (squeezes)
+            draw_clamp(g, &ch);
         if (st == ST_COUNT) {
             int digit = (countdown + TICK_HZ - 1) / TICK_HZ;
             draw_big((digit < 1 ? 1 : digit > 3 ? 3 : digit) - 1, scr_w / 2 - 3, scr_h / 2 - 3, C_ORANGE);

@@ -24,6 +24,7 @@ typedef struct {
     float x, y, z, yaw;
     uint8_t flags;
     uint16_t deaths, shots;
+    float squeeze; /* how far the sender has narrowed its window, 0..1 (moves bridges from a clamp plate) */
     Portal p[2];
     int ncube;
     CoopCube cube[MAX_CUBES]; /* only the cubes the sender has authority over */

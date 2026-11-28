@@ -10,6 +10,8 @@
  *      side by side and exchange snapshots (coop.c) like the network would,
  *      once directly and once with every snapshot arriving 0.1 s late
  *   6. the rules that settle a cube or a wall face claimed by both players
+ *   7. the squeezed window: a narrowed terminal window pushes the halves of a
+ *      bridge together, but only for the player standing on a clamp plate
  *
  * Script words:
  *   g X Y   walk to (X,Y)          t DEG    face DEG (0=east, 90=south)
@@ -17,6 +19,7 @@
  *   A / B   fire blue / orange     e        grab / drop cube
  *   J X Y   jump, then walk to (X,Y)
  *   @1 @2   co-op: the words that follow are for this player (the other waits)
+ *   s PCT   co-op: this player's window is now PCT percent of the way squeezed
  *
  * usage: simtest LEVEL_DIR [REPLAY_OUT_DIR]
  */
@@ -75,6 +78,8 @@ static const Solution COOP_SOLUTIONS[] = {
                         "@1 g 20.7 6.5" },
     { "06_runway.lvl", "@1 t 0 A g 4.5 5.5 g 11.5 5.5 t -104.04 B g 4.5 5.5 g 4.5 3.5 @2 g 17.5 3.5 t 180 A g 15.5 5.5 "
                        "g 13.5 5.5 t -75.96 B g 16.5 5.5 @1 t 0 f 12 w 110 g 20.7 3.5 @2 g 20.7 3.5" },
+    { "07_narrow_escape.lvl", "@1 g 6.5 7.5 g 12.5 7.5 s 100 w 60 @2 g 6.5 4.5 g 19.5 4.5 s 100 w 20 "
+                              "@1 s 0 g 6.5 7.5 g 6.5 3.5 g 24.7 3.5 @2 s 0 g 24.7 4.5" },
 };
 
 static Game G;
@@ -152,7 +157,7 @@ static void run_script(const char *script)
         if (c == 'g' || c == 'J') {
             a = (float)atof(strtok_r(NULL, " ", &save));
             b = (float)atof(strtok_r(NULL, " ", &save));
-        } else if (c == 't' || c == 'f' || c == 'w') {
+        } else if (c == 't' || c == 'f' || c == 'w' || c == 's') {
             a = (float)atof(strtok_r(NULL, " ", &save));
         }
         switch (c) {
@@ -165,6 +170,7 @@ static void run_script(const char *script)
         case 'A': tick(IN_FIRE_A, false, 0); break;
         case 'B': tick(IN_FIRE_B, false, 0); break;
         case 'e': tick(IN_USE, false, 0); break;
+        case 's': cur()->squeeze = a / 100.0f; break;
         default: printf("  bad word %s\n", w); return;
         }
         if (getenv("SIMTEST_TRACE") && COOP)
@@ -288,6 +294,111 @@ static void test_coop_rules(void)
     CHECK(P[0].p[0].on && !P[0].p[2].on, "the first player's rift stays on a face both claimed");
     CHECK(!P[1].p[0].on && P[1].p[2].on, "the second player's closes and shows the partner's");
     printf("cube and wall-face ties go to the first player\n");
+    COOP = false;
+}
+
+/* both players stand still for n ticks */
+static void settle(int n)
+{
+    TickInput idle = { 0, false, 0.0f, 0.0f };
+    for (int i = 0; i < n; i++) {
+        game_tick(&P[0], &idle);
+        game_tick(&P[1], &idle);
+        coop_exchange();
+    }
+}
+
+/* six bridge cells over acid, a clamp plate on each bank, a cube */
+static const char BRIDGE_LVL[] = "name: bridge\nface: E\nface2: W\nmap:\n"
+                                 "XXXXXXXXXXXXXX\n"
+                                 "X.W.~~~~~~.WBX\n"
+                                 "X.S.HHHHHH.T.X\n"
+                                 "XXXXXXXXXXXXXX\n";
+/* a bridge two cells wide and four long, running north-south; the plate behind the second player */
+static const char BRIDGE_NS_LVL[] = "name: bridge ns\nface: S\nface2: N\nmap:\n"
+                                    "XXXXXX\nX.S..X\nX.HH.X\nX.HH.X\nX.HH.X\nX.HH.X\nX.W..X\nX.T..X\nXXXXXX\n";
+
+static void test_squeeze_bridge(void)
+{
+    printf("squeezed window          ");
+    Level lv, back;
+    char err[96] = "", text[512];
+    CHECK(level_parse(BRIDGE_LVL, sizeof BRIDGE_LVL - 1, &lv, err, sizeof err) == 0, "bridge level: %s", err);
+    CHECK(lv.t[2][4] == T_BRIDGE && lv.t[2][9] == T_BRIDGE && lv.t[1][2] == T_CLAMP && lv.t[1][11] == T_CLAMP,
+          "'H' should be a bridge cell and 'W' a clamp plate");
+    size_t n = level_serialize(&lv, text, sizeof text);
+    CHECK(n > 0 && level_parse(text, n, &back, err, sizeof err) == 0 && memcmp(lv.t, back.t, sizeof lv.t) == 0,
+          "a level with a bridge should survive saving and loading");
+
+    /* a narrow window alone moves nothing: somebody has to stand on a plate */
+    coop_begin(&lv, 3);
+    P[0].squeeze = 1.0f;
+    settle(120);
+    CHECK(P[0].bridge == 0.0f && P[1].bridge == 0.0f, "a squeeze away from the plates should not move the bridge (%.2f)",
+          P[0].bridge);
+    CHECK(!game_bridge_deck(&P[0], 4.2f, 2.5f), "an open bridge should have no deck, not even at the bank");
+
+    /* on the plate: the halves slide out and meet, on both players' side */
+    P[0].py = 1.5f;
+    settle(1);
+    CHECK(P[0].bridge > 0.0f && P[0].bridge < 0.2f, "the halves should slide, not jump (%.2f after one tick)", P[0].bridge);
+    settle(120);
+    CHECK(P[0].bridge == 1.0f, "a full squeeze on a plate should join the bridge (%.2f)", P[0].bridge);
+    CHECK(P[1].bridge == 1.0f, "the partner should see the bridge joined too (%.2f)", P[1].bridge);
+    CHECK(game_bridge_deck(&P[1], 7.0f, 2.5f), "a joined bridge should have deck in the middle");
+    CHECK(game_clamp_squeeze(&P[1], 2, 1) == 1.0f && game_clamp_squeeze(&P[1], 11, 1) < 0.0f,
+          "the partner should see which plate is held, and how hard (%.2f, %.2f)", game_clamp_squeeze(&P[1], 2, 1),
+          game_clamp_squeeze(&P[1], 11, 1));
+
+    /* the partner walks across; a cube can lie on the deck */
+    ACT = 1;
+    walk_to(3.5f, 2.5f);
+    CHECK(P[1].deaths == 0 && P[1].px < 4.0f, "the partner should cross a joined bridge (at %.2f, deaths %d)", P[1].px,
+          P[1].deaths);
+    P[0].cube[0].x = 7.0f;
+    P[0].cube[0].y = 2.5f;
+    settle(30);
+    CHECK(P[0].cube[0].alive && (int)P[0].cube[0].x == 7, "a cube should rest on the deck");
+
+    /* half a squeeze: each half is out by a quarter of the span, the middle is open */
+    P[0].squeeze = 0.5f;
+    settle(30);
+    CHECK(!P[0].cube[0].alive, "a cube over the gap should dissolve");
+    settle(90);
+    CHECK(fabsf(P[0].bridge - 0.5f) < 0.01f && fabsf(P[1].bridge - 0.5f) < 0.02f, "half a squeeze should half-close it (%.2f %.2f)",
+          P[0].bridge, P[1].bridge);
+    CHECK(game_bridge_deck(&P[1], 5.0f, 2.5f) && game_bridge_deck(&P[1], 9.0f, 2.5f), "both halves should be out by 1.5 cells");
+    CHECK(!game_bridge_deck(&P[1], 7.0f, 2.5f) && !game_bridge_deck(&P[1], 5.8f, 2.5f), "the middle should still be open");
+
+    /* widening the window again drops whoever is on the bridge */
+    P[0].squeeze = 1.0f;
+    settle(60);
+    walk_to(7.0f, 2.5f);
+    CHECK(P[1].deaths == 0 && fabsf(P[1].px - 7.0f) < 0.2f, "the partner should stand in the middle of the bridge");
+    P[0].squeeze = 0.0f;
+    settle(60);
+    CHECK(P[1].deaths == 1, "the bridge should come apart under the partner (deaths %d)", P[1].deaths);
+
+    /* stepping off the plate lets go of the bridge */
+    P[0].squeeze = 1.0f;
+    settle(60);
+    CHECK(P[0].bridge == 1.0f, "the bridge should join again");
+    P[0].py = 2.5f;
+    settle(120);
+    CHECK(P[0].bridge == 0.0f && P[1].bridge == 0.0f, "leaving the plate should let go of the bridge (%.2f)", P[0].bridge);
+
+    /* a bridge runs the way it is longer, however wide it is - and the second player can hold it just as well */
+    CHECK(level_parse(BRIDGE_NS_LVL, sizeof BRIDGE_NS_LVL - 1, &lv, err, sizeof err) == 0, "north-south level: %s", err);
+    coop_begin(&lv, 0);
+    P[1].py = 6.5f;
+    P[1].squeeze = 0.5f;
+    settle(120);
+    CHECK(fabsf(P[0].bridge - 0.5f) < 0.01f, "the second player's squeeze should move the first player's bridge (%.2f)", P[0].bridge);
+    CHECK(game_bridge_deck(&P[0], 2.5f, 2.5f) && game_bridge_deck(&P[0], 2.5f, 5.5f), "north-south halves should be out by a cell");
+    CHECK(!game_bridge_deck(&P[0], 2.5f, 3.6f) && !game_bridge_deck(&P[0], 2.5f, 4.4f), "north-south middle should be open");
+    CHECK(game_bridge_deck(&P[0], 3.5f, 2.5f) && !game_bridge_deck(&P[0], 3.5f, 3.6f) && game_bridge_deck(&P[0], 3.5f, 5.5f),
+          "the second lane of a wide bridge should move like the first");
+    printf("a plate and a narrow window join the bridge, letting go drops it\n");
     COOP = false;
 }
 
@@ -625,6 +736,7 @@ int main(int argc, char **argv)
     for (size_t i = 0; i < sizeof COOP_SOLUTIONS / sizeof *COOP_SOLUTIONS; i++)
         test_coop_level(dir, &COOP_SOLUTIONS[i]);
     test_coop_rules();
+    test_squeeze_bridge();
     test_physics();
     test_look();
     test_records();

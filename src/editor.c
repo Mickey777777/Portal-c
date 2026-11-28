@@ -29,11 +29,11 @@ static const Brush BRUSHES[] = {
     { T_COIN, "Coin" },   { B_START, "Start" }, { B_CUBE, "Cube" },
     /* co-op: more door colours and a start for the second player (keys = their map characters) */
     { T_BUTTON2, "CyanBtn" }, { T_DOOR2, "CyanDoor" }, { T_BUTTON3, "YelBtn" }, { T_DOOR3, "YelDoor" },
-    { B_START2, "Start2" },
+    { B_START2, "Start2" }, { T_BRIDGE, "Bridge" }, { T_CLAMP, "Clamp" },
     { T_EMPTY, "Erase" }, /* stays last */
 };
 #define NBRUSH ((int)(sizeof BRUSHES / sizeof *BRUSHES))
-static const char BRUSH_KEYS[NBRUSH + 1] = "1234567890-cCyYT=";
+static const char BRUSH_KEYS[NBRUSH + 1] = "1234567890-cCyYTHW=";
 static const uint32_t ARROW_U[4] = { 0x2192, 0x2193, 0x2190, 0x2191 }; /* E S W N */
 static const char ARROW_A[4] = { '>', 'v', '<', '^' };
 static const int PAD_OF_FACE[4] = { T_PAD_E, T_PAD_S, T_PAD_W, T_PAD_N };
@@ -206,6 +206,8 @@ static void draw_cell(const Level *lv, int x, int y, int sx, int sy)
     case T_BUTTON3: fg = 226; at = AT_BOLD; a = '('; b = ')'; break;
     case T_DOOR3: bg = 142; fg = 226; a = b = '|'; break;
     case T_COIN: fg = C_GOLD; at = AT_BOLD; a = b = '*'; break;
+    case T_BRIDGE: bg = 28; fg = 255; at = AT_BOLD; a = b = '='; break; /* deck over acid */
+    case T_CLAMP: bg = 255; fg = 16; at = AT_BOLD; a = '>'; b = '<'; break;
     case T_PAD_N: case T_PAD_E: case T_PAD_S: case T_PAD_W: {
         int f = face_of_pad(t);
         bg = 178;

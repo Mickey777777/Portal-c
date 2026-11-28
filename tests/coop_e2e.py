@@ -8,6 +8,11 @@ partner itself, like two people talking to each other would.  The first
 chamber is restarted once on the way, to check that both sides start again
 together.  Passes when both games report every chamber cleared and exit.
 
+The last chamber needs a hand on the window: a script that wants its terminal
+narrower or wider says so in its log ("squeeze CHAMBER PERCENT"), and this
+program then really resizes that game's pseudo terminal (TIOCSWINSZ, which
+makes the kernel send it SIGWINCH) - the way a player drags the window edge.
+
 usage: coop_e2e.py [GAME_BINARY] [PORT]        (make e2e)
 """
 import fcntl, os, pty, select, shutil, signal, struct, sys, tempfile, termios, time
@@ -23,6 +28,7 @@ P1 = [
     "g 3.5 2.5 t 90 A g 17.5 2.5 t 90 B d 1 g 19.5 2.5 g 19.5 4.5 g 19.7 6.5",
     "p g 14.5 7.5 t 90 f 14 g 3.5 6.6 t -90 e g 3.5 7.5 t 90 f 14 g 13.1 5.5 t 180 e w 20 g 16.5 5.5 g 18.5 5.5 q x g 20.7 6.5",
     "t 0 A g 4.5 5.5 g 11.5 5.5 t -104.04 B g 4.5 5.5 g 4.5 3.5 p t 0 f 12 w 110 g 20.7 3.5",
+    "g 6.5 7.5 g 12.5 7.5 s 100 b n 19.5 4.5 w 40 s 0 b g 6.5 7.5 g 6.5 3.5 g 24.7 3.5",
 ]
 P2 = [
     "d 1 g 6.5 2.5 g 8.5 2.5 g 10.5 3.5 n 8.5 4.5 w 20 g 14.7 3.5",
@@ -31,7 +37,10 @@ P2 = [
     "p g 3.5 7.5 t 90 f 30 g 17.5 5.5 n 19.5 4.5 w 20 g 19.7 6.5",
     "g 3.5 2.5 t 90 A g 14.5 2.5 t 90 B d 2 g 19.5 2.5 g 19.5 4.5 g 20.7 6.5",
     "g 17.5 3.5 t 180 A g 15.5 5.5 g 13.5 5.5 t -75.96 B g 16.5 5.5 g 20.7 3.5",
+    "b g 6.5 4.5 g 19.5 4.5 s 100 b x s 0 g 24.7 4.5",
 ]
+COLS, ROWS = 120, 40
+NARROW = 0.45  # share of the width a full squeeze takes away here (the game asks for 40%)
 
 
 work = tempfile.mkdtemp(prefix="portal-c-e2e-")
@@ -46,19 +55,32 @@ def spawn(name, args, script):
         env = dict(os.environ, HOME=home, TERM="xterm-256color", PORTAL_C_AUTOPILOT="|".join(script),
                    PORTAL_C_AUTOLOG=log, PORTAL_C_LOG=os.path.join(home, "perf.log"))
         os.execve(game, [game, "--name", name] + args, env)
-    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
-    return {"name": name, "pid": pid, "fd": fd, "log": log, "alive": True}
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
+    return {"name": name, "pid": pid, "fd": fd, "log": log, "alive": True, "asked": 0, "widths": []}
+
+
+def hand_on_the_window(p):
+    """Resize the terminal of a game whose script asked for it."""
+    if not os.path.exists(p["log"]):
+        return
+    asks = [l.split() for l in open(p["log"]).read().splitlines() if l.startswith("squeeze ")]
+    for ask in asks[p["asked"]:]:
+        cols = round(COLS * (1 - NARROW * int(ask[2]) / 100))
+        fcntl.ioctl(p["fd"], termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, cols, 0, 0))
+        p["widths"].append(cols)
+    p["asked"] = len(asks)
 
 
 procs = [spawn("host", ["--host", port], P1)]
 time.sleep(0.7)
 procs.append(spawn("guest", ["--join", "127.0.0.1:" + port], P2))
 
-deadline = time.time() + 150
+deadline = time.time() + 200
 while any(p["alive"] for p in procs) and time.time() < deadline:
     live = [p for p in procs if p["alive"]]
     ready, _, _ = select.select([p["fd"] for p in live], [], [], 0.2)
     for p in live:
+        hand_on_the_window(p)
         if p["fd"] in ready:
             try:
                 if not os.read(p["fd"], 65536):  # the picture itself is not looked at
@@ -80,6 +102,9 @@ for p in procs:
         failures.append("%s cleared %s, expected 1..%d" % (p["name"], cleared or "nothing", len(P1)))
     if not any(l.startswith("restart 1 ") for l in lines):
         failures.append(p["name"] + " did not restart chamber 1 with its partner")
+    narrow = round(COLS * (1 - NARROW))
+    if p["widths"] != [narrow, COLS]:
+        failures.append("%s's window went through the widths %s, expected %s" % (p["name"], p["widths"], [narrow, COLS]))
     print("%-5s %s" % (p["name"], "; ".join(lines) if lines else "(no log)"))
 shutil.rmtree(work, ignore_errors=True)
 print("FAILED: " + "; ".join(failures) if failures else "co-op end to end: ALL PASSED")

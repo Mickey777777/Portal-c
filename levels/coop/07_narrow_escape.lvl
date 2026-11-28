@@ -1,0 +1,16 @@
+name: Narrow Escape
+hint: The white clamp plate listens to your terminal window: stand on it and make the window narrower (or its font bigger), and the two halves of the bridge slide together. Widen it and they part. Hold the bridge for your partner - nobody can hold it and cross it.
+par: 40
+face: E
+face2: E
+map:
+XXXXXXXXXXXXXXXXXXXXXXXXXX
+X......XXXXXXXXXXX.......X
+X......X~~~~~~~~~X.......X
+X.S.....HHHHHHHHH..W.....E
+X.......HHHHHHHHH..W.....E
+X......X~~~~~~~~~X.......X
+X.T....X:::~~~:::X.......X
+X...........W....X.......X
+X......XXXXXXXXXXX.......X
+XXXXXXXXXXXXXXXXXXXXXXXXXX
