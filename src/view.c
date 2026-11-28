@@ -24,6 +24,8 @@
  * rift (rotated), up to MAX_DEPTH times.  Cubes, your co-op partner and your
  * own body are real boxes intersected per ray, so they are also seen through
  * rifts.  Your rifts are blue and orange, your partner's violet and pink.
+ * A rift on a floor or a ceiling turns rays out of the vertical plane their
+ * column casts in; from there on each sample is traced by itself (trace3).
  *
  * The work is spread over all cores with the worker pool (pool.c).
  */
@@ -43,7 +45,7 @@
 #define MAX_BOX   (MAX_CUBES + 2 * FIG_PARTS)
 #define MAX_BH    800   /* sample rows: the column renderer keeps per-row flags on the stack */
 #define PORTAL_A  0.40f /* oval half-width (cells)  */
-#define PORTAL_ZC 0.92f /* oval centre height        */
+#define PORTAL_ZC RIFT_ZC /* oval centre height      */
 #define PORTAL_ZR 0.86f /* oval half-height          */
 #define FOG_RGB   0x0C0C0Cu
 #define EMIT      0x1000000u /* texture colour flag: glows by itself, not lit */
@@ -275,8 +277,8 @@ static void lm_build(const Game *g)
     NLAMP = 0;
     for (int y = 0; y < g->lv.h; y++)
         for (int x = 0; x < g->lv.w; x++) {
-            if (x % 3 == 1 && y % 3 == 1 && !opaque(g, x, y))
-                LAMP[NLAMP++] = (Lamp){ (float)x + 0.5f, (float)y + 0.5f };
+            if (x % 3 == 1 && y % 3 == 1 && !opaque(g, x, y) && !tile_white_ceil(g->lv.t[y][x]))
+                LAMP[NLAMP++] = (Lamp){ (float)x + 0.5f, (float)y + 0.5f }; /* (a white ceiling panel has none) */
             NB[y][x] = (uint8_t)((opaque(g, x - 1, y) ? 1 : 0) | (opaque(g, x + 1, y) ? 2 : 0) |
                                  (opaque(g, x, y - 1) ? 4 : 0) | (opaque(g, x, y + 1) ? 8 : 0));
         }
@@ -365,7 +367,7 @@ typedef struct {
 
 typedef struct {
     bool on;
-    float x, y, nx, ny;
+    float x, y, z, nx, ny, nz;
     int r, g, b;
 } Glow;
 
@@ -378,6 +380,7 @@ typedef struct {
     int nbox;
     Glow glow[MAX_PORTALS];
     bool any_glow;
+    int nflat, flat[MAX_PORTALS]; /* the rifts on floors and ceilings */
 } Frame;
 
 /* coloured light around a rift, added to a lit surface colour */
@@ -387,10 +390,9 @@ static inline uint32_t add_glow(const Frame *F, uint32_t c, float wx, float wy, 
         const Glow *q = &F->glow[k];
         if (!q->on)
             continue;
-        float ex = wx - q->x, ey = wy - q->y;
-        if (ex * q->nx + ey * q->ny < -0.27f)
-            continue; /* behind the wall the rift sits on */
-        float ez = wz - PORTAL_ZC;
+        float ex = wx - q->x, ey = wy - q->y, ez = wz - q->z;
+        if (ex * q->nx + ey * q->ny + ez * q->nz < -0.27f)
+            continue; /* behind the wall (floor, ceiling) the rift sits on */
         float d2 = ex * ex + ey * ey + ez * ez * 0.5f;
         if (d2 > 3.0f)
             continue;
@@ -533,7 +535,7 @@ static uint32_t tex_floor(const Frame *F, float wx, float wy, float fpx, float f
     float fx = wx - (float)cx, fy = wy - (float)cy;
     int t = game_tile(g, cx, cy);
     float fp = fpx > fpy ? fpx : fpy;
-    uint32_t base = 0x5C5C5Cu;
+    uint32_t base = 0x5C5C5Cu, joint = 0x303030u;
     if (t == T_BRIDGE) {
         bool we;
         float depth = game_bridge_depth(g, wx, wy, &we);
@@ -575,17 +577,36 @@ static uint32_t tex_floor(const Frame *F, float wx, float wy, float fpx, float f
         float a = (fx - 0.5f) * dx + (fy - 0.5f) * dy, b = fabsf((fx - 0.5f) * -dy + (fy - 0.5f) * dx);
         return (frac((a - b) * 2.0f - (float)(F->anim / 4) * 0.12f) < 0.45f ? 0xFFD700u : 0xAF8700u) | EMIT;
     }
+    case T_PAD_UP: { /* rings that close in on the middle: up, through the ceiling */
+        if (fx < 0.07f || fy < 0.07f || fx > 0.93f || fy > 0.93f)
+            return 0x808080u;
+        if (fp > 0.16f)
+            return 0xD7AF00u | EMIT;
+        float r = hypotf(fx - 0.5f, fy - 0.5f);
+        if (r < 0.08f)
+            return 0xFFFFAFu | EMIT;
+        return (frac(r * 4.0f + (float)(F->anim / 4) * 0.12f) < 0.45f ? 0xFFD700u : 0xAF8700u) | EMIT;
+    }
+    case T_FLOOR_W:
+    case T_SHAFT: /* white panels: a rift goes here */
+        base = 0xC6C6C6u;
+        joint = 0x767676u;
+        break;
     }
     /* tile joints */
     float dx = fx < 0.5f ? fx : 1.0f - fx, dy = fy < 0.5f ? fy : 1.0f - fy;
     float kx = dx < hx ? line_k(fpx, 0.03f) : 0.0f, ky = dy < hy ? line_k(fpy, 0.03f) : 0.0f;
-    return mix(base, 0x303030u, kx > ky ? kx : ky);
+    return mix(base, joint, kx > ky ? kx : ky);
 }
 
-static uint32_t tex_ceil(float wx, float wy, float fpx, float fpy, float hx, float hy)
+static uint32_t tex_ceil(const Game *g, float wx, float wy, float fpx, float fpy, float hx, float hy)
 {
     int cx = (int)floorf(wx), cy = (int)floorf(wy);
     float fx = wx - (float)cx, fy = wy - (float)cy;
+    float dx = fx < 0.5f ? fx : 1.0f - fx, dy = fy < 0.5f ? fy : 1.0f - fy;
+    float kx = dx < hx ? line_k(fpx, 0.03f) : 0.0f, ky = dy < hy ? line_k(fpy, 0.03f) : 0.0f;
+    if (tile_white_ceil(game_tile(g, cx, cy))) /* a white panel instead of a lamp: a rift goes here */
+        return mix(0xBCBCBCu, 0x767676u, kx > ky ? kx : ky);
     if (((cx % 3 + 3) % 3) == 1 && ((cy % 3 + 3) % 3) == 1) { /* lamp */
         float e = fabsf(fx - 0.5f) > fabsf(fy - 0.5f) ? fabsf(fx - 0.5f) : fabsf(fy - 0.5f);
         if (e < 0.30f)
@@ -594,8 +615,6 @@ static uint32_t tex_ceil(float wx, float wy, float fpx, float fpy, float hx, flo
             return 0xA8A8A8u;
     }
     uint32_t base = 0x444444u;
-    float dx = fx < 0.5f ? fx : 1.0f - fx, dy = fy < 0.5f ? fy : 1.0f - fy;
-    float kx = dx < hx ? line_k(fpx, 0.03f) : 0.0f, ky = dy < hy ? line_k(fpy, 0.03f) : 0.0f;
     return mix(base, 0x262626u, kx > ky ? kx : ky);
 }
 
@@ -700,6 +719,238 @@ static uint32_t tex_box(const Box *b, int face, float p, float q)
 }
 
 /* ---- ray casting ------------------------------------------------------------------- */
+
+/* A rift that is not open to anywhere, or the rim round one: e is where the
+ * sample is, (distance from the middle / radius) squared. */
+static uint32_t rift_rim(const Frame *F, int k, float e)
+{
+    uint32_t pc = portal_rgb(k);
+    if (e < 1.0f) { /* a lone rift: slow rings on a dim surface */
+        int ring = (int)floorf(sqrtf(e) * 3.2f - (float)F->anim * 0.035f) & 1;
+        return shade(pc, ring ? 0.42f : 0.62f) | EMIT;
+    }
+    return e < 1.14f ? mix(pc, 0xFFFFFFu, 0.72f) | EMIT : pc | EMIT;
+}
+
+/* the rift on the floor (nz = 1) or the ceiling (nz = -1) whose rim reaches
+ * the point (wx,wy) of it, or -1; *e as for rift_rim */
+static int flat_rift_at(const Frame *F, float wx, float wy, int nz, float *e)
+{
+    for (int i = 0; i < F->nflat; i++) {
+        const Portal *p = &F->g->p[F->flat[i]];
+        if (p->nz != nz)
+            continue;
+        float dx = wx - ((float)p->x + 0.5f), dy = wy - ((float)p->y + 0.5f);
+        float q = (dx * dx + dy * dy) * (1.0f / (RIFT_R * RIFT_R));
+        if (q < 1.38f) {
+            *e = q;
+            return F->flat[i];
+        }
+    }
+    return -1;
+}
+
+/* A ray from o along the unit vector d into a box: entry distance and the axis
+ * of the entered face (0 front / back, 1 the sides, 2 top / bottom). */
+static bool box3(const Box *b, const float o[3], const float d[3], float tmax, float *t, int *axis)
+{
+    float rx = o[0] - b->x, ry = o[1] - b->y;
+    float l[3] = { b->c * rx + b->s * ry, -b->s * rx + b->c * ry, o[2] };
+    float ld[3] = { b->c * d[0] + b->s * d[1], -b->s * d[0] + b->c * d[1], d[2] };
+    float lo[3] = { -b->rx, -b->ry, b->z0 }, hi[3] = { b->rx, b->ry, b->z1 };
+    float tin = -1e30f, tout = 1e30f;
+    for (int a = 0; a < 3; a++) {
+        if (fabsf(ld[a]) < 1e-7f) {
+            if (l[a] < lo[a] || l[a] > hi[a])
+                return false;
+            continue;
+        }
+        float t1 = (lo[a] - l[a]) / ld[a], t2 = (hi[a] - l[a]) / ld[a];
+        if (t1 > t2) {
+            float tmp = t1;
+            t1 = t2;
+            t2 = tmp;
+        }
+        if (t1 > tin) {
+            tin = t1;
+            *axis = a;
+        }
+        if (t2 < tout)
+            tout = t2;
+    }
+    if (tout <= tin || tin < 1e-4f || tin >= tmax)
+        return false;
+    *t = tin;
+    return true;
+}
+
+static uint32_t box3_colour(const Box *b, const float o[3], const float d[3], float t, int axis)
+{
+    float rx = o[0] + d[0] * t - b->x, ry = o[1] + d[1] * t - b->y, z = o[2] + d[2] * t;
+    float lx = b->c * rx + b->s * ry, ly = -b->s * rx + b->c * ry;
+    float ldx = b->c * d[0] + b->s * d[1], ldy = -b->s * d[0] + b->c * d[1];
+    float pu = (lx + b->rx) * (0.5f / b->rx), pv = (ly + b->ry) * (0.5f / b->ry), q = (b->z1 - z) / (b->z1 - b->z0);
+    uint32_t c;
+    float l;
+    if (axis == 0) {
+        c = tex_box(b, ldx < 0.0f ? FACE_FRONT : FACE_BACK, pv, q);
+        l = 1.0f;
+    } else if (axis == 1) {
+        c = tex_box(b, ldy < 0.0f ? FACE_RIGHT : FACE_LEFT, pu, q);
+        l = 0.80f;
+    } else {
+        c = tex_box(b, d[2] < 0.0f ? FACE_TOP : FACE_BOTTOM, pu, pv);
+        l = d[2] < 0.0f ? 1.12f : 0.6f;
+    }
+    return (c & EMIT) ? (c & 0xFFFFFFu) : shade(c, b->light * l);
+}
+
+static uint32_t trace3(const Frame *F, float o[3], float d[3], float dist, int depth);
+
+/* A sample that went into rift k at o (along d, dist so far): what it sees
+ * out of the other end.  o and d are used up. */
+static uint32_t rift_view(const Frame *F, int k, float o[3], float d[3], float dist, int depth)
+{
+    float c[3], n[3], up[3], r[3];
+    game_portal_xform3(F->g, k, o, d);
+    game_rift_frame(&F->g->p[k ^ 1], c, n, up, r);
+    for (int i = 0; i < 3; i++)
+        o[i] += n[i] * 1e-3f;
+    return trace3(F, o, d, dist, depth + 1);
+}
+
+/* One sample's ray in three dimensions, from o along d: walls, grates, the
+ * floor and the ceiling, boxes, and on through rifts.  Lit like the main
+ * view, but without contact shadows; the result is fogged.  dist: how far
+ * the ray has come already (fog, and how fine the textures may be). */
+static uint32_t trace3(const Frame *F, float o[3], float d[3], float dist, int depth)
+{
+    const Game *g = F->g;
+    for (; depth < MAX_DEPTH; depth++) {
+        float dl = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        if (dl < 1e-6f)
+            break;
+        for (int i = 0; i < 3; i++)
+            d[i] /= dl;
+        float tz = d[2] < -1e-6f ? -o[2] / d[2] : d[2] > 1e-6f ? (WALL_H - o[2]) / d[2] : 1e30f;
+        if (tz < 0.0f)
+            tz = 0.0f;
+        float tb = 1e30f;
+        int bi = -1, bax = 0;
+        for (int i = 0; i < F->nbox; i++) {
+            float t;
+            int ax = 0;
+            if (box3(&F->box[i], o, d, tb, &t, &ax)) {
+                tb = t;
+                bi = i;
+                bax = ax;
+            }
+        }
+        /* along the grid, up to the floor or the ceiling (or a nearer box) */
+        int cx = (int)floorf(o[0]), cy = (int)floorf(o[1]);
+        int stx = d[0] > 0 ? 1 : -1, sty = d[1] > 0 ? 1 : -1;
+        float tdx = fabsf(d[0]) < 1e-6f ? 1e30f : fabsf(1.0f / d[0]);
+        float tdy = fabsf(d[1]) < 1e-6f ? 1e30f : fabsf(1.0f / d[1]);
+        float tmx = fabsf(d[0]) < 1e-6f ? 1e30f : (d[0] > 0 ? ((float)cx + 1.0f - o[0]) : (o[0] - (float)cx)) * tdx;
+        float tmy = fabsf(d[1]) < 1e-6f ? 1e30f : (d[1] > 0 ? ((float)cy + 1.0f - o[1]) : (o[1] - (float)cy)) * tdy;
+        float tend = fminf(tz, tb), t = tz;
+        int side = 0, tile = T_EMPTY, hit = 0; /* 0 floor / ceiling / box, 1 a wall, 2 a grate bar */
+        bool in_mesh = false;
+        for (int n = 0; n < 160; n++) {
+            float tn = tmx < tmy ? tmx : tmy;
+            if (tn >= tend)
+                break;
+            if (tmx < tmy) {
+                cx += stx;
+                tmx += tdx;
+                side = 0;
+            } else {
+                cy += sty;
+                tmy += tdy;
+                side = 1;
+            }
+            tile = game_tile(g, cx, cy);
+            if (tile == T_MESH) {
+                if (!in_mesh) {
+                    float mx = o[0] + d[0] * tn, my = o[1] + d[1] * tn, fp = (dist + tn) / FOCAL;
+                    if (mesh_opaque(side == 0 ? my - floorf(my) : mx - floorf(mx), o[2] + d[2] * tn, fp, fp)) {
+                        hit = 2;
+                        t = tn;
+                        break;
+                    }
+                }
+                in_mesh = true;
+                continue;
+            }
+            in_mesh = false;
+            if (game_blocks_view(g, tile)) {
+                hit = 1;
+                t = tn;
+                break;
+            }
+        }
+        if (!hit && tb < tz)
+            return fog(box3_colour(&F->box[bi], o, d, tb, bax), dist + tb);
+        if (!hit && t > 1e29f)
+            break;
+        float hx = o[0] + d[0] * t, hy = o[1] + d[1] * t, hz = o[2] + d[2] * t, fp = (dist + t) / FOCAL;
+        uint32_t c;
+        if (hit == 2) {
+            c = shade(0x5F8787u, lstep(lm_at(hx, hy)) * (side ? 0.86f : 1.0f));
+        } else if (hit == 1) {
+            int nx = side == 0 ? -stx : 0, ny = side == 1 ? -sty : 0;
+            float fcx = (float)cx + 0.5f + 0.5f * (float)nx, fcy = (float)cy + 0.5f + 0.5f * (float)ny;
+            float u = 0.5f + (hx - fcx) * (float)-ny + (hy - fcy) * (float)nx;
+            int pk = game_portal_face(g, cx, cy, nx, ny);
+            float e = 2.0f;
+            if (pk >= 0) {
+                float eu = (u - 0.5f) / PORTAL_A, ez = (hz - PORTAL_ZC) / PORTAL_ZR;
+                e = eu * eu + ez * ez;
+            }
+            if (e < 1.0f && F->link[pk]) {
+                float p[3] = { hx, hy, hz };
+                return rift_view(F, pk, p, d, dist + t, depth);
+            }
+            c = e < 1.38f ? rift_rim(F, pk, e) : tex_wall(tile, u, hz, fp, fp, F->anim);
+            if (!(c & EMIT)) {
+                float l = lm_at(hx + (float)nx * 0.2f, hy + (float)ny * 0.2f) * (side ? 0.86f : 1.0f);
+                if (tile_door(tile) >= 0)
+                    l = 0.62f + 0.38f * l;
+                c = shade(c, lstep(l));
+                if (F->any_glow)
+                    c = add_glow(F, c, hx, hy, hz, 0.85f);
+            }
+        } else {
+            int nz = d[2] < 0.0f ? 1 : -1;
+            float e = 2.0f;
+            int fk = F->nflat ? flat_rift_at(F, hx, hy, nz, &e) : -1;
+            if (fk >= 0 && e < 1.0f && F->link[fk]) {
+                float p[3] = { hx, hy, nz > 0 ? 0.0f : WALL_H };
+                return rift_view(F, fk, p, d, dist + t, depth);
+            }
+            float hl = fmaxf(fp * 0.55f, 0.022f);
+            if (fk >= 0) {
+                c = rift_rim(F, fk, e);
+            } else if (nz > 0) {
+                c = tex_floor(F, hx, hy, fp, fp, hl, hl);
+                if (!(c & EMIT)) {
+                    c = shade(c, lstep(lm_at(hx, hy)));
+                    if (F->any_glow)
+                        c = add_glow(F, c, hx, hy, 0.0f, 0.75f);
+                }
+            } else {
+                c = tex_ceil(g, hx, hy, fp, fp, hl, hl);
+                if (!(c & EMIT)) {
+                    c = shade(c, lstep(0.50f + 0.55f * lm_at(hx, hy)));
+                    if (F->any_glow)
+                        c = add_glow(F, c, hx, hy, WALL_H, 0.5f);
+                }
+            }
+        }
+        return fog(c & 0xFFFFFFu, dist + t);
+    }
+    return 0x121212u;
+}
 
 typedef struct {
     float t;
@@ -922,7 +1173,6 @@ static void render_column(const Frame *F, int x)
         float wfu = t1 / (FOCAL * fabsf(side == 0 ? dx : dy)), wfz = t1 / FOCAL;
         float wdist = t1 * len;
         float rdx = dx / len, rdy = dy / len;
-        uint32_t pc = pk >= 0 ? portal_rgb(pk) : 0;
 
         for (int y = 0; y < BH; y++) {
             if (!open[y])
@@ -940,8 +1190,17 @@ static void render_column(const Frame *F, int x)
                 float hx = fmaxf(fmaxf(fabsf(rdx) * fd * LINE_H, fabsf(rdy) * fl * 0.55f), 0.022f);
                 float hy = fmaxf(fmaxf(fabsf(rdy) * fd * LINE_H, fabsf(rdx) * fl * 0.55f), 0.022f);
                 dz = d;
-                if (ceil) {
-                    c = tex_ceil(wx, wy, fpx, fpy, hx, hy);
+                float fe = 2.0f;
+                int fk = F->nflat ? flat_rift_at(F, wx, wy, ceil ? -1 : 1, &fe) : -1;
+                if (fk >= 0 && fe < 1.0f && F->link[fk]) { /* a rift in the floor or the ceiling: look through */
+                    float p[3] = { wx, wy, ceil ? WALL_H : 0.0f }, v[3] = { dx, dy, RK[y] };
+                    c = rift_view(F, fk, p, v, d * len, depth);
+                    goto put;
+                }
+                if (fk >= 0) {
+                    c = rift_rim(F, fk, fe);
+                } else if (ceil) {
+                    c = tex_ceil(g, wx, wy, fpx, fpy, hx, hy);
                     if (!(c & EMIT)) {
                         c = shade(c, lstep(0.50f + 0.55f * lm_at(wx, wy)));
                         if (F->any_glow)
@@ -988,22 +1247,18 @@ static void render_column(const Frame *F, int x)
                 if (pk >= 0) {
                     float eu = (u - 0.5f) / PORTAL_A, ez = (z - PORTAL_ZC) / PORTAL_ZR;
                     float e = eu * eu + ez * ez;
+                    if (e < 1.0f && F->link[pk] && g->p[pk ^ 1].nz) { /* comes out of a floor or a ceiling */
+                        float p[3] = { hx, hy, z }, v[3] = { dx, dy, RK[y] };
+                        c = rift_view(F, pk, p, v, wdist, depth);
+                        goto put;
+                    }
                     if (e < 1.0f && F->link[pk]) {
                         through = true;
                         if (depth == 0)
                             DZ[y * BW + x] = t1;
                         continue; /* filled by the view out of the other rift */
                     }
-                    if (e < 1.0f) { /* a lone rift: slow rings on a dim surface */
-                        int ring = (int)floorf(sqrtf(e) * 3.2f - (float)F->anim * 0.035f) & 1;
-                        c = shade(pc, ring ? 0.42f : 0.62f) | EMIT;
-                    } else if (e < 1.14f) {
-                        c = mix(pc, 0xFFFFFFu, 0.72f) | EMIT;
-                    } else if (e < 1.38f) {
-                        c = pc | EMIT;
-                    } else {
-                        c = tex_wall(tile, u, z, wfu, wfz, F->anim);
-                    }
+                    c = e < 1.38f ? rift_rim(F, pk, e) : tex_wall(tile, u, z, wfu, wfz, F->anim);
                 } else {
                     c = tex_wall(tile, u, z, wfu, wfz, F->anim);
                 }
@@ -1023,6 +1278,7 @@ static void render_column(const Frame *F, int x)
                 }
                 c = fog(c & 0xFFFFFFu, wdist);
             }
+        put:
             B[y * BW + x] = c;
             open[y] = 0;
             nopen--;
@@ -1162,9 +1418,8 @@ static void sput(int x, int y, uint32_t c)
 static void draw_crosshair(const Game *g)
 {
     int cx = COLS / 2, cy = BH / 4;
-    int hx, hy, nx, ny;
-    float ix, iy, iz;
-    bool ok = game_trace_shot(g, g->px, g->py, g->pz + EYE_H, g->yaw, g->pitch, &hx, &hy, &nx, &ny, &ix, &iy, &iz);
+    ShotHit h;
+    bool ok = game_trace_shot(g, g->px, g->py, g->pz + EYE_H, g->yaw, g->pitch, &h);
     uint32_t dot = ok ? 0xFFFFFFu : 0xFF5F5Fu;
     uint32_t ca = g->p[0].on ? portal_rgb(0) : 0x444444u, cb = g->p[1].on ? portal_rgb(1) : 0x444444u;
     sput(cx, cy, dot);
@@ -1373,6 +1628,10 @@ static uint32_t map_color(const Game *g, int x, int y)
     case T_COIN: return 0xFFD700u;
     case T_BRIDGE: return game_bridge_deck(g, (float)x + 0.5f, (float)y + 0.5f) ? 0xBCBCBCu : 0x005F00u;
     case T_CLAMP: return 0xFFFFFFu;
+    case T_FLOOR_W: return 0x808080u;
+    case T_CEIL_W: return 0x3A3A3Au;
+    case T_SHAFT: return 0xBCBCBCu;
+    case T_PAD_UP: return 0xFFD75Fu;
     }
     return 0x1C1C1Cu;
 }
@@ -1591,9 +1850,10 @@ static bool canvas_init(void)
 static void add_part(Frame *F, float x, float y, float z, float c, float s, float fwd, float right, float rx, float ry,
                      float z0, float z1, int kind, int pal, bool self, float light)
 {
-    if (F->nbox >= MAX_BOX)
+    float lo = fmaxf(z + z0, 0.0f), hi = fminf(z + z1, WALL_H); /* half way into a floor or ceiling rift */
+    if (F->nbox >= MAX_BOX || hi <= lo)
         return;
-    F->box[F->nbox++] = (Box){ x + c * fwd - s * right, y + s * fwd + c * right, rx, ry, z + z0, z + z1, c, s, light, 0.0f,
+    F->box[F->nbox++] = (Box){ x + c * fwd - s * right, y + s * fwd + c * right, rx, ry, lo, hi, c, s, light, 0.0f,
                                (uint8_t)kind, (uint8_t)pal, self };
 }
 
@@ -1695,15 +1955,19 @@ void view_render(const Game *g, int anim)
     if (game_any_link(g) && !g->dead)
         add_figure(&F, g->px, g->py, g->pz, g->yaw, 0, true, g->walk, fminf(hypotf(g->vx, g->vy) / 3.0f, 1.0f),
                    !g->ground);
-    for (int k = 0; k < MAX_PORTALS; k++)
-        if (g->p[k].on && DT.glow) {
-            float cx, cy;
-            game_face_center(&g->p[k], &cx, &cy);
+    for (int k = 0; k < MAX_PORTALS; k++) {
+        const Portal *p = &g->p[k];
+        if (p->on && p->nz)
+            F.flat[F.nflat++] = k;
+        if (p->on && DT.glow) {
+            float c[3], n[3], up[3], r[3];
+            game_rift_frame(p, c, n, up, r);
             uint32_t pc = portal_rgb(k);
-            F.glow[k] = (Glow){ true, cx + (float)g->p[k].nx * 0.25f, cy + (float)g->p[k].ny * 0.25f, (float)g->p[k].nx,
-                                (float)g->p[k].ny, (int)((pc >> 16) & 255), (int)((pc >> 8) & 255), (int)(pc & 255) };
+            F.glow[k] = (Glow){ true, c[0] + n[0] * 0.25f, c[1] + n[1] * 0.25f, c[2] + n[2] * 0.12f, n[0], n[1], n[2],
+                                (int)((pc >> 16) & 255), (int)((pc >> 8) & 255), (int)(pc & 255) };
             F.any_glow = true;
         }
+    }
 
     pool_run(cast_cols, BW, &F); /* ray casting, all cores */
     draw_sprites(&F);

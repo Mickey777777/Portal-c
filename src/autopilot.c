@@ -2,7 +2,7 @@
  * PORTAL_C_AUTOPILOT holds a script in the language of tests/simtest.c that
  * plays instead of the keyboard, so that two real game processes can be run
  * through the co-op chambers over a real connection.  One script per chamber,
- * separated by '|'.  Besides simtest's words (g t f w A B e J):
+ * separated by '|'.  Besides simtest's words (g G t a f w A B e J):
  *   d MASK   wait until the doors of these colours are open (1 orange, 2 cyan, 4 yellow)
  *   p        wait until the partner's rifts are linked
  *   n X Y    wait until the partner is near (X,Y)        x   ... is at the exit
@@ -39,6 +39,7 @@ void auto_begin(Autopilot *ap, int chamber)
     ap->save = NULL;
     ap->first = ap->active = true;
     ap->op = 0;
+    ap->pitch = 0.0f;
     ap->won_ticks = 0;
     ap->chamber = chamber;
 }
@@ -68,7 +69,7 @@ void auto_step(Autopilot *ap, const Game *g, TickInput *in, bool *restart)
                 return;
             }
             ap->op = w[0];
-            if (strchr("gJn", ap->op)) {
+            if (strchr("gGJna", ap->op)) {
                 x = strtok_r(NULL, " ", &ap->save);
                 y = strtok_r(NULL, " ", &ap->save);
             } else if (strchr("tfwds", ap->op)) {
@@ -84,19 +85,26 @@ void auto_step(Autopilot *ap, const Game *g, TickInput *in, bool *restart)
         switch (ap->op) {
         case '.': return;
         case 'g':
+        case 'G':
         case 'J':
-            if (dx * dx + dy * dy < 0.12f * 0.12f || ap->left-- <= 0) {
+            if (dx * dx + dy * dy < 0.12f * 0.12f || ap->left-- <= 0 ||
+                (ap->op == 'G' && !ap->fresh && (g->fx & FX_TELEPORT))) { /* G: or a rift took you */
                 next = true;
                 break;
             }
             in->btn = (uint16_t)(IN_FWD | (ap->op == 'J' && ap->fresh ? IN_JUMP : 0));
             in->has_aim = true;
             in->aim = atan2f(dy, dx);
+            in->pitch = ap->pitch;
             ap->fresh = false;
             return;
+        case 'a':
+            ap->pitch = ap->b * (float)M_PI / 180.0f;
+            /* fall through */
         case 't':
             in->has_aim = true;
             in->aim = ap->a * (float)M_PI / 180.0f;
+            in->pitch = ap->pitch;
             ap->op = 0;
             return;
         case 'f':

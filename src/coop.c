@@ -49,7 +49,7 @@ static bool sane(const Game *g, float x, float y, float z)
 
 static bool same_face(const Portal *a, const Portal *b)
 {
-    return a->x == b->x && a->y == b->y && a->nx == b->nx && a->ny == b->ny;
+    return a->x == b->x && a->y == b->y && a->nx == b->nx && a->ny == b->ny && a->nz == b->nz;
 }
 
 bool coop_apply(Game *g, const CoopSnap *s, bool host, float ease)
@@ -88,8 +88,10 @@ bool coop_apply(Game *g, const CoopSnap *s, bool host, float ease)
      * same face before they knew of the other's, the first player's stays. */
     for (int k = 0; k < 2; k++) {
         Portal r = s->p[k];
-        bool unit = (r.nx == 0) != (r.ny == 0) && r.nx >= -1 && r.nx <= 1 && r.ny >= -1 && r.ny <= 1;
-        if (r.on && (!unit || r.x < 0 || r.y < 0 || r.x >= g->lv.w || r.y >= g->lv.h))
+        bool unit = (r.nx == 0) != (r.ny == 0) && r.nx >= -1 && r.nx <= 1 && r.ny >= -1 && r.ny <= 1 && r.nz == 0;
+        bool flat = r.nx == 0 && r.ny == 0 && (r.nz == 1 || r.nz == -1) && (r.ux == 0) != (r.uy == 0) &&
+                    r.ux >= -1 && r.ux <= 1 && r.uy >= -1 && r.uy <= 1; /* on a floor or a ceiling */
+        if (r.on && ((!unit && !flat) || r.x < 0 || r.y < 0 || r.x >= g->lv.w || r.y >= g->lv.h))
             r.on = false;
         for (int j = 0; r.on && j < 2; j++) {
             if (!g->p[j].on || !same_face(&g->p[j], &r))

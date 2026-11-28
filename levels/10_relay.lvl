@@ -1,0 +1,14 @@
+name: Relay
+hint: The pad gets you into the closed room, through its ceiling. The fall in there is what gets you over the acid.
+par: 60
+face: E
+map:
+XXXXXXXXXXXXXXXXXXXXXX
+X....:......XXXXXXXXXX
+X.S..:..O...XXXXXXXXXX
+X...A:......XXXXXXXXXX
+X:::::::::::XXXXXXXXXX
+#~~~~~~~~~~.........*X
+#~~~~~~~~~~..........E
+#~~~~~~~~~~..........X
+XXXXXXXXXXXXXXXXXXXXXX

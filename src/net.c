@@ -153,14 +153,17 @@ static size_t pack_snap(uint8_t *b, uint8_t round, const CoopSnap *s)
     putf(b + 10, s->y);
     putf(b + 14, s->z);
     put32(b + 18, (uint32_t)(int32_t)lroundf(s->yaw * 10000.0f));
-    for (int k = 0; k < 2; k++) {
+    for (int k = 0; k < 2; k++) { /* on:1 top:2 face:3 (0..3 a wall's normal, 4 floor, 5 ceiling), x, y */
         const Portal *p = &s->p[k];
         uint8_t *q = b + 22 + k * 3;
-        int dir = 0;
-        for (int d = 0; d < 4; d++)
-            if (DIRS[d][0] == p->nx && DIRS[d][1] == p->ny)
-                dir = d;
-        q[0] = (uint8_t)((p->on ? 0x80 : 0) | dir);
+        int face = p->nz > 0 ? 4 : p->nz < 0 ? 5 : 0, top = 0;
+        for (int d = 0; d < 4; d++) {
+            if (!p->nz && DIRS[d][0] == p->nx && DIRS[d][1] == p->ny)
+                face = d;
+            if (DIRS[d][0] == p->ux && DIRS[d][1] == p->uy)
+                top = d;
+        }
+        q[0] = (uint8_t)((p->on ? 0x80 : 0) | top << 3 | face);
         q[1] = (uint8_t)p->x;
         q[2] = (uint8_t)p->y;
     }
@@ -195,7 +198,12 @@ static bool unpack_snap(const uint8_t *b, size_t len, uint8_t *round, CoopSnap *
     s->yaw = (float)(int32_t)get32(b + 18) / 10000.0f;
     for (int k = 0; k < 2; k++) {
         const uint8_t *q = b + 22 + k * 3;
-        s->p[k] = (Portal){ (q[0] & 0x80) != 0, q[1], q[2], DIRS[q[0] & 3][0], DIRS[q[0] & 3][1] };
+        int face = q[0] & 7, top = (q[0] >> 3) & 3;
+        if (face < 4)
+            s->p[k] = (Portal){ (q[0] & 0x80) != 0, q[1], q[2], DIRS[face][0], DIRS[face][1], 0, 0, 0 };
+        else /* face 6 and 7 are not faces: coop_apply turns such a rift off */
+            s->p[k] = (Portal){ (q[0] & 0x80) != 0, q[1], q[2], 0, 0, face == 4 ? 1 : face == 5 ? -1 : 0,
+                                DIRS[top][0], DIRS[top][1] };
     }
     s->ncube = b[28];
     s->squeeze = (float)b[29] / 255.0f;

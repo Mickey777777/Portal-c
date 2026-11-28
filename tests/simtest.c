@@ -12,12 +12,17 @@
  *   6. the rules that settle a cube or a wall face claimed by both players
  *   7. the squeezed window: a narrowed terminal window pushes the halves of a
  *      bridge together, but only for the player standing on a clamp plate
+ *   8. rifts on floors and ceilings: a fall turns into a flight out of a wall,
+ *      gets faster between a floor and a ceiling rift, an up pad reaches a
+ *      ceiling rift - and the levels built on that cannot be cleared without
  *
  * Script words:
  *   g X Y   walk to (X,Y)          t DEG    face DEG (0=east, 90=south)
  *   f N     walk forward N ticks   w N      wait N ticks
  *   A / B   fire blue / orange     e        grab / drop cube
  *   J X Y   jump, then walk to (X,Y)
+ *   a Y P   face Y degrees, look P degrees up (+) or down (-); the other words keep that pitch
+ *   G X Y   walk to (X,Y), or until a rift takes you
  *   @1 @2   co-op: the words that follow are for this player (the other waits)
  *   s PCT   co-op: this player's window is now PCT percent of the way squeezed
  *
@@ -61,6 +66,11 @@ static const Solution SOLUTIONS[] = {
                          "g 12.5 3.15 t -90 e g 14.3 3.5 t 0 f 25 g 3.5 6.3 g 3.5 8.5 g 15.3 8.5" },
     { "06_express.lvl", "t 122.1 B t -68.2 A g 2.4 4.5 t 180 e g 4.5 4.5 g 4.5 3.3 t -90 f 80 w 60 "
                         "g 11.4 8.5 t 180 e g 13 8.5 g 19.3 8.5" },
+    /* rifts on floors and ceilings */
+    { "07_trapdoor.lvl", "a 8.13 11.2 B a 45 -23 A G 3.5 3.5 w 60 a 0 0 g 12.5 4.5 g 13.3 3.5" },
+    { "08_free_fall.lvl", "a 0 35 B a 0 -16.7 A G 5.5 2.5 w 110 a 138.37 0 B w 100 a 0 0 g 19.3 6.5" },
+    { "09_skyward.lvl", "a 0 35 A a 110.56 0 B G 4.5 2.5 w 90 a 0 0 g 17.3 6.5" },
+    { "10_relay.lvl", "a 26.57 32.05 A a 0 13.13 B G 4.5 3.5 w 60 a 0 -57 A w 110 a 151.93 0 B w 100 a 0 0 g 21.3 6.5" },
 };
 
 /* co-op chambers: two players take turns acting, the other one stands still */
@@ -84,6 +94,7 @@ static const Solution COOP_SOLUTIONS[] = {
 
 static Game G;
 static RpRecorder REC;
+static float PITCH; /* where the script looks up or down: the 'a' word */
 
 /* two players: P[0] is the first one.  Snapshots travel through a delay line
  * of LAG ticks, like a network link would add. */
@@ -125,7 +136,7 @@ static void coop_exchange(void)
 
 static void tick(uint16_t btn, bool has_aim, float yaw)
 {
-    TickInput in = { btn, has_aim, yaw, 0.0f }, idle = { 0, false, 0.0f, 0.0f };
+    TickInput in = { btn, has_aim, yaw, PITCH }, idle = { 0, false, 0.0f, 0.0f };
     if (!COOP) {
         rp_rec_push(&REC, G.tick, &in);
         game_tick(&G, &in);
@@ -146,6 +157,19 @@ static void walk_to(float tx, float ty)
     }
 }
 
+/* walk to (tx,ty) until there - or until a rift takes you somewhere else */
+static void walk_into(float tx, float ty)
+{
+    for (int i = 0; i < 900 && !done(); i++) {
+        float dx = tx - cur()->px, dy = ty - cur()->py;
+        if (dx * dx + dy * dy < 0.12f * 0.12f)
+            return;
+        tick(IN_FWD, true, atan2f(dy, dx));
+        if (cur()->fx & FX_TELEPORT)
+            return;
+    }
+}
+
 static void run_script(const char *script)
 {
     char buf[1024];
@@ -154,7 +178,7 @@ static void run_script(const char *script)
     for (char *w = strtok_r(buf, " ", &save); w && !done(); w = strtok_r(NULL, " ", &save)) {
         char c = w[0];
         float a = 0, b = 0;
-        if (c == 'g' || c == 'J') {
+        if (c == 'g' || c == 'J' || c == 'G' || c == 'a') {
             a = (float)atof(strtok_r(NULL, " ", &save));
             b = (float)atof(strtok_r(NULL, " ", &save));
         } else if (c == 't' || c == 'f' || c == 'w' || c == 's') {
@@ -163,6 +187,8 @@ static void run_script(const char *script)
         switch (c) {
         case '@': ACT = w[1] == '2' ? 1 : 0; break;
         case 'g': walk_to(a, b); break;
+        case 'G': walk_into(a, b); break;
+        case 'a': PITCH = b * (float)M_PI / 180.0f; tick(0, true, a * (float)M_PI / 180.0f); break;
         case 'J': tick(IN_JUMP | IN_FWD, false, 0); walk_to(a, b); break;
         case 't': tick(0, true, a * (float)M_PI / 180.0f); break;
         case 'f': for (int i = 0; i < (int)a && !done(); i++) tick(IN_FWD, false, 0); break;
@@ -173,6 +199,10 @@ static void run_script(const char *script)
         case 's': cur()->squeeze = a / 100.0f; break;
         default: printf("  bad word %s\n", w); return;
         }
+        if (getenv("SIMTEST_TRACE") && !COOP)
+            printf("\n    %-3s %5.2f,%5.2f z %5.2f v %6.2f,%6.2f,%6.2f yaw %4.0f pitch %5.2f rifts %d%d (%d,%d,%d)(%d,%d,%d) deaths %d",
+                   w, G.px, G.py, G.pz, G.vx, G.vy, G.vz, G.yaw * 57.2958f, G.pitch, G.p[0].on, G.p[1].on, G.p[0].x,
+                   G.p[0].y, G.p[0].nz, G.p[1].x, G.p[1].y, G.p[1].nz, G.deaths);
         if (getenv("SIMTEST_TRACE") && COOP)
             printf("\n    %-3s P1 %5.2f,%5.2f held %2d  P2 %5.2f,%5.2f held %2d  doors %d  cube %.2f,%.2f,%.2f", w, P[0].px,
                    P[0].py, P[0].held, P[1].px, P[1].py, P[1].held, game_door_mask(&P[ACT]), P[ACT].cube[0].x,
@@ -414,6 +444,7 @@ static void test_level(const char *dir, const char *outdir, const Solution *s)
         return;
     }
     COOP = false;
+    PITCH = 0.0f;
     game_init(&G, &lv);
     rp_rec_reset(&REC);
     run_script(s->script);
@@ -462,8 +493,8 @@ static void test_physics(void)
     lv.sy = 5;
     game_init(&G, &lv);
     /* blue on the west wall in front of the player, orange on the north wall */
-    G.p[0] = (Portal){ true, 0, 5, 1, 0 };
-    G.p[1] = (Portal){ true, 7, 0, 0, 1 };
+    G.p[0] = (Portal){ true, 0, 5, 1, 0, 0, 0, 0 };
+    G.p[1] = (Portal){ true, 7, 0, 0, 1, 0, 0, 0 };
     G.yaw = (float)M_PI;
     G.vx = -8.0f; /* fast, as if launched */
     G.ground = false;
@@ -479,6 +510,205 @@ static void test_physics(void)
     CHECK(G.vy > 6.0f && fabsf(G.vx) < 0.5f, "exit velocity %.2f,%.2f should point south", G.vx, G.vy);
     CHECK(fabsf(G.yaw - (float)M_PI_2) < 0.05f, "view should turn south, yaw %.2f", G.yaw);
     printf("in 8.0 west -> out %.1f south, view turned %.0f deg\n", spd, 90.0);
+}
+
+/* ---- rifts on floors and ceilings ------------------------------------------------ */
+
+/* Scripts that must NOT clear their level: the way through really needs the
+ * speed a fall or an up pad gives. */
+static const Solution MUST_FAIL[] = {
+    /* the wall rift is there, but stepping onto the floor rift is too slow a fall */
+    { "08_free_fall.lvl", "a 0 -16.7 A a 122 0 B G 5.5 2.5 w 200" },
+    /* the pad throws you out of the wall across the acid - not far enough here */
+    { "10_relay.lvl", "a 26.57 32.05 A a 110.56 0 B G 4.5 3.5 w 200" },
+};
+
+static void test_must_fail(const char *dir, const Solution *s)
+{
+    char path[1024], err[128];
+    snprintf(path, sizeof path, "%s/%s", dir, s->file);
+    Level lv;
+    printf("%-24s ", s->file);
+    if (level_load(path, &lv, err, sizeof err) < 0) {
+        printf("\n");
+        CHECK(0, "%s: %s", s->file, err);
+        return;
+    }
+    COOP = false;
+    PITCH = 0.0f;
+    game_init(&G, &lv);
+    rp_rec_reset(&REC);
+    run_script(s->script);
+    CHECK(!G.won && G.deaths > 0, "%s: the short cut should end in the acid (won %d, deaths %d)", s->file, G.won, G.deaths);
+    printf("the short cut ends in the acid\n");
+}
+
+static void idle_ticks(int n)
+{
+    for (int i = 0; i < n; i++) {
+        TickInput in = { 0, false, 0, 0 };
+        game_tick(&G, &in);
+    }
+}
+
+/* ticks until a rift carries the player, or -1 */
+static int ticks_to_teleport(int max)
+{
+    for (int i = 1; i <= max; i++) {
+        idle_ticks(1);
+        if (G.fx & FX_TELEPORT)
+            return i;
+    }
+    return -1;
+}
+
+static void test_flat_rifts(void)
+{
+    printf("floor / ceiling rifts    ");
+    /* a long room: a shaft (white floor and ceiling) at 3,3, an up pad at 6,3,
+     * a white floor at 3,1 and a plain floor everywhere else */
+    static const char LVL[] = "name: t\nmap:\n"
+                              "###################\n"
+                              "#..o..............#\n"
+                              "#.................#\n"
+                              "#..O..A...........#\n"
+                              "#.................#\n"
+                              "#.S...............#\n"
+                              "###################\n";
+    Level lv;
+    char err[128];
+    CHECK(level_parse(LVL, sizeof LVL - 1, &lv, err, sizeof err) == 0, "level: %s", err);
+    CHECK(lv.t[1][3] == T_FLOOR_W && lv.t[3][3] == T_SHAFT && lv.t[3][6] == T_PAD_UP, "o / O / A should parse");
+    char buf[LEVEL_TEXT_CAP];
+    Level back;
+    CHECK(level_serialize(&lv, buf, sizeof buf) > 0 && level_parse(buf, strlen(buf), &back, err, sizeof err) == 0 &&
+          memcmp(back.t, lv.t, sizeof lv.t) == 0, "o / O / A should survive saving");
+
+    /* shots: a white floor takes a rift, a plain one does not; the shot's way is the rift's top */
+    game_init(&G, &lv);
+    ShotHit h;
+    G.px = 2.5f;
+    G.py = 3.5f;
+    CHECK(game_trace_shot(&G, G.px, G.py, EYE_H, 0.0f, -0.54f, &h) && h.x == 3 && h.y == 3 && h.nz == 1 && h.ux == 1 && h.uy == 0,
+          "a shot down at the shaft should hit its floor (%d,%d nz %d up %d,%d)", h.x, h.y, h.nz, h.ux, h.uy);
+    CHECK(game_trace_shot(&G, G.px, G.py, EYE_H, 0.0f, 0.95f, &h) && h.x == 3 && h.y == 3 && h.nz == -1,
+          "a shot up at the shaft should hit its ceiling (%d,%d nz %d)", h.x, h.y, h.nz);
+    CHECK(!game_trace_shot(&G, G.px, G.py, EYE_H, (float)M_PI_2, -0.54f, &h), "a plain floor must not take a rift");
+    G.p[0] = (Portal){ true, 3, 3, 0, 0, 1, 1, 0 };
+    G.p[1] = (Portal){ true, 0, 3, 1, 0, 0, 0, 0 };
+    /* down into the floor at 31 degrees: out of the wall tilted up just as much, onto the ceiling near it */
+    CHECK(!game_trace_shot(&G, G.px, G.py, EYE_H, 0.0f, -0.54f, &h) && h.ix > 1.0f && h.ix < 2.0f && h.iz > WALL_H - 0.01f,
+          "a shot into the floor rift should come out of the wall rift (ended at %.2f,%.2f,%.2f)", h.ix, h.iy, h.iz);
+
+    /* into a wall rift at eye height, out of the floor rift a third of a cell from its middle, straight up */
+    G.p[0] = (Portal){ true, 0, 1, 1, 0, 0, 0, 0 };
+    G.p[1] = (Portal){ true, 3, 1, 0, 0, 1, 1, 0 };
+    CHECK(!game_trace_shot(&G, 2.5f, 1.5f, EYE_H, (float)M_PI, 0.0f, &h) && fabsf(h.ix - 3.18f) < 0.02f &&
+              fabsf(h.iy - 1.5f) < 0.02f && h.iz > WALL_H - 0.01f,
+          "a shot into the wall rift should go up out of the floor rift (ended at %.2f,%.2f,%.2f)", h.ix, h.iy, h.iz);
+
+    /* a fall into a floor rift comes out of the wall as a flight, a little upwards, facing where it goes */
+    game_init(&G, &lv);
+    G.p[0] = (Portal){ true, 3, 3, 0, 0, 1, 1, 0 };
+    G.p[1] = (Portal){ true, 0, 3, 1, 0, 0, 0, 0 };
+    G.px = 3.5f;
+    G.py = 3.5f;
+    G.yaw = 2.0f;
+    G.ground = false;
+    G.pz = 1.0f;
+    G.vz = -6.0f;
+    float fall = 0.0f;
+    int n = 0;
+    for (; n < 60; n++) {
+        fall = -G.vz;
+        idle_ticks(1);
+        if (G.fx & FX_TELEPORT)
+            break;
+    }
+    float out = G.vx, lift = G.vz;
+    CHECK(n < 60 && fabsf(G.py - 3.5f) < 0.3f && G.px < 1.2f, "no flight out of the wall (%.2f,%.2f)", G.px, G.py);
+    CHECK(fabsf(hypotf(out, lift) - fall) < 0.5f && out > 0.0f && lift > 0.2f * out && lift < 0.5f * out && fabsf(G.vy) < 0.01f,
+          "a fall at %.2f should leave the wall at that speed, a little up: %.2f,%.2f,%.2f", fall, G.vx, G.vy, G.vz);
+    CHECK(fabsf(G.yaw) < 0.01f && G.pitch == 0.0f, "out of the wall you face the way you fly (yaw %.2f pitch %.2f)", G.yaw, G.pitch);
+
+    /* floor under ceiling: every fall is faster, up to the limit; the view does not turn */
+    game_init(&G, &lv);
+    G.px = 2.6f; /* off the middle: the rift draws you in */
+    G.py = 3.4f;
+    G.p[1] = (Portal){ true, 3, 3, 0, 0, -1, 0, -1 };
+    G.yaw = (float)M_PI_2;
+    TickInput fire = { IN_FIRE_A, true, 0.0f, -0.9f }; /* the floor rift takes the ceiling rift's top, not the shot's */
+    game_tick(&G, &fire);
+    CHECK(G.p[0].on && G.p[0].nz == 1 && G.p[0].ux == 0 && G.p[0].uy == -1, "the two flat ends should point the same way");
+    G.px = 3.2f;
+    float yaw0 = G.yaw, last = 0.0f;
+    bool faster = true;
+    for (int loop = 0; loop < 12; loop++) {
+        if (ticks_to_teleport(120) < 0) {
+            faster = false;
+            break;
+        }
+        if (loop > 0 && loop < 6)
+            faster = faster && -G.vz > last + 1.0f;
+        last = -G.vz;
+    }
+    CHECK(faster, "falls between the rifts should get faster (%.2f)", last);
+    CHECK(fabsf(last - 18.0f) < 0.01f, "the fall should stop getting faster at 18, not %.2f", last);
+    CHECK(fabsf(G.px - 3.5f) < 0.01f && fabsf(G.py - 3.5f) < 0.01f && G.vx == 0.0f && G.vy == 0.0f,
+          "the rift should have drawn you to its middle (%.2f,%.2f)", G.px, G.py);
+    CHECK(fabsf(G.yaw - yaw0) < 1e-4f, "the view should not turn between the rifts (%.3f -> %.3f)", yaw0, G.yaw);
+    /* the floor rift closes under you: back on your feet */
+    G.p[0].on = false;
+    idle_ticks(60);
+    CHECK(G.ground && G.pz == 0.0f && !G.dead, "with the rift gone you should stand on the floor (z %.2f)", G.pz);
+
+    /* an up pad under a ceiling rift: up and out of the wall, fast */
+    game_init(&G, &lv);
+    G.p[0] = (Portal){ true, 6, 3, 0, 0, -1, 1, 0 };
+    G.p[1] = (Portal){ true, 0, 1, 1, 0, 0, 0, 0 };
+    G.px = 6.1f; /* stepped on near its edge */
+    G.py = 3.8f;
+    n = ticks_to_teleport(60);
+    CHECK(n > 0 && n < 20 && G.px < 1.2f && fabsf(G.py - 1.5f) < 0.3f && G.vx > 9.0f,
+          "the up pad should throw you through the ceiling rift and out of the wall (%d ticks, v %.2f)", n, G.vx);
+    /* ... and with a plain ceiling it just throws you up, and you come down on it again */
+    game_init(&G, &lv);
+    G.px = 6.5f;
+    G.py = 3.5f;
+    float top = 0.0f;
+    for (int i = 0; i < 40; i++) {
+        idle_ticks(1);
+        top = fmaxf(top, G.pz);
+    }
+    CHECK(top > 1.15f && top <= WALL_H - 0.8f + 1e-4f && !G.dead, "a pad under a plain ceiling: up to %.2f", top);
+
+    /* walking into a wall rift that comes out of a floor: up out of it, and back */
+    game_init(&G, &lv);
+    G.p[0] = (Portal){ true, 0, 5, 1, 0, 0, 0, 0 };
+    G.p[1] = (Portal){ true, 3, 1, 0, 0, 1, 1, 0 };
+    G.px = 1.5f;
+    G.py = 5.5f;
+    G.yaw = (float)M_PI;
+    for (int i = 0; i < 40 && !(G.fx & FX_TELEPORT); i++) {
+        TickInput walk = { IN_FWD, false, 0, 0 };
+        game_tick(&G, &walk);
+    }
+    CHECK(fabsf(G.px - 3.5f) < 0.25f && fabsf(G.py - 1.5f) < 0.25f && G.vz > 3.0f && G.pz < 0.0f,
+          "out of the floor rift, going up (%.2f,%.2f z %.2f vz %.2f)", G.px, G.py, G.pz, G.vz);
+
+    /* co-op: a partner's floor rift arrives whole, a broken one is turned off */
+    Game *q = malloc(sizeof *q);
+    game_init_coop(q, &lv, 1);
+    CoopSnap snap;
+    memset(&snap, 0, sizeof snap);
+    snap.x = snap.y = 2.5f;
+    snap.p[0] = (Portal){ true, 3, 3, 0, 0, -1, 0, 1 };
+    snap.p[1] = (Portal){ true, 3, 3, 1, 0, 1, 1, 0 }; /* a wall and a floor at once: nonsense */
+    coop_apply(q, &snap, false, 1.0f);
+    CHECK(q->p[2].on && q->p[2].nz == -1 && q->p[2].uy == 1, "the partner's ceiling rift should arrive");
+    CHECK(!q->p[3].on, "a rift that is both on a wall and on a floor must be turned off");
+    free(q);
+    printf("falls fly out of walls, faster each time round, up pads reach the ceiling\n");
 }
 
 static void test_records(void)
@@ -798,6 +1028,9 @@ int main(int argc, char **argv)
     test_coop_rules();
     test_squeeze_bridge();
     test_physics();
+    for (size_t i = 0; i < sizeof MUST_FAIL / sizeof *MUST_FAIL; i++)
+        test_must_fail(dir, &MUST_FAIL[i]);
+    test_flat_rifts();
     test_look();
     test_records();
     rp_rec_free(&REC);

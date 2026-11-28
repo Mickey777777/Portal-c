@@ -273,6 +273,8 @@ static const char *HELP_LINES[] = {
     "Rifts stick to WHITE panels only - dark metal makes them fizzle.",
     "Look through a rift to see where it leads. Walk in to go there.",
     "Speed is kept: a launch pad into a rift flings you out the other.",
+    "White floors and ceilings take rifts too: a fall into a floor rift flies",
+    "out of a wall rift as fast as it fell. The ringed pad throws you straight up.",
     "Shots fly through grates and through rifts.",
     "Cubes and players press buttons. A door opens while EVERY button",
     "of its colour is down: red - orange door, cyan - cyan, yellow - yellow.",

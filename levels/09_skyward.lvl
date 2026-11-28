@@ -1,0 +1,14 @@
+name: Skyward
+hint: The pad throws you straight up. Put a rift on the white ceiling above it, and the other on the wall across the acid.
+par: 30
+face: E
+map:
+XXXXXXXXXXXXXXXXXX
+X....X..........*X
+X.S.AX...........X
+X....X...........X
+X::::X...........X
+#~~~~~~..........X
+#~~~~~~..........E
+#~~~~~~..........X
+XXXXXXXXXXXXXXXXXX

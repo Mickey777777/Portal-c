@@ -1,0 +1,14 @@
+name: Free Fall
+hint: A rift in the floor under a rift in the ceiling: you fall for ever, faster and faster. Then move the ceiling one to the white wall.
+par: 40
+face: E
+map:
+XXXXXXXXXXXXXXXXXXXX
+X......X..........*X
+X..S.O.X...........X
+X......X...........X
+X::::::X...........X
+#~~~~~~~~~.........X
+#~~~~~~~~~.........E
+#~~~~~~~~~.........X
+XXXXXXXXXXXXXXXXXXXX

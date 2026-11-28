@@ -9,6 +9,7 @@ typedef struct {
     char buf[1536], *save;
     char op;
     float a, b;
+    float pitch; /* looking up / down: set by 'a', kept by the other words */
     int left, won_ticks, chamber;
 } Autopilot;
 

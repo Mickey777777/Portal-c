@@ -2,7 +2,8 @@
  * game.h - level data and the deterministic first-person rift simulation.
  *
  * The world is a grid of cells seen from above (x to the right, y down).
- * Walls are WALL_H tall.  Rifts (portals) sit on one face of a wall cell.
+ * Walls are WALL_H tall.  Rifts (portals) sit on one face of a wall cell, or
+ * on the floor or the ceiling of an open cell that has a white panel there.
  *
  * In a co-op game every player runs this simulation for their own body; the
  * partner is a second figure (Peer) whose position, rifts and cubes arrive
@@ -26,6 +27,8 @@
 #define PITCH_MAX 1.0f /* how far you can look up / down, radians */
 #define PLAYER_R 0.22f
 #define CUBE_R   0.22f
+#define RIFT_ZC  0.92f /* height of the middle of a rift on a wall             */
+#define RIFT_R   0.42f /* radius of a rift on a floor or a ceiling (round, mid-cell) */
 
 enum {
     T_EMPTY,
@@ -47,8 +50,23 @@ enum {
     T_DOOR3,   /* 'Y'  yellow door                        */
     T_BRIDGE,  /* 'H'  bridge over acid: two halves that only meet while a window is squeezed */
     T_CLAMP,   /* 'W'  clamp plate: whoever stands on it moves the bridges with their window  */
+    T_FLOOR_W, /* 'o'  white floor panel: takes a rift      */
+    T_CEIL_W,  /* 'u'  white ceiling panel above a plain floor */
+    T_SHAFT,   /* 'O'  white floor and white ceiling        */
+    T_PAD_UP,  /* 'A'  launch pad straight up; the ceiling above it is white */
     T_COUNT
 };
+
+/* can the floor / the ceiling of this cell take a rift? */
+static inline bool tile_white_floor(int t)
+{
+    return t == T_FLOOR_W || t == T_SHAFT;
+}
+
+static inline bool tile_white_ceil(int t)
+{
+    return t == T_CEIL_W || t == T_SHAFT || t == T_PAD_UP;
+}
 
 /* colour channel of a button / door tile, or -1 */
 static inline int tile_button(int t)
@@ -75,9 +93,18 @@ typedef struct {
 
 typedef struct {
     bool on;
-    int x, y;   /* wall cell carrying the rift */
+    int x, y;   /* wall cell carrying the rift (floor / ceiling: the open cell) */
     int nx, ny; /* outward normal of the face  */
+    int nz;     /* +1 on the floor of the cell, -1 on its ceiling, 0 on a wall  */
+    int ux, uy; /* floor / ceiling: which way its top points (the way it was shot) */
 } Portal;
+
+/* What a shot hit: the face, and where. */
+typedef struct {
+    int x, y, nx, ny, nz; /* cell and outward normal, as in Portal (x = -1: a plain floor or ceiling) */
+    int ux, uy;           /* floor / ceiling: the way the shot flew, the top of a rift put there */
+    float ix, iy, iz;     /* impact point */
+} ShotHit;
 
 typedef struct {
     float x, y, z, vz;
@@ -152,6 +179,7 @@ typedef struct {
     float yaw;                     /* 0 = east, +pi/2 = south */
     float pitch;                   /* look up (+) / down (-)   */
     bool ground;
+    int beam;                      /* ticks an up pad still holds you over its middle */
     float walk;                    /* head-bob phase */
     Cube cube[MAX_CUBES];
     int ncube, held;
@@ -193,9 +221,15 @@ int   game_portal_face(const Game *g, int x, int y, int nx, int ny);
 void  game_face_center(const Portal *p, float *cx, float *cy);
 void  game_portal_xform(const Game *g, int from, float *x, float *y, float *dx, float *dy);
 float game_portal_angle(const Game *g, int from);
+/* A rift in space: middle of its face c, outward normal n, its top up, and
+ * right = up x n.  Floor and ceiling rifts lie flat, wall rifts stand. */
+void  game_rift_frame(const Portal *p, float c[3], float n[3], float up[3], float right[3]);
+/* into rift `from`, out of the other end, in three dimensions: a point (may
+ * be NULL) and a direction (may be NULL) */
+void  game_portal_xform3(const Game *g, int from, float p[3], float d[3]);
 bool  game_button_down(const Game *g, int x, int y);
-bool  game_trace_shot(const Game *g, float ox, float oy, float oz, float yaw, float pitch,
-                      int *hx, int *hy, int *nx, int *ny, float *ix, float *iy, float *iz);
+/* returns true if the face hit can take a rift */
+bool  game_trace_shot(const Game *g, float ox, float oy, float oz, float yaw, float pitch, ShotHit *h);
 void  game_held_pos(const Game *g, float *x, float *y);
 void  game_finish(Game *g, uint32_t ticks);   /* co-op: the partner reports the chamber cleared */
 bool  game_take_coin(Game *g, int x, int y);  /* co-op: the partner picked this coin up */
