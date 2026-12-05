@@ -13,6 +13,10 @@
  * not read from the partner: the partner's own socket fills up and its game
  * leaves snapshots out (client/net.c), instead of a queue growing here.
  *
+ * Nobody can hold the server up: a connection that does not take what waits
+ * for it within STALL seconds is dropped, and a new one has to say hello in
+ * time.
+ *
  * System calls: socket, setsockopt, bind, listen, accept4, epoll_create1,
  *               epoll_ctl, epoll_wait, recv, send, close, sigaction,
  *               clock_gettime, getifaddrs
@@ -48,7 +52,8 @@ typedef struct Conn {
     int state;
     uint32_t events; /* what epoll watches on fd */
     bool closing;    /* nothing more is read; closed as soon as `out` is sent */
-    time_t born;
+    time_t born;     /* when it connected */
+    time_t moved;    /* when `out` last got shorter, or stopped being empty */
     uint16_t game, room;
     char name[NAME_CAP], title[TITLE_CAP], addr[INET_ADDRSTRLEN];
     struct Conn *peer;
@@ -61,7 +66,7 @@ typedef struct Conn {
 
 static Conn *g_conns;
 static int g_ep = -1, g_nconn, g_ndead, g_online, g_playing;
-static int g_max = 256, g_hello_timeout = 10;
+static int g_max = 256, g_hello_timeout = 10, g_stall = 30;
 static uint16_t g_last_room;
 static bool g_quiet;
 static volatile sig_atomic_t g_stop;
@@ -153,6 +158,8 @@ static void flush(Conn *c)
         }
         c->out_off += (size_t)k;
         c->nout -= (size_t)k;
+        if (k > 0)
+            c->moved = mono_s();
     }
     if (c->fd < 0)
         return;
@@ -181,15 +188,25 @@ static bool out_add(Conn *c, const void *data, size_t len)
         memmove(c->out, c->out + c->out_off, c->nout);
         c->out_off = 0;
     }
+    if (!c->nout)
+        c->moved = mono_s();
     memcpy(c->out + c->out_off + c->nout, data, len);
     c->nout += len;
     return true;
 }
 
+/* A whole message or none.  Who has let OUT_CAP of the server's answers pile
+ * up unread is not playing, and is dropped. */
 static void send_msg(Conn *c, int type, const uint8_t *payload, size_t len)
 {
     uint8_t hdr[MSG_HDR] = { (uint8_t)type, 0, 0, 0 };
     put16(hdr + 2, (uint16_t)len);
+    if (c->fd < 0)
+        return;
+    if (MSG_HDR + len > OUT_CAP - c->nout) {
+        conn_close(c);
+        return;
+    }
     if (out_add(c, hdr, MSG_HDR) && (!len || out_add(c, payload, len)))
         flush(c);
 }
@@ -419,13 +436,17 @@ static void accept_all(int lfd)
     }
 }
 
-/* Frees what was closed in this round, and drops who connected but stays silent. */
+/* Drops who connected but stays silent and who does not take what waits for
+ * them, then frees what was closed in this round. */
 static void sweep(void)
 {
     time_t now = mono_s();
-    for (Conn *c = g_conns; c; c = c->next)
-        if (c->fd >= 0 && c->state == ST_HELLO && now - c->born > g_hello_timeout)
+    for (Conn *c = g_conns; c; c = c->next) {
+        if (c->fd < 0)
+            continue;
+        if ((c->state == ST_HELLO && now - c->born > g_hello_timeout) || (c->nout && now - c->moved > g_stall))
             conn_close(c);
+    }
     for (Conn **pp = &g_conns; g_ndead && *pp;) {
         Conn *c = *pp;
         if (c->fd < 0) {
@@ -504,11 +525,12 @@ static void usage(const char *argv0)
            "  --port N           TCP port to listen on (default %d)\n"
            "  --max N            connections at the same time (default %d)\n"
            "  --hello-timeout S  seconds a new connection may stay silent (default %d)\n"
+           "  --stall-timeout S  seconds a player may leave what was sent to them unread (default %d)\n"
            "  --quiet            do not print who comes and goes\n"
            "  --help             this text\n\n"
            "Players start the game with  portal-c --server THIS_MACHINE[:PORT]  or type the\n"
            "address in its co-op menu.  The port has to be reachable from where they are.\n",
-           APP_VERSION, argv0, NET_DEFAULT_PORT, g_max, g_hello_timeout);
+           APP_VERSION, argv0, NET_DEFAULT_PORT, g_max, g_hello_timeout, g_stall);
 }
 
 int main(int argc, char **argv)
@@ -523,6 +545,8 @@ int main(int argc, char **argv)
             g_max = v, i++;
         else if (!strcmp(a, "--hello-timeout") && v > 0)
             g_hello_timeout = v, i++;
+        else if (!strcmp(a, "--stall-timeout") && v > 0)
+            g_stall = v, i++;
         else if (!strcmp(a, "--quiet"))
             g_quiet = true;
         else if (!strcmp(a, "--help") || !strcmp(a, "-h")) {
