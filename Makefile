@@ -28,7 +28,7 @@ PACE_TEST := $(OBJDIR)/pacetest
 TEST_OBJS := $(OBJDIR)/simtest.o $(COBJDIR)/game.o $(COBJDIR)/level.o $(COBJDIR)/util.o \
              $(COBJDIR)/replay.o $(COBJDIR)/records.o $(COBJDIR)/coop.o $(COBJDIR)/look.o
 
-.PHONY: all client server clean run test input-e2e term-e2e e2e lines FORCE
+.PHONY: all client server clean run test server-test input-e2e term-e2e e2e lines FORCE
 
 all: client server
 
@@ -74,6 +74,10 @@ test: $(TEST_BIN) $(KEY_TEST) $(PACE_TEST)
 	./$(TEST_BIN) levels
 	./$(KEY_TEST)
 	./$(PACE_TEST)
+
+# the server alone: rooms, pairing and carrying bytes, with plain sockets as the players (needs python3)
+server-test: $(SERVER)
+	python3 tests/server_test.py ./$(SERVER)
 
 # actual legacy, kitty and win32-input-mode key bytes through a pseudo terminal (needs python3)
 input-e2e: $(CLIENT)
