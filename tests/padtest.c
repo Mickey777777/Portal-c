@@ -229,6 +229,28 @@ static void test_js_right_stick_on_z(void)
     GOT("+right", "... also after the pad was gone for a while");
 }
 
+/* The kernel lists more as joysticks than there are pads. */
+static void test_js_is_pad(void)
+{
+    static const uint16_t sensor[] = { ABS_X, ABS_Y, ABS_Z };
+    static const uint16_t volume[] = { ABS_VOLUME }, keys[] = { KEY_MUTE, KEY_VOLUMEUP, BTN_LEFT };
+    static const uint16_t stick[] = { ABS_X, ABS_Y, ABS_THROTTLE }, trigger[] = { BTN_TRIGGER, BTN_THUMB };
+    PadJsMap map;
+    pad_js_default(&map);
+    CHECK(pad_js_is_pad(&map), "an Xbox pad");
+    memset(&map, 0xFF, sizeof map);
+    memcpy(map.axis, sensor, sizeof sensor);
+    CHECK(!pad_js_is_pad(&map), "the motion sensor of a laptop: three axes, no button");
+    memset(&map, 0xFF, sizeof map);
+    memcpy(map.axis, volume, sizeof volume);
+    memcpy(map.button, keys, sizeof keys);
+    CHECK(!pad_js_is_pad(&map), "the volume keys of a keyboard");
+    memset(&map, 0xFF, sizeof map);
+    memcpy(map.axis, stick, sizeof stick);
+    memcpy(map.button, trigger, sizeof trigger);
+    CHECK(pad_js_is_pad(&map), "a flight stick");
+}
+
 /* An event device says how far its axes go; a stick at rest is in the middle. */
 static void test_event_device(void)
 {
@@ -331,6 +353,7 @@ int main(void)
     test_js_xbox();
     test_js_playstation();
     test_js_right_stick_on_z();
+    test_js_is_pad();
     test_event_device();
     test_windows();
     if (failures)
