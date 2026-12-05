@@ -2,10 +2,14 @@
 """A gamepad's reports through the real game.
 
 Usage: python3 tests/pad_e2e.py [GAME_BINARY]
-No gamepad is needed: a named pipe stands in for the device (PORTAL_C_JOYSTICK).
+No gamepad is needed: a named pipe stands in for the device (PORTAL_C_JOYSTICK),
+and a small program for powershell.exe, which reads the pad of Windows when the
+game runs under WSL (PORTAL_C_PAD_BRIDGE).
 """
+import base64
 import os
 from pathlib import Path
+import stat
 import struct
 import sys
 import tempfile
@@ -147,7 +151,130 @@ def test_event_device(t, pad):
     print("event device: pulled out and plugged in again")
 
 
+# Stands in for powershell.exe: notes how it was started, passes on the lines the
+# test writes into the pipe "lines", and ends when its input does - as the
+# script does that the game hands to the real one.
+BRIDGE = """#!/usr/bin/env python3
+import os, sys, threading
+here = os.path.dirname(os.path.abspath(__file__))
+with open(os.path.join(here, "starts"), "a") as f:
+    f.write("\\x00".join(sys.argv[1:]) + "\\n")
+if os.path.exists(os.path.join(here, "mute")):
+    sys.exit(1)
+def listen():
+    while True:
+        heard = os.read(0, 64)
+        if not heard:
+            break
+        with open(os.path.join(here, "heard"), "ab") as f:
+            f.write(heard)
+    open(os.path.join(here, "ended"), "w").close()
+    os._exit(0)
+threading.Thread(target=listen, daemon=True).start()
+with open(os.path.join(here, "pid"), "w") as f:
+    f.write(str(os.getpid()))
+lines = os.open(os.path.join(here, "lines"), os.O_RDONLY)
+while True:
+    os.write(1, os.read(lines, 4096))
+"""
+
+
+class Bridge:
+    def __init__(self, directory, mute=False):
+        self.dir = Path(directory) / "bridge"
+        self.dir.mkdir()
+        self.path = str(self.dir / "powershell.exe")
+        Path(self.path).write_text(BRIDGE)
+        os.chmod(self.path, os.stat(self.path).st_mode | stat.S_IXUSR)
+        os.mkfifo(self.dir / "lines")
+        self.fd = os.open(self.dir / "lines", os.O_RDWR)
+        if mute:
+            (self.dir / "mute").touch()
+
+    def starts(self):
+        file = self.dir / "starts"
+        return [line.split("\x00") for line in file.read_text().splitlines()] if file.exists() else []
+
+    def report(self, t, line):
+        t.pump(0)
+        mark = len(t.rows)
+        os.write(self.fd, line.encode() + b"\r\n")
+        return mark
+
+    def pid(self):
+        return int((self.dir / "pid").read_text())
+
+
+def test_windows_bridge(t, bridge):
+    t.until(lambda: (bridge.dir / "pid").exists(), "the bridge was not started")
+    args = bridge.starts()[0]
+    assert args[:-1] == ["-NoLogo", "-NoProfile", "-NonInteractive", "-InputFormat", "None", "-EncodedCommand"], args
+    script = base64.b64decode(args[-1], validate=True).decode("utf-16-le")
+    assert script.startswith("$ErrorActionPreference") and script.endswith("[PortalPad]::Run()\n"), script[-80:]
+    assert "XInputGetState" in script and script.isascii() and "\r" not in script
+    print("windows bridge: started with the script as one base64 argument (%d characters)" % len(args[-1]))
+
+    bridge.report(t, "N")
+    bridge.report(t, "P 0 0 0 0 0 0 0")
+    t.ticks(6)
+    assert all(btn == 0 for _, btn in t.rows[-4:]), "a pad at rest must not move the player"
+    start = t.saw(bridge.report(t, "P 0 0 0 0 32767 0 0"), MOVE, FWD)
+    held(t, start, MOVE, FWD, "left stick up must walk forward for as long as it is held")
+    t.saw(bridge.report(t, "P 0 0 0 -32768 32767 0 0"), MOVE, FWD | LEFT)
+    mark = bridge.report(t, "P 0 0 0 0 0 0 0")
+    assert t.saw(mark, MOVE, 0) - mark <= 3, "letting the stick go must stop at once"
+    t.saw(bridge.report(t, "P 0 0 0 0 0 32767 32767"), LOOK, TURN_RIGHT | LOOK_UP)
+    t.saw(bridge.report(t, "P 8 0 0 0 0 0 0"), MOVE | LOOK, RIGHT)
+    for word, bit in ((0x1000, JUMP), (0x4000, FIRE_A), (0x2000, FIRE_B), (0x8000, USE), (0x0100, CLEAR)):
+        tapped(t, bridge.report(t, "P %d 0 0 0 0 0 0" % word), bit, "button %#x" % word)
+        bridge.report(t, "P 0 0 0 0 0 0 0")
+        t.ticks(4)
+    print("windows bridge: sticks walk and look, the direction pad walks, buttons act once")
+
+    start = t.saw(bridge.report(t, "P 0 0 0 0 32767 0 0"), MOVE, FWD)
+    held(t, start, MOVE, FWD, "walking before the pad is switched off")
+    t.saw(bridge.report(t, "N"), MOVE, 0)
+    t.saw(bridge.report(t, "P 0 0 0 0 32767 0 0"), MOVE, FWD)
+    print("windows bridge: pad switched off and on again")
+
+    t.until(lambda: (bridge.dir / "heard").exists() and len((bridge.dir / "heard").read_bytes()) >= 2,
+            "the game must tell the bridge every second that it is still there", timeout=4)
+    t.pump(0)
+    mark, first = len(t.rows), bridge.pid()
+    os.kill(first, 9)
+    t.saw(mark, MOVE, 0)
+    t.until(lambda: len(bridge.starts()) == 2 and bridge.pid() != first, "a bridge that worked must be started again",
+            timeout=6)
+    t.delay(0.3)
+    t.saw(bridge.report(t, "P 0 0 0 0 -32768 0 0"), MOVE, BACK)
+    print("windows bridge: started again after it died; the game says once a second that it is there")
+
+
+def test_bridge_without_powershell(t, bridge):
+    t.delay(4.5)  # a bridge that worked would be started again after 3 s
+    assert len(bridge.starts()) == 1, "a bridge that never said a word must not be started over and over"
+    t.saw(t.send(b"w"), MOVE, FWD)
+    print("windows bridge: one that does not work is tried once; the keyboard goes on working")
+
+
 def main():
+    for mute, test in ((False, test_windows_bridge), (True, test_bridge_without_powershell)):
+        terminal = None
+        with tempfile.TemporaryDirectory(prefix="pad-e2e-", dir=ROOT) as directory:
+            try:
+                bridge = Bridge(directory, mute)
+                terminal = Terminal(directory, extra={"PORTAL_C_PAD_BRIDGE": bridge.path})
+                terminal.until(lambda: len(terminal.rows) >= 3, "game did not start")
+                test(terminal, bridge)
+            finally:
+                if terminal is not None:
+                    terminal.close()
+            if not mute:
+                deadline = time.monotonic() + 3
+                while not (bridge.dir / "ended").exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                assert (bridge.dir / "ended").exists(), "the bridge must see its input end when the game is gone"
+                print("windows bridge: its input ends with the game")
     for test, name in ((test_joystick_device, "js-pad"), (test_event_device, "event-pad")):
         terminal = None
         with tempfile.TemporaryDirectory(prefix="pad-e2e-", dir=ROOT) as directory:

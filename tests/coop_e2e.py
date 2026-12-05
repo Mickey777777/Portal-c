@@ -55,7 +55,8 @@ def spawn(name, args, script):
     pid, fd = pty.fork()
     if pid == 0:
         env = dict(os.environ, HOME=home, TERM="xterm-256color", PORTAL_C_AUTOPILOT="|".join(script),
-                   PORTAL_C_AUTOLOG=log, PORTAL_C_LOG=os.path.join(home, "perf.log"))
+                   PORTAL_C_AUTOLOG=log, PORTAL_C_LOG=os.path.join(home, "perf.log"),
+                   PORTAL_C_JOYSTICK=os.path.join(home, "no-joystick"))
         os.execve(game, [game, "--name", name] + args, env)
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
     return {"name": name, "pid": pid, "fd": fd, "log": log, "alive": True, "asked": 0, "widths": []}

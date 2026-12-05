@@ -278,6 +278,50 @@ static void test_event_device(void)
     GOT("+w -w +strafeR -strafeR", "range not known");
 }
 
+/* The pad as Windows reports it: XInput's button word, sticks with up positive. */
+static void test_windows(void)
+{
+    static const struct {
+        const char *line, *expected;
+    } step[] = {
+        { "P 4096 0 0 0 0 0 0", "+space" },       { "P 0 0 0 0 0 0 0", "-space" },
+        { "P 8192 0 0 0 0 0 0", "+x" },           { "P 16384 0 0 0 0 0 0", "-x +z" },
+        { "P 32768 0 0 0 0 0 0", "-z +e" },       { "P 256 0 0 0 0 0 0", "-e +c" },
+        { "P 512 0 0 0 0 0 0", "-c +z" },         { "P 32 0 0 0 0 0 0", "-z +r" },
+        { "P 16 0 0 0 0 0 0", "-r +esc" },        { "P 0 0 0 0 0 0 0", "-esc" },
+        { "P 1 0 0 0 0 0 0", "+w" },              { "P 2 0 0 0 0 0 0", "-w +s" },
+        { "P 4 0 0 0 0 0 0", "+strafeL -s" },     { "P 8 0 0 0 0 0 0", "-strafeL +strafeR" },
+        { "P 0 0 0 0 0 0 0", "-strafeR" },        { "P 0 255 255 0 0 0 0", "" },
+        { "P 0 0 0 0 32767 0 0", "+w" },          { "P 0 0 0 0 -32768 0 0", "-w +s" },
+        { "P 0 0 0 -32768 0 0 0", "+strafeL -s" }, { "P 0 0 0 32767 0 0 0", "-strafeL +strafeR" },
+        { "P 0 0 0 0 0 32767 0", "-strafeR +right" }, { "P 0 0 0 0 0 -32768 0", "-right +left" },
+        { "P 0 0 0 0 0 0 32767", "-left +up" },   { "P 0 0 0 0 0 0 -32768", "-up +down" },
+        { "P 0 0 0 0 0 0 0", "-down" },           { "P 0 0 0 9000 -9000 9000 -9000", "" },
+    };
+    PadWin win;
+    memset(&win, 0, sizeof win);
+    CHECK(pad_win_line(&win, "N", emit) && !win.on, "no pad in Windows");
+    CHECK(pad_win_line(&win, "P 0 0 0 0 0 0 0\r", emit) && win.on, "a line that ends the way Windows ends lines");
+    GOT("", "a pad at rest");
+    for (size_t k = 0; k < sizeof step / sizeof *step; k++) {
+        CHECK(pad_win_line(&win, step[k].line, emit), "line \"%s\" not understood", step[k].line);
+        GOT(step[k].expected, step[k].line);
+    }
+    pad_win_line(&win, "P 4104 0 0 0 32767 0 0", emit);
+    g_n = 0;
+    CHECK(pad_win_line(&win, "N\r", emit) && !win.on, "the pad was switched off");
+    GOT("-strafeR -w -space", "a pad that is switched off lets go of everything");
+    CHECK(pad_win_line(&win, "\xEF\xBB\xBFP 4096 0 0 0 0 0 0", emit) && win.on, "a byte order mark in front");
+    GOT("+space", "the pad is back");
+    CHECK(!pad_win_line(&win, "", emit), "an empty line");
+    CHECK(!pad_win_line(&win, "Add-Type : Cannot add type.", emit), "a complaint of PowerShell");
+    CHECK(!pad_win_line(&win, "Nothing", emit), "a word that starts like \"no pad\"");
+    CHECK(!pad_win_line(&win, "P 1 2 3", emit), "a line that is cut short");
+    CHECK(!pad_win_line(&win, "P 0 0 0 0 0 0 0 0", emit), "a line with too much on it");
+    GOT("", "lines that are not the bridge's change nothing");
+    CHECK(win.on, "... nor whether there is a pad");
+}
+
 int main(void)
 {
     test_buttons();
@@ -288,6 +332,7 @@ int main(void)
     test_js_playstation();
     test_js_right_stick_on_z();
     test_event_device();
+    test_windows();
     if (failures)
         printf("gamepad: %d FAILED\n", failures);
     else
