@@ -97,10 +97,14 @@ void term_mode_report(int mode, int value) /* answer to "is mode N known?" (inpu
 {
     if (mode == 2026)
         g_sync = value == 1 || value == 2 || value == 3 ? 1 : -1;
-    if (mode == 1016 && g_px == PX_ASK) /* 1 / 2 set / reset, 3 / 4 permanently so, 0 unknown */
-        g_px = value >= 1 && value <= 4 ? PX_KNOWN : PX_NO;
-    else if (mode == 1016 && g_px == PX_ASKED)
+    if (mode == 1016 && g_px == PX_ASK) { /* 1 / 2 set / reset, 3 / 4 permanently so, 0 unknown */
+        /* "Permanently reset" is no invitation to switch it on.  iTerm2 says so
+         * for this mode whatever its state (its table lists it as 10016) and
+         * switches all the same: it could never tell us that it did. */
+        g_px = value >= 1 && value <= 3 ? PX_KNOWN : PX_NO;
+    } else if (mode == 1016 && g_px == PX_ASKED) {
         g_px = value == 1 || value == 3 ? PX_ON : PX_NO;
+    }
 }
 
 void term_cell_report(int h, int w) /* answer to CSI 16 t (input thread) */
