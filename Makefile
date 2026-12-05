@@ -5,55 +5,52 @@ CFLAGS  ?= -O2 -g
 CFLAGS  += -std=c11 -Wall -Wextra -Wno-format-truncation -D_GNU_SOURCE -pthread
 LDLIBS  += -pthread -lm
 
-TARGET  := portal-c
-SRCDIR  := src
+CLIENT  := portal-c
 OBJDIR  := build
-SRCS    := $(wildcard $(SRCDIR)/*.c)
-OBJS    := $(SRCS:$(SRCDIR)/%.c=$(OBJDIR)/%.o)
-DEPS    := $(OBJS:.o=.d)
+COBJDIR := $(OBJDIR)/client
+
+CLIENT_SRCS := $(wildcard client/*.c)
+CLIENT_OBJS := $(CLIENT_SRCS:client/%.c=$(COBJDIR)/%.o)
+DEPS        := $(CLIENT_OBJS:.o=.d)
 
 # headless physics tests (no terminal needed)
 TEST_BIN  := $(OBJDIR)/simtest
 KEY_TEST  := $(OBJDIR)/keystest
 PACE_TEST := $(OBJDIR)/pacetest
-TEST_OBJS := $(OBJDIR)/simtest.o $(OBJDIR)/game.o $(OBJDIR)/level.o $(OBJDIR)/util.o \
-             $(OBJDIR)/replay.o $(OBJDIR)/records.o $(OBJDIR)/coop.o $(OBJDIR)/look.o
+TEST_OBJS := $(OBJDIR)/simtest.o $(COBJDIR)/game.o $(COBJDIR)/level.o $(COBJDIR)/util.o \
+             $(COBJDIR)/replay.o $(COBJDIR)/records.o $(COBJDIR)/coop.o $(COBJDIR)/look.o
 
-.PHONY: all clean run test input-e2e term-e2e e2e lines FORCE
+.PHONY: all client clean run test input-e2e term-e2e e2e lines FORCE
 
-all: $(TARGET)
-	@echo "built $(TARGET)"
+all: client
+
+client: $(CLIENT)
+	@echo "built $(CLIENT)"
 
 # rebuild everything when the compiler flags change
 FLAGS_STAMP := $(OBJDIR)/.flags
 $(FLAGS_STAMP): FORCE | $(OBJDIR)
 	@echo '$(CC) $(CFLAGS) $(LDLIBS)' | cmp -s - $@ || echo '$(CC) $(CFLAGS) $(LDLIBS)' > $@
 
-$(TARGET): $(OBJS)
+$(CLIENT): $(CLIENT_OBJS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-$(OBJDIR)/%.o: $(SRCDIR)/%.c $(FLAGS_STAMP) | $(OBJDIR)
+$(COBJDIR)/%.o: client/%.c $(FLAGS_STAMP) | $(COBJDIR)
 	$(CC) $(CFLAGS) -MMD -MP -c -o $@ $<
 
-$(OBJDIR)/simtest.o: tests/simtest.c $(FLAGS_STAMP) | $(OBJDIR)
-	$(CC) $(CFLAGS) -I$(SRCDIR) -MMD -MP -c -o $@ $<
+$(OBJDIR)/%.o: tests/%.c $(FLAGS_STAMP) | $(OBJDIR)
+	$(CC) $(CFLAGS) -Iclient -MMD -MP -c -o $@ $<
 
-$(OBJDIR)/keystest.o: tests/keystest.c $(FLAGS_STAMP) | $(OBJDIR)
-	$(CC) $(CFLAGS) -I$(SRCDIR) -MMD -MP -c -o $@ $<
-
-$(OBJDIR)/pacetest.o: tests/pacetest.c $(FLAGS_STAMP) | $(OBJDIR)
-	$(CC) $(CFLAGS) -I$(SRCDIR) -MMD -MP -c -o $@ $<
-
-$(OBJDIR):
-	mkdir -p $(OBJDIR)
+$(OBJDIR) $(COBJDIR):
+	mkdir -p $@
 
 $(TEST_BIN): $(TEST_OBJS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-$(KEY_TEST): $(OBJDIR)/keystest.o $(OBJDIR)/keys.o
+$(KEY_TEST): $(OBJDIR)/keystest.o $(COBJDIR)/keys.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-$(PACE_TEST): $(OBJDIR)/pacetest.o $(OBJDIR)/pace.o
+$(PACE_TEST): $(OBJDIR)/pacetest.o $(COBJDIR)/pace.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 test: $(TEST_BIN) $(KEY_TEST) $(PACE_TEST)
@@ -62,28 +59,28 @@ test: $(TEST_BIN) $(KEY_TEST) $(PACE_TEST)
 	./$(PACE_TEST)
 
 # actual legacy, kitty and win32-input-mode key bytes through a pseudo terminal (needs python3)
-input-e2e: $(TARGET)
-	python3 tests/input_e2e.py ./$(TARGET)
+input-e2e: $(CLIENT)
+	python3 tests/input_e2e.py ./$(CLIENT)
 
 # the same picture on terminals that repeat characters differently (needs python3)
-term-e2e: $(TARGET)
-	python3 tests/term_e2e.py ./$(TARGET)
+term-e2e: $(CLIENT)
+	python3 tests/term_e2e.py ./$(CLIENT)
 
 # two real game processes play every co-op chamber over TCP (needs python3)
-e2e: $(TARGET)
-	python3 tests/coop_e2e.py ./$(TARGET)
+e2e: $(CLIENT)
+	python3 tests/coop_e2e.py ./$(CLIENT)
 
-run: $(TARGET)
-	./$(TARGET)
+run: $(CLIENT)
+	./$(CLIENT)
 
 # count non-blank, non-comment lines of C code
 lines:
-	@cat $(SRCDIR)/*.c $(SRCDIR)/*.h | sed -e 's://.*$$::' | \
+	@cat client/*.[ch] | sed -e 's://.*$$::' | \
 	  awk 'BEGIN{c=0} { if (c) { if ($$0 ~ /\*\//) { c=0 } ; next } \
 	       if ($$0 ~ /^[ \t]*\/\*/) { if ($$0 !~ /\*\//) c=1; next } \
 	       if ($$0 ~ /^[ \t]*\*/) next; if ($$0 ~ /^[ \t]*$$/) next; n++ } END { print n " lines of code (no comments/blank)" }'
 
 clean:
-	rm -rf $(OBJDIR) $(TARGET)
+	rm -rf $(OBJDIR) $(CLIENT)
 
 -include $(DEPS) $(OBJDIR)/simtest.d $(OBJDIR)/keystest.d $(OBJDIR)/pacetest.d

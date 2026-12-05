@@ -3,7 +3,7 @@
 
 A host and a guest are started on pseudo terminals and connected over TCP on
 this machine.  Their keyboards are replaced by scripts (PORTAL_C_AUTOPILOT,
-see src/play.c): they wait for doors, for the partner's rifts or for the
+see client/play.c): they wait for doors, for the partner's rifts or for the
 partner itself, like two people talking to each other would.  The first
 chamber is restarted once on the way, to check that both sides start again
 together.  Passes when both games report every chamber cleared and exit.
@@ -20,7 +20,7 @@ import fcntl, os, pty, select, shutil, signal, struct, sys, tempfile, termios, t
 game = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "./portal-c")
 port = sys.argv[2] if len(sys.argv) > 2 else "47611"
 
-# one script per chamber, in the language of tests/simtest.c plus the waits of src/play.c
+# one script per chamber, in the language of tests/simtest.c plus the waits of client/play.c
 P1 = [
     "g 4.5 3.5 R g 4.5 3.5 d 2 g 6.5 4.5 g 8.5 4.5 g 14.7 3.5",
     "d 4 g 6.5 2.5 g 3.4 2.5 t 180 e g 6.5 2.5 g 10.8 4.5 t 0 e w 20 g 10.3 4.5 g 11.5 2.5 d 2 g 12.5 4.5 g 14.5 4.5 g 18.7 3.5",
