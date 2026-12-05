@@ -1,4 +1,8 @@
 # Portal-c - first-person rift puzzle game (ELEC462 System Programming)
+#
+#   make            both programs
+#   make client     portal-c        the game; runs on each player's own machine
+#   make server     portal-server   where two players find each other for co-op
 
 CC      ?= gcc
 CFLAGS  ?= -O2 -g
@@ -6,12 +10,16 @@ CFLAGS  += -std=c11 -Wall -Wextra -Wno-format-truncation -D_GNU_SOURCE -pthread 
 LDLIBS  += -pthread -lm
 
 CLIENT  := portal-c
+SERVER  := portal-server
 OBJDIR  := build
 COBJDIR := $(OBJDIR)/client
+SOBJDIR := $(OBJDIR)/server
 
 CLIENT_SRCS := $(wildcard client/*.c)
+SERVER_SRCS := $(wildcard server/*.c)
 CLIENT_OBJS := $(CLIENT_SRCS:client/%.c=$(COBJDIR)/%.o)
-DEPS        := $(CLIENT_OBJS:.o=.d)
+SERVER_OBJS := $(SERVER_SRCS:server/%.c=$(SOBJDIR)/%.o)
+DEPS        := $(CLIENT_OBJS:.o=.d) $(SERVER_OBJS:.o=.d)
 
 # headless physics tests (no terminal needed)
 TEST_BIN  := $(OBJDIR)/simtest
@@ -20,12 +28,15 @@ PACE_TEST := $(OBJDIR)/pacetest
 TEST_OBJS := $(OBJDIR)/simtest.o $(COBJDIR)/game.o $(COBJDIR)/level.o $(COBJDIR)/util.o \
              $(COBJDIR)/replay.o $(COBJDIR)/records.o $(COBJDIR)/coop.o $(COBJDIR)/look.o
 
-.PHONY: all client clean run test input-e2e term-e2e e2e lines FORCE
+.PHONY: all client server clean run test input-e2e term-e2e e2e lines FORCE
 
-all: client
+all: client server
 
 client: $(CLIENT)
 	@echo "built $(CLIENT)"
+
+server: $(SERVER)
+	@echo "built $(SERVER)"
 
 # rebuild everything when the compiler flags change
 FLAGS_STAMP := $(OBJDIR)/.flags
@@ -35,13 +46,19 @@ $(FLAGS_STAMP): FORCE | $(OBJDIR)
 $(CLIENT): $(CLIENT_OBJS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
+$(SERVER): $(SERVER_OBJS)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
 $(COBJDIR)/%.o: client/%.c $(FLAGS_STAMP) | $(COBJDIR)
+	$(CC) $(CFLAGS) -MMD -MP -c -o $@ $<
+
+$(SOBJDIR)/%.o: server/%.c $(FLAGS_STAMP) | $(SOBJDIR)
 	$(CC) $(CFLAGS) -MMD -MP -c -o $@ $<
 
 $(OBJDIR)/%.o: tests/%.c $(FLAGS_STAMP) | $(OBJDIR)
 	$(CC) $(CFLAGS) -Iclient -MMD -MP -c -o $@ $<
 
-$(OBJDIR) $(COBJDIR):
+$(OBJDIR) $(COBJDIR) $(SOBJDIR):
 	mkdir -p $@
 
 $(TEST_BIN): $(TEST_OBJS)
@@ -75,12 +92,12 @@ run: $(CLIENT)
 
 # count non-blank, non-comment lines of C code
 lines:
-	@cat client/*.[ch] common/*.h | sed -e 's://.*$$::' | \
+	@cat client/*.[ch] server/*.[ch] common/*.h 2>/dev/null | sed -e 's://.*$$::' | \
 	  awk 'BEGIN{c=0} { if (c) { if ($$0 ~ /\*\//) { c=0 } ; next } \
 	       if ($$0 ~ /^[ \t]*\/\*/) { if ($$0 !~ /\*\//) c=1; next } \
 	       if ($$0 ~ /^[ \t]*\*/) next; if ($$0 ~ /^[ \t]*$$/) next; n++ } END { print n " lines of code (no comments/blank)" }'
 
 clean:
-	rm -rf $(OBJDIR) $(CLIENT)
+	rm -rf $(OBJDIR) $(CLIENT) $(SERVER)
 
 -include $(DEPS) $(OBJDIR)/simtest.d $(OBJDIR)/keystest.d $(OBJDIR)/pacetest.d
