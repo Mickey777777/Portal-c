@@ -78,6 +78,7 @@ static const char SEQ_PX_ON[] = "\x1b[?1016h\x1b[?1016$p"; /* on - and is it on 
 static volatile sig_atomic_t g_px = PX_ASK;
 static volatile sig_atomic_t g_cell_w, g_cell_h; /* pixels per cell, from CSI 16 t (0 = no answer)  */
 static volatile sig_atomic_t g_ws_cw, g_ws_ch;   /* ... from the window size in pixels (TIOCGWINSZ) */
+static volatile sig_atomic_t g_far_x, g_far_y;   /* the largest coordinates a report carried, as they came */
 static pthread_mutex_t g_out_mu = PTHREAD_MUTEX_INITIALIZER; /* held while a frame is written: nothing may land inside it */
 
 /* Key presses AND releases, which a terminal does not tell by itself.  Two
@@ -112,6 +113,10 @@ void term_cell_report(int h, int w) /* answer to CSI 16 t (input thread) */
 
 void term_mouse_pos(int x, int y, float *fx, float *fy)
 {
+    if (x > g_far_x)
+        g_far_x = x;
+    if (y > g_far_y)
+        g_far_y = y;
     int cw = g_cell_w ? g_cell_w : g_ws_cw, ch = g_cell_h ? g_cell_h : g_ws_ch;
     if (g_px == PX_ON && cw > 0 && ch > 0) {
         *fx = ((float)x - 0.5f) / (float)cw;
@@ -138,11 +143,14 @@ static void pixels_on(void)
 /* what the terminal turned out to support: for the performance log */
 const char *term_caps(void)
 {
-    static char buf[48];
-    /* "ascii": blanks are repeated, block glyphs are written out one by one */
+    static char buf[80];
+    /* "ascii": blanks are repeated, block glyphs are written out one by one.
+     * far: the largest column x row a mouse report carried, as it came.  More
+     * than the window has while mouse=cells would be a terminal that reports
+     * pixels without having been asked to - and a view pinned to the edge. */
     const char *rep = g_rep > 0 ? (g_rep_glyph > 0 ? "yes" : "ascii") : g_rep < 0 ? "no" : "unknown";
-    snprintf(buf, sizeof buf, "repeat=%s sync=%s mouse=%s", rep, g_sync > 0 ? "yes" : g_sync < 0 ? "no" : "unknown",
-             g_px == PX_ON ? "pixels" : "cells");
+    snprintf(buf, sizeof buf, "repeat=%s sync=%s mouse=%s far=%dx%d", rep, g_sync > 0 ? "yes" : g_sync < 0 ? "no" : "unknown",
+             g_px == PX_ON ? "pixels" : "cells", (int)g_far_x, (int)g_far_y);
     return buf;
 }
 
