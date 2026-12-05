@@ -2,7 +2,10 @@
  * net.c - TCP protocol of the two-player co-op game.
  *
  * Each player simulates their own body; what the other one has to know goes
- * over one TCP connection.  Every message is framed as common/proto.h says:
+ * over one TCP connection - to a portal-server, which found the partner
+ * (match.c) and now passes every byte on to it unread.  The player who opened
+ * the room is the host below, the one who joined the guest.  Every message is
+ * framed as common/proto.h says:
  *   [type:1][0:1][len:2 big-endian][payload].
  *
  *   HELLO   version:2 name:24                 both sides, first message
@@ -27,16 +30,14 @@
  * the socket's send queue is filling up; a send that cannot finish within a
  * few seconds ends the connection instead of freezing the game.
  *
- * System calls: socket, setsockopt, bind, listen, accept4, connect, poll,
- *               fcntl, getsockopt, ioctl, send, recv, shutdown, close,
- *               getaddrinfo, getifaddrs
+ * System calls: socket, setsockopt, connect, poll, fcntl, getsockopt, ioctl,
+ *               send, recv, shutdown, close, getaddrinfo
  */
 #include "net.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <ifaddrs.h>
 #include <math.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -332,44 +333,6 @@ static void tune_socket(int fd)
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
 }
 
-int net_listen(int port, char *err, size_t errcap)
-{
-    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) {
-        snprintf(err, errcap, "socket: %s", strerror(errno));
-        return -1;
-    }
-    int one = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    struct sockaddr_in a;
-    memset(&a, 0, sizeof a);
-    a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_ANY);
-    a.sin_port = htons((uint16_t)port);
-    if (bind(fd, (struct sockaddr *)&a, sizeof a) < 0 || listen(fd, 1) < 0) {
-        snprintf(err, errcap, "port %d: %s", port, strerror(errno));
-        close(fd);
-        return -1;
-    }
-    return fd;
-}
-
-/* Returns a connected fd, -1 on timeout, -2 on error. */
-int net_accept(int lfd, int timeout_ms)
-{
-    struct pollfd p = { .fd = lfd, .events = POLLIN };
-    int r = poll(&p, 1, timeout_ms);
-    if (r < 0)
-        return errno == EINTR ? -1 : -2;
-    if (r == 0)
-        return -1;
-    int fd = accept4(lfd, NULL, NULL, SOCK_CLOEXEC);
-    if (fd < 0)
-        return -2;
-    tune_socket(fd);
-    return fd;
-}
-
 int net_connect(const char *host, int port, int timeout_ms, char *err, size_t errcap)
 {
     char ps[16];
@@ -418,36 +381,6 @@ int net_connect(const char *host, int port, int timeout_ms, char *err, size_t er
     fcntl(fd, F_SETFL, fl);
     tune_socket(fd);
     return fd;
-}
-
-void net_local_addrs(char *out, size_t cap)
-{
-    out[0] = '\0';
-    struct ifaddrs *ifs = NULL;
-    if (getifaddrs(&ifs) == 0) {
-        size_t used = 0;
-        int shown = 0;
-        for (struct ifaddrs *i = ifs; i && shown < 3; i = i->ifa_next) {
-            if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET)
-                continue;
-            /* skip docker / virtual bridges, they only confuse players */
-            if (strncmp(i->ifa_name, "docker", 6) == 0 || strncmp(i->ifa_name, "br-", 3) == 0 ||
-                strncmp(i->ifa_name, "veth", 4) == 0 || strncmp(i->ifa_name, "virbr", 5) == 0)
-                continue;
-            char ip[INET_ADDRSTRLEN];
-            inet_ntop(AF_INET, &((struct sockaddr_in *)i->ifa_addr)->sin_addr, ip, sizeof ip);
-            if (strncmp(ip, "127.", 4) == 0)
-                continue;
-            int k = snprintf(out + used, cap - used, "%s%s", used ? "  " : "", ip);
-            if (k < 0 || (size_t)k >= cap - used)
-                break;
-            used += (size_t)k;
-            shown++;
-        }
-        freeifaddrs(ifs);
-    }
-    if (!out[0])
-        snprintf(out, cap, "127.0.0.1");
 }
 
 int net_start(Net *n, int fd, bool host)

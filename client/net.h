@@ -1,5 +1,5 @@
 /*
- * net.h - two-player co-op over TCP: lobby, level transfer, world snapshots.
+ * net.h - two-player co-op over TCP: level transfer, world snapshots.
  */
 #ifndef RIFT_NET_H
 #define RIFT_NET_H
@@ -66,10 +66,7 @@ typedef struct {
     char name[NAME_CAP];
 } NetView;
 
-int  net_listen(int port, char *err, size_t errcap);
-int  net_accept(int lfd, int timeout_ms);
 int  net_connect(const char *host, int port, int timeout_ms, char *err, size_t errcap);
-void net_local_addrs(char *out, size_t cap);
 
 int  net_start(Net *n, int fd, bool host);
 void net_close(Net *n);

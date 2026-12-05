@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """End-to-end co-op test: two real portal-c processes play all the chambers.
 
-A host and a guest are started on pseudo terminals and connected over TCP on
-this machine.  Their keyboards are replaced by scripts (PORTAL_C_AUTOPILOT,
+A portal-server is started on this machine, and a host and a guest on pseudo
+terminals: the host opens a room on the server, the guest joins it, and from
+then on everything the two tell each other passes through the server.
+Their keyboards are replaced by scripts (PORTAL_C_AUTOPILOT,
 see client/play.c): they wait for doors, for the partner's rifts or for the
 partner itself, like two people talking to each other would.  The first
 chamber is restarted once on the way, to check that both sides start again
@@ -13,12 +15,12 @@ narrower or wider says so in its log ("squeeze CHAMBER PERCENT"), and this
 program then really resizes that game's pseudo terminal (TIOCSWINSZ, which
 makes the kernel send it SIGWINCH) - the way a player drags the window edge.
 
-usage: coop_e2e.py [GAME_BINARY] [PORT]        (make e2e)
+usage: coop_e2e.py [GAME_BINARY] [SERVER_BINARY]        (make e2e)
 """
-import fcntl, os, pty, select, shutil, signal, struct, sys, tempfile, termios, time
+import fcntl, os, pty, select, shutil, signal, socket, struct, subprocess, sys, tempfile, termios, time
 
 game = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "./portal-c")
-port = sys.argv[2] if len(sys.argv) > 2 else "47611"
+server_bin = os.path.abspath(sys.argv[2] if len(sys.argv) > 2 else "./portal-server")
 
 # one script per chamber, in the language of tests/simtest.c plus the waits of client/play.c
 P1 = [
@@ -71,9 +73,25 @@ def hand_on_the_window(p):
     p["asked"] = len(asks)
 
 
-procs = [spawn("host", ["--host", port], P1)]
-time.sleep(0.7)
-procs.append(spawn("guest", ["--join", "127.0.0.1:" + port], P2))
+def start_server():
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    log = open(os.path.join(work, "server.log"), "w")
+    proc = subprocess.Popen([server_bin, "--port", str(port)], stdout=log, stderr=subprocess.STDOUT)
+    for _ in range(100):
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+            return proc, "127.0.0.1:%d" % port
+        except OSError:
+            time.sleep(0.05)
+    raise SystemExit("portal-server did not start listening")
+
+
+server, address = start_server()
+procs = [spawn("host", ["--server", address, "--host"], P1)]
+procs.append(spawn("guest", ["--server", address, "--join"], P2))  # waits until the host's room is there
 
 deadline = time.time() + 200
 while any(p["alive"] for p in procs) and time.time() < deadline:
@@ -106,6 +124,12 @@ for p in procs:
     if p["widths"] != [narrow, COLS]:
         failures.append("%s's window went through the widths %s, expected %s" % (p["name"], p["widths"], [narrow, COLS]))
     print("%-5s %s" % (p["name"], "; ".join(lines) if lines else "(no log)"))
+server.send_signal(signal.SIGTERM)
+server.wait()
+said = open(os.path.join(work, "server.log")).read()
+if "host and guest play" not in said:
+    failures.append("the server did not put the two in a room: " + (said.strip().splitlines() or ["(no output)"])[-1])
+print("server " + "; ".join(l.split("  ", 1)[-1] for l in said.strip().splitlines()[4:]))
 shutil.rmtree(work, ignore_errors=True)
 print("FAILED: " + "; ".join(failures) if failures else "co-op end to end: ALL PASSED")
 sys.exit(1 if failures else 0)

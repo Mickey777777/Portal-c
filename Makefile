@@ -87,9 +87,9 @@ input-e2e: $(CLIENT)
 term-e2e: $(CLIENT)
 	python3 tests/term_e2e.py ./$(CLIENT)
 
-# two real game processes play every co-op chamber over TCP (needs python3)
-e2e: $(CLIENT)
-	python3 tests/coop_e2e.py ./$(CLIENT)
+# two real game processes play every co-op chamber through a real server (needs python3)
+e2e: $(CLIENT) $(SERVER)
+	python3 tests/coop_e2e.py ./$(CLIENT) ./$(SERVER)
 
 run: $(CLIENT)
 	./$(CLIENT)
