@@ -14,12 +14,12 @@
  * leaves snapshots out (client/net.c), instead of a queue growing here.
  *
  * Nobody can hold the server up: a connection that does not take what waits
- * for it within STALL seconds is dropped, and a new one has to say hello in
- * time.
+ * for it within STALL seconds is dropped, a new one has to say hello in time,
+ * and one address gets only so many connections.
  *
  * System calls: socket, setsockopt, bind, listen, accept4, epoll_create1,
  *               epoll_ctl, epoll_wait, recv, send, close, sigaction,
- *               clock_gettime, getifaddrs
+ *               clock_gettime, getifaddrs, getrlimit
  */
 #include "proto.h"
 #include "version.h"
@@ -36,6 +36,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -54,6 +55,7 @@ typedef struct Conn {
     bool closing;    /* nothing more is read; closed as soon as `out` is sent */
     time_t born;     /* when it connected */
     time_t moved;    /* when `out` last got shorter, or stopped being empty */
+    uint32_t ip;
     uint16_t game, room;
     char name[NAME_CAP], title[TITLE_CAP], addr[INET_ADDRSTRLEN];
     struct Conn *peer;
@@ -66,7 +68,7 @@ typedef struct Conn {
 
 static Conn *g_conns;
 static int g_ep = -1, g_nconn, g_ndead, g_online, g_playing;
-static int g_max = 256, g_hello_timeout = 10, g_stall = 30;
+static int g_max = 256, g_per_addr = 64, g_hello_timeout = 10, g_stall = 30;
 static uint16_t g_last_room;
 static bool g_quiet;
 static volatile sig_atomic_t g_stop;
@@ -402,6 +404,17 @@ static void tune_socket(int fd)
     setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &tries, sizeof tries);
 }
 
+/* Tells a connection we cannot take why, and closes it. */
+static void refuse(int fd, const char *why)
+{
+    uint8_t m[MSG_HDR + 1 + 96] = { L_ERROR, 0, 0, 0, LE_FULL };
+    size_t n = strlen(why) < 96 ? strlen(why) : 96;
+    put16(m + 2, (uint16_t)(1 + n));
+    memcpy(m + MSG_HDR + 1, why, n);
+    send(fd, m, MSG_HDR + 1 + n, MSG_NOSIGNAL | MSG_DONTWAIT);
+    close(fd);
+}
+
 static void accept_all(int lfd)
 {
     for (;;) {
@@ -414,21 +427,25 @@ static void accept_all(int lfd)
             return;
         }
         tune_socket(fd);
-        Conn *c = g_nconn < g_max ? calloc(1, sizeof *c) : NULL;
+        int same = 0; /* one machine (or one careless script) must not fill the server */
+        for (Conn *o = g_conns; o; o = o->next)
+            same += o->fd >= 0 && o->ip == a.sin_addr.s_addr;
+        if (g_nconn >= g_max || same >= g_per_addr) {
+            refuse(fd, g_nconn >= g_max ? "The server is full. Try again in a while."
+                                        : "Too many connections from your address.");
+            continue;
+        }
+        Conn *c = calloc(1, sizeof *c);
         struct epoll_event e = { .events = EPOLLIN, .data.ptr = c };
         if (!c || epoll_ctl(g_ep, EPOLL_CTL_ADD, fd, &e) < 0) {
-            static const char full[] = "The server is full. Try again in a while.";
-            uint8_t m[MSG_HDR + 1 + sizeof full] = { L_ERROR, 0, 0, 0, LE_FULL };
-            put16(m + 2, (uint16_t)sizeof full);
-            memcpy(m + MSG_HDR + 1, full, sizeof full - 1);
-            send(fd, m, MSG_HDR + sizeof full, MSG_NOSIGNAL | MSG_DONTWAIT);
-            close(fd);
+            refuse(fd, "The server is out of memory.");
             free(c);
             continue;
         }
         c->fd = fd;
         c->events = EPOLLIN;
-        c->born = mono_s();
+        c->born = c->moved = mono_s();
+        c->ip = a.sin_addr.s_addr;
         inet_ntop(AF_INET, &a.sin_addr, c->addr, sizeof c->addr);
         c->next = g_conns;
         g_conns = c;
@@ -524,13 +541,14 @@ static void usage(const char *argv0)
            "usage: %s [options]\n"
            "  --port N           TCP port to listen on (default %d)\n"
            "  --max N            connections at the same time (default %d)\n"
+           "  --per-address N    ... of them from one address (default %d)\n"
            "  --hello-timeout S  seconds a new connection may stay silent (default %d)\n"
            "  --stall-timeout S  seconds a player may leave what was sent to them unread (default %d)\n"
            "  --quiet            do not print who comes and goes\n"
            "  --help             this text\n\n"
            "Players start the game with  portal-c --server THIS_MACHINE[:PORT]  or type the\n"
            "address in its co-op menu.  The port has to be reachable from where they are.\n",
-           APP_VERSION, argv0, NET_DEFAULT_PORT, g_max, g_hello_timeout, g_stall);
+           APP_VERSION, argv0, NET_DEFAULT_PORT, g_max, g_per_addr, g_hello_timeout, g_stall);
 }
 
 int main(int argc, char **argv)
@@ -543,6 +561,8 @@ int main(int argc, char **argv)
             port = v, i++;
         else if (!strcmp(a, "--max") && v > 0)
             g_max = v, i++;
+        else if (!strcmp(a, "--per-address") && v > 0)
+            g_per_addr = v, i++;
         else if (!strcmp(a, "--hello-timeout") && v > 0)
             g_hello_timeout = v, i++;
         else if (!strcmp(a, "--stall-timeout") && v > 0)
@@ -560,6 +580,12 @@ int main(int argc, char **argv)
             return 2;
         }
     }
+    /* never more connections than there are descriptors (or room numbers) for */
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && (rlim_t)g_max + 16 > rl.rlim_cur)
+        g_max = rl.rlim_cur > 17 ? (int)rl.rlim_cur - 16 : 1;
+    if (g_max > 60000)
+        g_max = 60000;
     setvbuf(stdout, NULL, _IOLBF, 0);
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
