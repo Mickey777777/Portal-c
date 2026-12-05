@@ -7,7 +7,8 @@ greeting and version refusal, the room list (also per game version), joining,
 that what one player sends reaches exactly the partner - both ways, in bulk,
 past a partner who stops reading for a while, and for many pairs at once -,
 that a player who leaves takes the partner's connection and the room along,
-that strangers (not our protocol, or silent) are dropped, and the --max limit.
+that nobody can hold the server up (strangers, the silent, players who never
+read what is sent to them), and the --max and --per-address limits.
 
 usage: server_test.py [SERVER_BINARY]        (make server-test)
 """
@@ -41,13 +42,39 @@ def start_server(*extra):
     port = free_port()
     proc = subprocess.Popen([server_bin, "--port", str(port), "--quiet"] + list(extra),
                             stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    return proc, port
+
+
+def connect(port):
+    """The server may still be starting: try for a few seconds.  (No connection is
+    made just to see whether it is up - that one would count against --max.)"""
     for _ in range(100):
         try:
-            socket.create_connection(("127.0.0.1", port), timeout=1).close()
-            return proc, port
-        except OSError:
+            return socket.create_connection(("127.0.0.1", port), timeout=5)
+        except ConnectionRefusedError:
             time.sleep(0.05)
     raise SystemExit("the server did not start listening")
+
+
+def cpu_ticks(pid):
+    """CPU time the process has used so far, in clock ticks (100 a second)."""
+    fields = open("/proc/%d/stat" % pid).read().rsplit(")", 1)[1].split()
+    return int(fields[11]) + int(fields[12])
+
+
+def dropped_while_sending(sock, data, seconds=10):
+    """Keeps sending without ever reading; True once the server has closed the connection."""
+    sock.setblocking(False)
+    end = time.time() + seconds
+    while time.time() < end:
+        try:
+            if select.select([], [sock], [], 0.2)[1]:
+                sock.send(data)
+        except BlockingIOError:
+            pass
+        except OSError:
+            return True
+    return False
 
 
 def pad(text, cap):
@@ -60,7 +87,7 @@ def unpad(raw):
 
 class Player:
     def __init__(self, port, name=None, game=5, lobby=LOBBY_VERSION):
-        self.s = socket.create_connection(("127.0.0.1", port), timeout=5)
+        self.s = connect(port)
         self.name = name
         if name is not None:
             self.send(L_HELLO, struct.pack(">BBH", lobby, 0, game) + pad(name, NAME_CAP))
@@ -159,7 +186,7 @@ def exchange(a, b, size, seed):
     return bytes(got[b.s]) == out_a and bytes(got[a.s]) == out_b
 
 
-proc, port = start_server("--hello-timeout", "1")
+proc, port = start_server("--hello-timeout", "1", "--stall-timeout", "2")
 try:
     # ---- greeting -------------------------------------------------------------
     a = Player(port, "ann")
@@ -261,6 +288,15 @@ try:
     for x, y, _, _ in pairs:
         x.close(), y.close()
 
+    owners = [Player(port, "wait%d" % i) for i in range(3)]
+    for i, o in enumerate(owners):
+        o.recv()
+        o.create("room %d" % i)
+    playing, rooms = watcher.rooms()
+    check("who waits longest is listed first", [r[1] for r in rooms] == ["wait0", "wait1", "wait2"], rooms)
+    for o in owners:
+        o.close()
+
     # ---- strangers ------------------------------------------------------------
     web = Player(port)
     web.s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
@@ -273,6 +309,21 @@ try:
     eager.create("first")
     eager.s.sendall(b"\x05\x00\x00\x00")
     check("a waiting owner who talks before a partner came is dropped", eager.closed())
+
+    # ---- holding the server up ------------------------------------------------
+    greedy = Player(port, "greedy")
+    greedy.recv()
+    asks = struct.pack(">BBH", L_LIST, 0, 0) * 16384
+    check("a player who never reads the answers is dropped", dropped_while_sending(greedy.s, asks))
+
+    talker, deaf, _, _ = pair(port, "talker", "deaf")
+    check("a game whose partner stops reading for good is ended", dropped_while_sending(talker.s, b"\0" * 65536))
+
+    time.sleep(0.5)
+    before = cpu_ticks(proc.pid)
+    time.sleep(1.0)
+    busy = cpu_ticks(proc.pid) - before
+    check("the server rests when nobody talks", busy < 10, "%d ticks of CPU in a second" % busy)
     playing, rooms = watcher.rooms()
     check("the server still answers after all that", playing == 0 and rooms == [], (playing, rooms))
 finally:
@@ -297,6 +348,18 @@ try:
     four = Player(port, "four")
     mtype, p = four.recv()
     check("a place that became free can be taken", mtype == L_WELCOME, mtype)
+finally:
+    proc.kill()
+    proc.wait()
+
+# ---- one address ------------------------------------------------------------------
+proc, port = start_server("--per-address", "2")
+try:
+    one, two = Player(port, "one"), Player(port, "two")
+    one.recv(), two.recv()
+    three = Player(port, "three")
+    mtype, p = three.recv()
+    check("one address gets only so many connections", mtype == L_ERROR and p[:1] == bytes([LE_FULL]), (mtype, p))
 finally:
     proc.kill()
     proc.wait()
