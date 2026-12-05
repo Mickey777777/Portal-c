@@ -264,7 +264,7 @@ static struct {
     char name[64];
     int slot; /* where its descriptor is in the list for poll() */
     uint64_t next_try;
-    char path[64];
+    char path[PATH_CAP];
     int seen[2], denied[2]; /* the last search: joystick / event devices there are, and how many may not be read */
 } g_dev = { .fd = -1 };
 static volatile bool g_dev_on;
@@ -805,8 +805,8 @@ static void show_key(int key, int act)
 /* Where a pad was looked for and what came of it; printed whenever it changed. */
 static void show_search(void)
 {
-    static char last[640];
-    char now[640], device[2][160];
+    static char last[2 * PATH_CAP + 512];
+    char now[sizeof last], device[2][PATH_CAP + 128];
     for (int evdev = 0; evdev < 2; evdev++) {
         if (g_dev.fd >= 0 && g_dev.evdev == evdev)
             snprintf(device[evdev], sizeof device[0], "%s: %s", g_dev.path, g_dev.name);
