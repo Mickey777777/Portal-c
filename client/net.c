@@ -329,8 +329,14 @@ static void *net_thread(void *arg)
 
 static void tune_socket(int fd)
 {
-    int one = 1;
+    int one = 1, idle = 30, every = 10, tries = 3;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    /* a server that vanished without a word is noticed within a minute, also
+     * while we only sit in a room and wait */
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one);
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle);
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &every, sizeof every);
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &tries, sizeof tries);
 }
 
 int net_connect(const char *host, int port, int timeout_ms, char *err, size_t errcap)
