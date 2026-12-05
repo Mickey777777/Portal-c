@@ -71,13 +71,26 @@ static volatile sig_atomic_t g_sync; /* synchronized output (mode 2026): 0 not k
  * mode is switched on only once the terminal said it knows it and the size of
  * a cell is known (answer to CSI 16 t, else the window's pixel size), and the
  * reports are read as pixels only once it said the mode is on.  The request
- * and that question go out together, so no report can come in between. */
-enum { PX_ASK, PX_NO, PX_KNOWN, PX_ASKED, PX_ON };
+ * and that question go out together, so no report can come in between.
+ *
+ * A terminal that was asked for pixels and then does not say "on" (or says
+ * nothing) may have switched all the same: it is told to go back to cells
+ * (PX_UNDO).  And whatever the reason, a report that is read as cells and lies
+ * beyond the window is no place in it: it is dropped and the terminal told
+ * again - pixels read as cells put the pointer at the far edge for good, and
+ * the middle of the window somewhere near its top left corner. */
+enum { PX_ASK, PX_NO, PX_KNOWN, PX_ASKED, PX_ON, PX_UNDO };
 static const char SEQ_PX_ASK[] = "\x1b[?1016$p\x1b[16t";  /* known?  and how big is a cell? */
 static const char SEQ_PX_ON[] = "\x1b[?1016h\x1b[?1016$p"; /* on - and is it on now?          */
+static const char SEQ_PX_OFF[] = "\x1b[?1016l\x1b[?1006h"; /* cells again, in the same notation as before */
+#define PX_WAIT_MS 1000 /* how long the answer to "is it on now?" may take */
 static volatile sig_atomic_t g_px = PX_ASK;
+static volatile sig_atomic_t g_px_said[2] = { -1, -1 }; /* the answers to the two questions (-1: none) */
+static volatile sig_atomic_t g_px_stray;                /* a report beyond the window came while cells are read */
+static uint64_t g_px_at;                                /* when the last request went out (main thread) */
 static volatile sig_atomic_t g_cell_w, g_cell_h; /* pixels per cell, from CSI 16 t (0 = no answer)  */
 static volatile sig_atomic_t g_ws_cw, g_ws_ch;   /* ... from the window size in pixels (TIOCGWINSZ) */
+static volatile sig_atomic_t g_far_x, g_far_y;   /* the largest coordinates a report carried, as they came */
 static pthread_mutex_t g_out_mu = PTHREAD_MUTEX_INITIALIZER; /* held while a frame is written: nothing may land inside it */
 
 /* Key presses AND releases, which a terminal does not tell by itself.  Two
@@ -96,10 +109,16 @@ void term_mode_report(int mode, int value) /* answer to "is mode N known?" (inpu
 {
     if (mode == 2026)
         g_sync = value == 1 || value == 2 || value == 3 ? 1 : -1;
-    if (mode == 1016 && g_px == PX_ASK) /* 1 / 2 set / reset, 3 / 4 permanently so, 0 unknown */
-        g_px = value >= 1 && value <= 4 ? PX_KNOWN : PX_NO;
-    else if (mode == 1016 && g_px == PX_ASKED)
-        g_px = value == 1 || value == 3 ? PX_ON : PX_NO;
+    if (mode == 1016 && g_px == PX_ASK) { /* 1 / 2 set / reset, 3 / 4 permanently so, 0 unknown */
+        g_px_said[0] = value;
+        /* "Permanently reset" is no invitation to switch it on.  iTerm2 says so
+         * for this mode whatever its state (its table lists it as 10016) and
+         * switches all the same: it could never tell us that it did. */
+        g_px = value >= 1 && value <= 3 ? PX_KNOWN : PX_NO;
+    } else if (mode == 1016 && g_px == PX_ASKED) {
+        g_px_said[1] = value;
+        g_px = value == 1 || value == 3 ? PX_ON : PX_UNDO;
+    }
 }
 
 void term_cell_report(int h, int w) /* answer to CSI 16 t (input thread) */
@@ -110,39 +129,75 @@ void term_cell_report(int h, int w) /* answer to CSI 16 t (input thread) */
     }
 }
 
-void term_mouse_pos(int x, int y, float *fx, float *fy)
+bool term_mouse_pos(int x, int y, float *fx, float *fy)
 {
+    if (x > g_far_x)
+        g_far_x = x;
+    if (y > g_far_y)
+        g_far_y = y;
     int cw = g_cell_w ? g_cell_w : g_ws_cw, ch = g_cell_h ? g_cell_h : g_ws_ch;
     if (g_px == PX_ON && cw > 0 && ch > 0) {
         *fx = ((float)x - 0.5f) / (float)cw;
         *fy = ((float)y - 0.5f) / (float)ch;
+    } else if (x > scr_w + 1 || y > scr_h + 1) { /* cells are 1 .. width: this is something else */
+        g_px_stray = 1;
+        return false;
     } else { /* the middle of the cell */
         *fx = (float)x - 0.5f;
         *fy = (float)y - 0.5f;
     }
     *fx = *fx < 0.0f ? 0.0f : *fx;
     *fy = *fy < 0.0f ? 0.0f : *fy;
+    return true;
 }
 
-/* The terminal knows mode 1016 and the size of a cell is known: ask for it (main thread). */
-static void pixels_on(void)
+/* Once per frame (main thread): the next step towards mouse reports in pixels -
+ * or back to cells, when the terminal does not go along (see above). */
+static void pixels_poll(void)
 {
-    if (g_px != PX_KNOWN || !g_mouse || !(g_cell_w || g_ws_cw))
+    if (!g_mouse)
         return;
-    g_px = PX_ASKED;
+    const char *seq = NULL;
+    uint64_t now = mono_ms();
+    if (g_px == PX_KNOWN && (g_cell_w || g_ws_cw)) { /* it knows the mode, and the size of a cell is known */
+        g_px = PX_ASKED;
+        g_px_at = now;
+        seq = SEQ_PX_ON;
+    } else if (g_px == PX_UNDO || (g_px == PX_ASKED && now - g_px_at > PX_WAIT_MS)) {
+        g_px = PX_NO;
+        g_px_at = now;
+        seq = SEQ_PX_OFF;
+    } else if (g_px_stray && g_px != PX_ON && g_px != PX_ASKED && now - g_px_at > PX_WAIT_MS) {
+        g_px_at = now; /* (not more often than that: the reports on their way are still pixels) */
+        seq = SEQ_PX_OFF;
+    }
+    if (g_px != PX_ASKED)
+        g_px_stray = 0;
+    if (!seq)
+        return;
     pthread_mutex_lock(&g_out_mu);
-    write_all(STDOUT_FILENO, SEQ_PX_ON, sizeof SEQ_PX_ON - 1);
+    write_all(STDOUT_FILENO, seq, strlen(seq));
     pthread_mutex_unlock(&g_out_mu);
 }
 
 /* what the terminal turned out to support: for the performance log */
 const char *term_caps(void)
 {
-    static char buf[48];
-    /* "ascii": blanks are repeated, block glyphs are written out one by one */
+    static char buf[96];
+    /* "ascii": blanks are repeated, block glyphs are written out one by one.
+     * mouse: how reports are read; 1016=A/B: what the terminal answered to "do
+     * you know mode 1016" and, after it was switched on, to "is it on" (- = no
+     * answer, or not asked); far: the largest column x row a report carried,
+     * as it came - more than the window has while mouse=cells is a terminal
+     * that sends pixels all the same. */
     const char *rep = g_rep > 0 ? (g_rep_glyph > 0 ? "yes" : "ascii") : g_rep < 0 ? "no" : "unknown";
-    snprintf(buf, sizeof buf, "repeat=%s sync=%s mouse=%s", rep, g_sync > 0 ? "yes" : g_sync < 0 ? "no" : "unknown",
-             g_px == PX_ON ? "pixels" : "cells");
+    char said[2][8] = { "-", "-" };
+    for (int i = 0; i < 2; i++)
+        if (g_px_said[i] >= 0)
+            snprintf(said[i], sizeof said[i], "%d", (int)g_px_said[i]);
+    snprintf(buf, sizeof buf, "repeat=%s sync=%s mouse=%s 1016=%s/%s far=%dx%d", rep,
+             g_sync > 0 ? "yes" : g_sync < 0 ? "no" : "unknown", g_px == PX_ON ? "pixels" : "cells", said[0], said[1],
+             (int)g_far_x, (int)g_far_y);
     return buf;
 }
 
@@ -168,6 +223,7 @@ static void raw_on(void)
     if (g_mouse) {
         write_all(STDOUT_FILENO, SEQ_MOUSE_ON, sizeof SEQ_MOUSE_ON - 1);
         g_px = PX_ASK; /* (again after Ctrl-Z: the terminal was left with the mode off) */
+        g_px_said[0] = g_px_said[1] = -1;
         write_all(STDOUT_FILENO, SEQ_PX_ASK, sizeof SEQ_PX_ASK - 1);
     }
     if (g_rep == 0 && !getenv("PORTAL_C_NOREP"))
@@ -790,7 +846,7 @@ static void out_run(uint32_t ch, int n)
 
 void scr_flush(void)
 {
-    pixels_on();
+    pixels_poll();
     g_outlen = 0;
     /* synchronized output (DEC mode 2026): the terminal shows the frame only
      * when it is complete - no tearing.  Terminals without it ignore this. */

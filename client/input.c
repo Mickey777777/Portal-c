@@ -384,7 +384,8 @@ static void parse_csi_mouse(const unsigned char *b, size_t end, unsigned char fi
     Event e;
     memset(&e, 0, sizeof e);
     e.type = EV_MOUSE;
-    term_mouse_pos(p[1], p[2], &e.fx, &e.fy);
+    if (!term_mouse_pos(p[1], p[2], &e.fx, &e.fy))
+        return;
     e.mx = (int)e.fx;
     e.my = (int)e.fy;
     e.motion = (p[0] & 32) != 0;

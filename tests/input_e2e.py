@@ -29,8 +29,12 @@ class Terminal:
         self.home = Path(directory)
         self.knows_win32 = win32        # Windows Terminal: mode 9001 turns keys into press/release reports
         self.win32 = False              # ... and that mode is on
-        self.knows_pixels = pixels      # mode 1016 (mouse reports in pixels): None = no answer, False = "unknown mode"
+        # mode 1016 (mouse reports in pixels): None = no answer, False = "unknown mode", True = knows it;
+        # "liar" switches it on but goes on saying it is off, "mute" switches it on and says nothing more,
+        # "iterm2" calls it permanently off whatever its state (iTerm2 looks the mode up as 10016) and switches too
+        self.knows_pixels = pixels
         self.pixels = False             # ... and that mode is on
+        self.told_off = False           # the game asked for cells again (mode 1016 off)
         self.cell = cell                # the answer to "how big is a cell" (CSI 16 t), None = no answer
         self.answers_attributes = True  # a terminal answers "what are you?" (ESC [ c)
         self.holding = False            # see split(): answers wait behind unfinished input
@@ -78,6 +82,7 @@ class Terminal:
             if on != off:
                 self.pixels = on > off and bool(self.knows_pixels)
                 self.pixels_asked = self.pixels_asked or on > off
+                self.told_off = self.told_off or off > on
                 self.output = self.output.replace(b"\x1b[?1016h", b"").replace(b"\x1b[?1016l", b"")
             # Match across read boundaries; answer only complete queries.
             for query, reply in ((b"\x1b[5n", b"\x1b[0n"),
@@ -86,8 +91,7 @@ class Terminal:
                                  (b"\x1b[?2026$p", b"\x1b[?2026;2$y"),
                                  (b"\x1b[?9001$p", b"\x1b[?9001;%d$y" %
                                   ((1 if self.win32 else 2) if self.knows_win32 else 0)),
-                                 (b"\x1b[?1016$p", b"" if self.knows_pixels is None else b"\x1b[?1016;%d$y" %
-                                  ((1 if self.pixels else 2) if self.knows_pixels else 0)),
+                                 (b"\x1b[?1016$p", self.pixel_answer()),
                                  (b"\x1b[16t", b"\x1b[6;%d;%dt" % (self.cell[1], self.cell[0]) if self.cell else b"")):
                 while query in self.output:
                     self.output = self.output.replace(query, b"", 1)
@@ -109,6 +113,16 @@ class Terminal:
                     self.yaws.append(float(fields[2]))
         if self.proc.poll() is not None:
             raise AssertionError("game exited unexpectedly (%s)" % self.proc.returncode)
+
+    def pixel_answer(self):
+        knows = self.knows_pixels
+        if knows is None or (knows == "mute" and self.pixels_asked):
+            return b""
+        if not knows:
+            return b"\x1b[?1016;0$y"
+        if knows == "iterm2":
+            return b"\x1b[?1016;4$y"
+        return b"\x1b[?1016;%d$y" % (1 if self.pixels and knows is True else 2)
 
     def until(self, condition, message, timeout=2.0):
         deadline = time.monotonic() + timeout
@@ -519,6 +533,55 @@ def test_cell_mouse(t):
     print("cell mouse: a terminal without mode 1016 keeps reporting cells")
 
 
+def cells_turn_the_view(t):
+    t.send(b"\x1b[<35;30;12M")
+    t.ticks(20)
+    yaw = t.yaws[-1]
+    glide(t, 30, 40, 12, 1)
+    got, want = turned(t, yaw), 10 * 4.5 / 80
+    assert abs(got - want) < 0.01, "10 cells turned the view %.3f rad, should be %.3f" % (got, want)
+
+
+def test_unconfirmed_pixels(t):
+    # The terminal switches to pixels when asked, but does not say that the mode
+    # is on (it says "off", or nothing at all).  The game then reads cells - so
+    # it has to take the request back, or every report would be far beyond the
+    # window: the pointer at the edge for good, the middle near the top left.
+    t.until(lambda: t.pixels_asked, "mode 1016 was not asked for")
+    t.until(lambda: not t.pixels, "mode 1016 was left on although the terminal never said it is on", timeout=3.0)
+    t.delay(0.2)
+    cells_turn_the_view(t)
+    print("pixel mouse: a mode the terminal does not confirm (%s) is switched off again" % t.knows_pixels)
+
+
+def test_permanently_off(t):
+    # iTerm2: "mode 1016 is permanently off" - and yet it would switch to pixels
+    # if asked, without ever admitting it.  Taken at its word: not asked.
+    t.delay(0.8)
+    assert not t.pixels_asked, "mode 1016 was switched on in a terminal that calls it permanently off"
+    cells_turn_the_view(t)
+    print("pixel mouse: a terminal that calls mode 1016 permanently off (iTerm2) is not asked for it")
+
+
+def test_stray_pixels(t):
+    # Reports in pixels although nobody asked this terminal for them (the mode
+    # was left on by another program): no place in the window, so they are not
+    # looked at, and the terminal is told to send cells.
+    t.delay(0.5)
+    t.send(b"\x1b[<35;30;12M")
+    t.ticks(20)
+    yaw = t.yaws[-1]
+    t.told_off = False
+    for x in (600, 610, 620):
+        t.send(b"\x1b[<35;%d;300M" % x)
+        t.delay(0.05)
+    got = turned(t, yaw)
+    assert abs(got) < 1e-3, "reports beyond the window turned the view %.3f rad" % got
+    t.until(lambda: t.told_off, "the terminal was not told to report cells again", timeout=3.0)
+    cells_turn_the_view(t)
+    print("pixel mouse: reports beyond the window are dropped and cells asked for again")
+
+
 def test_no_cell_size(t):
     # The terminal knows the mode but not how big its cells are: pixels could
     # not be turned into cells, so the mode stays off.
@@ -539,7 +602,9 @@ def main():
                 if terminal is not None:
                     terminal.close()
     for test, pixels, cell in ((test_pixel_mouse, True, (8, 16)), (test_cell_mouse, False, (8, 16)),
-                               (test_no_cell_size, True, None)):
+                               (test_no_cell_size, True, None), (test_unconfirmed_pixels, "liar", (8, 16)),
+                               (test_unconfirmed_pixels, "mute", (8, 16)), (test_permanently_off, "iterm2", (8, 16)),
+                               (test_stray_pixels, False, (8, 16))):
         terminal = None
         with tempfile.TemporaryDirectory(prefix="input-e2e-", dir=ROOT) as directory:
             try:
