@@ -14,8 +14,8 @@
 #include <sys/types.h>
 #include <time.h>
 
-#define APP_NAME    "Portal-c"
-#define APP_VERSION "1.0"
+#include "version.h"
+
 #define PATH_CAP    512
 #define TICK_HZ     60
 

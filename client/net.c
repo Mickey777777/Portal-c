@@ -2,7 +2,7 @@
  * net.c - TCP protocol of the two-player co-op game.
  *
  * Each player simulates their own body; what the other one has to know goes
- * over one TCP connection.  Every message is
+ * over one TCP connection.  Every message is framed as common/proto.h says:
  *   [type:1][0:1][len:2 big-endian][payload].
  *
  *   HELLO   version:2 name:24                 both sides, first message
@@ -57,30 +57,6 @@ enum { M_HELLO = 1, M_LEVEL, M_READY, M_GO, M_SNAP, M_COIN, M_PING, M_RESTART, M
 #define SNAP_MAX    (SNAP_HEAD + MAX_CUBES * SNAP_CUBE)
 #define QUEUE_LIMIT 32768 /* unsent bytes above which snapshots are skipped */
 
-static void put16(uint8_t *p, uint16_t v)
-{
-    p[0] = (uint8_t)(v >> 8);
-    p[1] = (uint8_t)v;
-}
-
-static void put32(uint8_t *p, uint32_t v)
-{
-    p[0] = (uint8_t)(v >> 24);
-    p[1] = (uint8_t)(v >> 16);
-    p[2] = (uint8_t)(v >> 8);
-    p[3] = (uint8_t)v;
-}
-
-static uint16_t get16(const uint8_t *p)
-{
-    return (uint16_t)((p[0] << 8) | p[1]);
-}
-
-static uint32_t get32(const uint8_t *p)
-{
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
-}
-
 /* lengths in cells with 10 fractional bits */
 static void putf(uint8_t *p, float v)
 {
@@ -130,11 +106,11 @@ static void send_msg(Net *n, int type, const uint8_t *payload, size_t len)
 {
     if (n->fd < 0 || len > 0xFFFF)
         return;
-    uint8_t hdr[4] = { (uint8_t)type, 0, 0, 0 };
+    uint8_t hdr[MSG_HDR] = { (uint8_t)type, 0, 0, 0 };
     put16(hdr + 2, (uint16_t)len);
     pthread_mutex_lock(&n->send_mu);
     /* a message cut short would leave the stream unreadable: give the connection up */
-    if (send_all(n->fd, hdr, 4) < 0 || (len && send_all(n->fd, payload, len) < 0))
+    if (send_all(n->fd, hdr, MSG_HDR) < 0 || (len && send_all(n->fd, payload, len) < 0))
         shutdown(n->fd, SHUT_RDWR);
     pthread_mutex_unlock(&n->send_mu);
 }
@@ -231,8 +207,8 @@ static void handle(Net *n, int type, const uint8_t *p, size_t len)
     case M_HELLO:
         if (len >= 26) {
             n->peer_version = get16(p);
-            memcpy(n->peer_name, p + 2, 24);
-            n->peer_name[23] = '\0';
+            memcpy(n->peer_name, p + 2, NAME_CAP);
+            n->peer_name[NAME_CAP - 1] = '\0';
             n->got_hello = true;
         }
         break;
@@ -325,10 +301,10 @@ static void handle(Net *n, int type, const uint8_t *p, size_t len)
 static void *net_thread(void *arg)
 {
     Net *n = arg;
-    uint8_t hdr[4];
+    uint8_t hdr[MSG_HDR];
     uint8_t *buf = malloc(65536);
     while (buf) {
-        if (recv_all(n->fd, hdr, 4) <= 0)
+        if (recv_all(n->fd, hdr, MSG_HDR) <= 0)
             break;
         size_t len = get16(hdr + 2);
         if (len && recv_all(n->fd, buf, len) <= 0)
@@ -548,7 +524,7 @@ void net_send_hello(Net *n)
     uint8_t b[26];
     memset(b, 0, sizeof b);
     put16(b, NET_VERSION);
-    snprintf((char *)b + 2, 24, "%s", player_name());
+    snprintf((char *)b + 2, NAME_CAP, "%s", player_name());
     send_msg(n, M_HELLO, b, sizeof b);
 }
 

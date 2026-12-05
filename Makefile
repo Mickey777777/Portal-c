@@ -2,7 +2,7 @@
 
 CC      ?= gcc
 CFLAGS  ?= -O2 -g
-CFLAGS  += -std=c11 -Wall -Wextra -Wno-format-truncation -D_GNU_SOURCE -pthread
+CFLAGS  += -std=c11 -Wall -Wextra -Wno-format-truncation -D_GNU_SOURCE -pthread -Icommon
 LDLIBS  += -pthread -lm
 
 CLIENT  := portal-c
@@ -75,7 +75,7 @@ run: $(CLIENT)
 
 # count non-blank, non-comment lines of C code
 lines:
-	@cat client/*.[ch] | sed -e 's://.*$$::' | \
+	@cat client/*.[ch] common/*.h | sed -e 's://.*$$::' | \
 	  awk 'BEGIN{c=0} { if (c) { if ($$0 ~ /\*\//) { c=0 } ; next } \
 	       if ($$0 ~ /^[ \t]*\/\*/) { if ($$0 !~ /\*\//) c=1; next } \
 	       if ($$0 ~ /^[ \t]*\*/) next; if ($$0 ~ /^[ \t]*$$/) next; n++ } END { print n " lines of code (no comments/blank)" }'
