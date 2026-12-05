@@ -85,6 +85,7 @@ static const char SEQ_PX_ON[] = "\x1b[?1016h\x1b[?1016$p"; /* on - and is it on 
 static const char SEQ_PX_OFF[] = "\x1b[?1016l\x1b[?1006h"; /* cells again, in the same notation as before */
 #define PX_WAIT_MS 1000 /* how long the answer to "is it on now?" may take */
 static volatile sig_atomic_t g_px = PX_ASK;
+static volatile sig_atomic_t g_px_said[2] = { -1, -1 }; /* the answers to the two questions (-1: none) */
 static volatile sig_atomic_t g_px_stray;                /* a report beyond the window came while cells are read */
 static uint64_t g_px_at;                                /* when the last request went out (main thread) */
 static volatile sig_atomic_t g_cell_w, g_cell_h; /* pixels per cell, from CSI 16 t (0 = no answer)  */
@@ -109,11 +110,13 @@ void term_mode_report(int mode, int value) /* answer to "is mode N known?" (inpu
     if (mode == 2026)
         g_sync = value == 1 || value == 2 || value == 3 ? 1 : -1;
     if (mode == 1016 && g_px == PX_ASK) { /* 1 / 2 set / reset, 3 / 4 permanently so, 0 unknown */
+        g_px_said[0] = value;
         /* "Permanently reset" is no invitation to switch it on.  iTerm2 says so
          * for this mode whatever its state (its table lists it as 10016) and
          * switches all the same: it could never tell us that it did. */
         g_px = value >= 1 && value <= 3 ? PX_KNOWN : PX_NO;
     } else if (mode == 1016 && g_px == PX_ASKED) {
+        g_px_said[1] = value;
         g_px = value == 1 || value == 3 ? PX_ON : PX_UNDO;
     }
 }
@@ -180,14 +183,21 @@ static void pixels_poll(void)
 /* what the terminal turned out to support: for the performance log */
 const char *term_caps(void)
 {
-    static char buf[80];
+    static char buf[96];
     /* "ascii": blanks are repeated, block glyphs are written out one by one.
-     * far: the largest column x row a mouse report carried, as it came.  More
-     * than the window has while mouse=cells would be a terminal that reports
-     * pixels without having been asked to - and a view pinned to the edge. */
+     * mouse: how reports are read; 1016=A/B: what the terminal answered to "do
+     * you know mode 1016" and, after it was switched on, to "is it on" (- = no
+     * answer, or not asked); far: the largest column x row a report carried,
+     * as it came - more than the window has while mouse=cells is a terminal
+     * that sends pixels all the same. */
     const char *rep = g_rep > 0 ? (g_rep_glyph > 0 ? "yes" : "ascii") : g_rep < 0 ? "no" : "unknown";
-    snprintf(buf, sizeof buf, "repeat=%s sync=%s mouse=%s far=%dx%d", rep, g_sync > 0 ? "yes" : g_sync < 0 ? "no" : "unknown",
-             g_px == PX_ON ? "pixels" : "cells", (int)g_far_x, (int)g_far_y);
+    char said[2][8] = { "-", "-" };
+    for (int i = 0; i < 2; i++)
+        if (g_px_said[i] >= 0)
+            snprintf(said[i], sizeof said[i], "%d", (int)g_px_said[i]);
+    snprintf(buf, sizeof buf, "repeat=%s sync=%s mouse=%s 1016=%s/%s far=%dx%d", rep,
+             g_sync > 0 ? "yes" : g_sync < 0 ? "no" : "unknown", g_px == PX_ON ? "pixels" : "cells", said[0], said[1],
+             (int)g_far_x, (int)g_far_y);
     return buf;
 }
 
@@ -213,6 +223,7 @@ static void raw_on(void)
     if (g_mouse) {
         write_all(STDOUT_FILENO, SEQ_MOUSE_ON, sizeof SEQ_MOUSE_ON - 1);
         g_px = PX_ASK; /* (again after Ctrl-Z: the terminal was left with the mode off) */
+        g_px_said[0] = g_px_said[1] = -1;
         write_all(STDOUT_FILENO, SEQ_PX_ASK, sizeof SEQ_PX_ASK - 1);
     }
     if (g_rep == 0 && !getenv("PORTAL_C_NOREP"))
