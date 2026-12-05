@@ -1,15 +1,21 @@
 /*
  * pad.c - the gamepad.
  *
- * A pad is read from the kernel's joystick device, /dev/input/jsN.  What it
- * reports is put in the kernel's own names first (BTN_SOUTH, ABS_RX ...), so
- * that one table says what every pad does in the game, whatever the order in
- * which a pad happens to number its buttons.
+ * A pad is a device of this machine:
+ *   - the kernel's joystick device, /dev/input/jsN - a pad plugged into this
+ *     machine or handed to a virtual machine;
+ *   - or an event device, /dev/input/eventN.  That is all there is under WSL,
+ *     whose kernel is built without joystick devices: a pad handed over with
+ *     usbipd shows up there (an Xbox pad through xboxdrv).
+ * What they report is put in the kernel's own names first (BTN_SOUTH, ABS_RX
+ * ...), so that one table says what every pad does in the game, whatever the
+ * order in which a pad happens to number its buttons.
  *
  * Everything here runs on the input thread, except pad_name().
  *
  * System calls: open, read, close, stat, ioctl(JSIOCGNAME, JSIOCGAXES,
- *               JSIOCGBUTTONS, JSIOCGAXMAP, JSIOCGBTNMAP)
+ *               JSIOCGBUTTONS, JSIOCGAXMAP, JSIOCGBTNMAP, EVIOCGNAME,
+ *               EVIOCGBIT, EVIOCGABS)
  */
 #include "pad.h"
 #include "input.h" /* before the kernel's headers: both have an EV_KEY, with the same value */
@@ -153,22 +159,48 @@ void pad_js_event(Pad *p, const PadJsMap *m, int type, int number, int value, Pa
         pad_axis(p, m->axis[number], value, emit);
 }
 
+/* ---- event device: struct input_event ------------------------------------ */
+
+static int ev_scaled(const PadRange *r, int code, int value)
+{
+    int64_t v = value;
+    if (r->max > r->min)
+        v = (v - r->min) * 65534 / ((int64_t)r->max - r->min) - 32767;
+    else if (code == ABS_HAT0X || code == ABS_HAT0Y)
+        v *= 32767; /* not told: a direction pad says -1, 0, 1; the rest is taken as it is */
+    return v < -32767 ? -32767 : v > 32767 ? 32767 : (int)v;
+}
+
+void pad_ev_event(Pad *p, const PadRange *range, int type, int code, int value, PadEmit emit)
+{
+    if (type == EV_KEY && value != 2) /* 2: the key repeats */
+        pad_button(p, code, value != 0, emit);
+    else if (type == EV_ABS && code >= 0 && code < PAD_EV_AXES)
+        pad_axis(p, code, ev_scaled(&range[code], code, value), emit);
+}
+
 /* ---- the devices --------------------------------------------------------- */
 
 static PadEmit g_emit;
-static int js_fd = -1;
-static uint64_t js_next_try;
-static Pad js_pad;
-static PadJsMap js_map;
-static char js_name[64];
-static volatile bool js_on;
+
+/* the pad that is a device of this machine */
+static struct {
+    int fd;      /* -1: none */
+    bool evdev;  /* an event device, not a joystick device */
+    Pad pad;
+    PadJsMap map;                /* joystick device */
+    PadRange range[PAD_EV_AXES]; /* event device */
+    char name[64];
+    uint64_t next_try;
+} g_dev = { .fd = -1 };
+static volatile bool g_dev_on;
 
 const char *pad_name(void)
 {
-    return js_on ? js_name : NULL;
+    return g_dev_on ? g_dev.name : NULL;
 }
 
-/* Ask the device which axis and button each of its numbers is. */
+/* Ask a joystick device which axis and button each of its numbers is. */
 static void js_ask_map(int fd, PadJsMap *m)
 {
     uint8_t axes = 0, buttons = 0, axmap[ABS_CNT];
@@ -184,48 +216,112 @@ static void js_ask_map(int fd, PadJsMap *m)
         m->button[k] = btnmap[k];
 }
 
-static void js_try_open(void)
+#define BITS(count)   (((count) + 8 * sizeof(unsigned long) - 1) / (8 * sizeof(unsigned long)))
+#define BIT(set, bit) (((set)[(bit) / (8 * sizeof(unsigned long))] >> ((bit) % (8 * sizeof(unsigned long)))) & 1)
+
+/* Ask an event device what it has.  Keyboards, mice and touch pads are event
+ * devices too: a pad is one with two axes of a stick and a pad's buttons. */
+static bool ev_ask(int fd, Pad *p, PadRange *range)
 {
-    uint64_t t = mono_ms();
-    if (js_fd >= 0 || t < js_next_try)
-        return;
-    js_next_try = t + 2000; /* hot-plug: retry every 2 s */
-    const char *dev = getenv("PORTAL_C_JOYSTICK");
-    if (!dev)
-        dev = "/dev/input/js0";
-    struct stat st;
-    if (stat(dev, &st) < 0 || !S_ISCHR(st.st_mode))
-        return;
-    int fd = open(dev, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0)
-        return;
-    char name[64] = "gamepad";
-    if (ioctl(fd, JSIOCGNAME(sizeof name), name) < 0)
-        snprintf(name, sizeof name, "gamepad");
-    name[sizeof name - 1] = '\0';
-    memcpy(js_name, name, sizeof js_name);
-    memset(&js_pad, 0, sizeof js_pad);
-    js_ask_map(fd, &js_map);
-    pad_js_axes(&js_pad, &js_map);
-    js_fd = fd;
-    js_on = true;
+    unsigned long key[BITS(KEY_CNT)], abs[BITS(ABS_CNT)];
+    memset(key, 0, sizeof key);
+    memset(abs, 0, sizeof abs);
+    memset(range, 0, PAD_EV_AXES * sizeof *range);
+    if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof key), key) < 0 || ioctl(fd, EVIOCGBIT(EV_ABS, sizeof abs), abs) < 0)
+        return false;
+    for (int code = 0; code < PAD_EV_AXES && code < ABS_CNT; code++) {
+        struct input_absinfo info;
+        if (BIT(abs, code) && ioctl(fd, EVIOCGABS(code), &info) == 0)
+            range[code] = (PadRange){ info.minimum, info.maximum };
+    }
+    p->right_on_z = BIT(abs, ABS_Z) && !BIT(abs, ABS_RX);
+    return BIT(abs, ABS_X) && BIT(abs, ABS_Y) && (BIT(key, BTN_GAMEPAD) || BIT(key, BTN_JOYSTICK));
 }
 
-static void js_read(void)
+/* chosen: named by the player, who may also name a pipe that carries the
+ * reports of a pad.  Then the device is not asked whether it is one. */
+static bool dev_open(const char *path, bool evdev, bool chosen)
 {
-    struct js_event e;
+    struct stat st;
+    if (stat(path, &st) < 0 || !(S_ISCHR(st.st_mode) || (chosen && S_ISFIFO(st.st_mode))))
+        return false;
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0)
+        return false;
+    char name[sizeof g_dev.name] = "";
+    memset(&g_dev.pad, 0, sizeof g_dev.pad);
+    if (evdev) {
+        if (!ev_ask(fd, &g_dev.pad, g_dev.range) && !chosen) {
+            close(fd);
+            return false;
+        }
+        if (ioctl(fd, EVIOCGNAME(sizeof name), name) < 0)
+            name[0] = '\0';
+    } else {
+        js_ask_map(fd, &g_dev.map);
+        pad_js_axes(&g_dev.pad, &g_dev.map);
+        if (ioctl(fd, JSIOCGNAME(sizeof name), name) < 0)
+            name[0] = '\0';
+    }
+    name[sizeof name - 1] = '\0';
+    snprintf(g_dev.name, sizeof g_dev.name, "%s", name[0] ? name : "gamepad");
+    g_dev.evdev = evdev;
+    g_dev.fd = fd;
+    g_dev_on = true;
+    return true;
+}
+
+/* Hot-plug: every 2 s while there is none. */
+static void dev_find(void)
+{
+    uint64_t t = mono_ms();
+    if (g_dev.fd >= 0 || t < g_dev.next_try)
+        return;
+    g_dev.next_try = t + 2000;
+    const char *chosen = getenv("PORTAL_C_JOYSTICK");
+    if (chosen) {
+        const char *base = strrchr(chosen, '/');
+        base = base ? base + 1 : chosen;
+        dev_open(chosen, !strncmp(base, "event", 5), true);
+        return;
+    }
+    char path[32];
+    for (int k = 0; k < 16; k++) {
+        snprintf(path, sizeof path, "/dev/input/js%d", k);
+        if (dev_open(path, false, false))
+            return;
+    }
+    for (int k = 0; k < 32; k++) {
+        snprintf(path, sizeof path, "/dev/input/event%d", k);
+        if (dev_open(path, true, false))
+            return;
+    }
+}
+
+static void dev_read(void)
+{
+    union {
+        struct js_event js[32];
+        struct input_event ev[16];
+    } b;
+    size_t size = g_dev.evdev ? sizeof b.ev[0] : sizeof b.js[0];
     for (;;) {
-        ssize_t k = read(js_fd, &e, sizeof e);
-        if (k != (ssize_t)sizeof e) {
-            if (k < 0 && (errno == EAGAIN || errno == EINTR))
-                return;
-            close(js_fd); /* unplugged */
-            js_fd = -1;
-            js_on = false;
-            pad_release(&js_pad, g_emit);
+        ssize_t k = read(g_dev.fd, &b, g_dev.evdev ? sizeof b.ev : sizeof b.js);
+        if (k < 0 && (errno == EAGAIN || errno == EINTR))
+            return;
+        if (k < (ssize_t)size) { /* unplugged */
+            close(g_dev.fd);
+            g_dev.fd = -1;
+            g_dev_on = false;
+            pad_release(&g_dev.pad, g_emit);
             return;
         }
-        pad_js_event(&js_pad, &js_map, e.type, e.number, e.value, g_emit);
+        for (size_t i = 0; i < (size_t)k / size; i++) {
+            if (g_dev.evdev)
+                pad_ev_event(&g_dev.pad, g_dev.range, b.ev[i].type, b.ev[i].code, b.ev[i].value, g_emit);
+            else
+                pad_js_event(&g_dev.pad, &g_dev.map, b.js[i].type, b.js[i].number, b.js[i].value, g_emit);
+        }
     }
 }
 
@@ -236,23 +332,23 @@ void pad_start(PadEmit emit)
 
 int pad_pollfds(struct pollfd *pfd)
 {
-    if (js_fd < 0)
+    if (g_dev.fd < 0)
         return 0;
-    pfd[0] = (struct pollfd){ .fd = js_fd, .events = POLLIN };
+    pfd[0] = (struct pollfd){ .fd = g_dev.fd, .events = POLLIN };
     return 1;
 }
 
 void pad_service(const struct pollfd *pfd, int n)
 {
-    if (n > 0 && js_fd >= 0 && (pfd[0].revents & (POLLIN | POLLERR | POLLHUP)))
-        js_read();
-    js_try_open();
+    if (n > 0 && g_dev.fd >= 0 && (pfd[0].revents & (POLLIN | POLLERR | POLLHUP)))
+        dev_read();
+    dev_find();
 }
 
 void pad_stop(void)
 {
-    if (js_fd >= 0)
-        close(js_fd);
-    js_fd = -1;
-    js_on = false;
+    if (g_dev.fd >= 0)
+        close(g_dev.fd);
+    g_dev.fd = -1;
+    g_dev_on = false;
 }

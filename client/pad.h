@@ -43,6 +43,16 @@ void pad_js_default(PadJsMap *m); /* the numbering of an Xbox pad: for a device 
 void pad_js_axes(Pad *p, const PadJsMap *m); /* which axes the right stick uses */
 void pad_js_event(Pad *p, const PadJsMap *m, int type, int number, int value, PadEmit emit); /* a struct js_event */
 
+/* An event device (/dev/input/eventN) names its axes and buttons itself, and
+ * says how far each axis goes: from range[code].min to range[code].max.
+ * max <= min stands for "not known". */
+typedef struct {
+    int32_t min, max;
+} PadRange;
+enum { PAD_EV_AXES = 64 };
+
+void pad_ev_event(Pad *p, const PadRange *range, int type, int code, int value, PadEmit emit); /* a struct input_event */
+
 /* ---- the devices (input thread) ----------------------------------------- */
 enum { PAD_FDS = 1 }; /* how many descriptors a pad can ask poll() to watch */
 
