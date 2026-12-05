@@ -25,10 +25,11 @@ DEPS        := $(CLIENT_OBJS:.o=.d) $(SERVER_OBJS:.o=.d)
 TEST_BIN  := $(OBJDIR)/simtest
 KEY_TEST  := $(OBJDIR)/keystest
 PACE_TEST := $(OBJDIR)/pacetest
+PAD_TEST  := $(OBJDIR)/padtest
 TEST_OBJS := $(OBJDIR)/simtest.o $(COBJDIR)/game.o $(COBJDIR)/level.o $(COBJDIR)/util.o \
              $(COBJDIR)/replay.o $(COBJDIR)/records.o $(COBJDIR)/coop.o $(COBJDIR)/look.o
 
-.PHONY: all client server clean run test server-test input-e2e term-e2e e2e lines FORCE
+.PHONY: all client server clean run test server-test input-e2e pad-e2e term-e2e e2e lines FORCE
 
 all: client server
 
@@ -70,10 +71,14 @@ $(KEY_TEST): $(OBJDIR)/keystest.o $(COBJDIR)/keys.o
 $(PACE_TEST): $(OBJDIR)/pacetest.o $(COBJDIR)/pace.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-test: $(TEST_BIN) $(KEY_TEST) $(PACE_TEST)
+$(PAD_TEST): $(OBJDIR)/padtest.o $(COBJDIR)/pad.o
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+test: $(TEST_BIN) $(KEY_TEST) $(PACE_TEST) $(PAD_TEST)
 	./$(TEST_BIN) levels
 	./$(KEY_TEST)
 	./$(PACE_TEST)
+	./$(PAD_TEST)
 
 # the server alone: rooms, pairing and carrying bytes, with plain sockets as the players (needs python3)
 server-test: $(SERVER)
@@ -82,6 +87,10 @@ server-test: $(SERVER)
 # actual legacy, kitty and win32-input-mode key bytes through a pseudo terminal (needs python3)
 input-e2e: $(CLIENT)
 	python3 tests/input_e2e.py ./$(CLIENT)
+
+# the reports of a gamepad through the real game, a named pipe standing in for the device (needs python3)
+pad-e2e: $(CLIENT)
+	python3 tests/pad_e2e.py ./$(CLIENT)
 
 # the same picture on terminals that repeat characters differently (needs python3)
 term-e2e: $(CLIENT)
@@ -104,4 +113,4 @@ lines:
 clean:
 	rm -rf $(OBJDIR) $(CLIENT) $(SERVER)
 
--include $(DEPS) $(OBJDIR)/simtest.d $(OBJDIR)/keystest.d $(OBJDIR)/pacetest.d
+-include $(DEPS) $(OBJDIR)/simtest.d $(OBJDIR)/keystest.d $(OBJDIR)/pacetest.d $(OBJDIR)/padtest.d
