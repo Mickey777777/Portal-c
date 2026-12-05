@@ -40,6 +40,7 @@ typedef struct {
 } PadJsMap;
 
 void pad_js_default(PadJsMap *m); /* the numbering of an Xbox pad: for a device that cannot tell */
+bool pad_js_is_pad(const PadJsMap *m);       /* a stick and buttons: not a motion sensor, not a keyboard */
 void pad_js_axes(Pad *p, const PadJsMap *m); /* which axes the right stick uses */
 void pad_js_event(Pad *p, const PadJsMap *m, int type, int number, int value, PadEmit emit); /* a struct js_event */
 

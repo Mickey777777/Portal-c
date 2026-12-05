@@ -155,6 +155,20 @@ void pad_js_default(PadJsMap *m)
     memcpy(m->button, button, sizeof button);
 }
 
+/* Not everything the kernel lists as a joystick is one to play with: the
+ * motion sensor of a laptop and some keyboards are there too.  A pad has the
+ * two axes of a stick and buttons of a pad or a joystick. */
+bool pad_js_is_pad(const PadJsMap *m)
+{
+    bool x = false, y = false, button = false;
+    for (int k = 0; k < PAD_JS_MAX; k++) {
+        x = x || m->axis[k] == ABS_X;
+        y = y || m->axis[k] == ABS_Y;
+        button = button || (m->button[k] >= BTN_JOYSTICK && m->button[k] < BTN_DIGI);
+    }
+    return x && y && button;
+}
+
 void pad_js_axes(Pad *p, const PadJsMap *m)
 {
     bool rx = false, z = false;
@@ -340,6 +354,10 @@ static bool dev_open(const char *path, bool evdev, bool chosen)
             name[0] = '\0';
     } else {
         js_ask_map(fd, &g_dev.map);
+        if (!pad_js_is_pad(&g_dev.map) && !chosen) {
+            close(fd);
+            return false;
+        }
         pad_js_axes(&g_dev.pad, &g_dev.map);
         if (ioctl(fd, JSIOCGNAME(sizeof name), name) < 0)
             name[0] = '\0';
