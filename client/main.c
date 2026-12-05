@@ -1,6 +1,7 @@
 /* main.c - command-line options and subsystem startup/shutdown. */
 #include "lobby.h"
 #include "menu.h"
+#include "pad.h"
 #include "pool.h"
 #include "ui.h"
 
@@ -25,6 +26,7 @@ static void usage(const char *argv0)
            "  --play FILE      play a single .lvl file and exit\n"
            "  --replay FILE    watch a .rpl replay and exit\n"
            "  --unlock-all     unlock every campaign level\n"
+           "  --pad            show what the gamepad reports and what that does, instead of the game\n"
            "  --help           this text\n\n"
            "co-op needs a server both players can reach: run ./portal-server on any machine\n"
            "data directory: ~/.portal-c  (records.dat, levels/, replays/)\n"
@@ -55,6 +57,8 @@ int main(int argc, char **argv)
             setenv("PORTAL_C_256", "1", 1);
         else if (!strcmp(a, "--unlock-all"))
             unlock_all = true;
+        else if (!strcmp(a, "--pad"))
+            return pad_monitor();
         else if (!strcmp(a, "--name") && i + 1 < argc)
             set_player_name(argv[++i]);
         else if (!strcmp(a, "--levels") && i + 1 < argc)

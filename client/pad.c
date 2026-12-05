@@ -69,6 +69,10 @@ static const struct {
     { BTN_MODE, K_ENTER } /* the button in the middle */
 };
 
+static bool g_show; /* --pad: print every report */
+static void show_button(int code, bool down, bool known);
+static void show_axis(int code, int lean);
+
 static void directions(Pad *p, PadEmit emit)
 {
     for (int k = 0; k < 4; k++) {
@@ -104,6 +108,8 @@ void pad_axis(Pad *p, int code, int value, PadEmit emit)
     default: return;
     }
     p->lean[a] = (int8_t)(value < -LEAN ? -1 : value > LEAN ? 1 : 0);
+    if (g_show)
+        show_axis(code, p->lean[a]);
     directions(p, emit);
 }
 
@@ -116,9 +122,13 @@ void pad_button(Pad *p, int code, bool down, PadEmit emit)
         if (((p->down & bit) != 0) == down)
             return; /* nothing new: a device repeating itself */
         p->down ^= bit;
+        if (g_show)
+            show_button(code, down, true);
         emit(BUTTON[k].key, down ? 1 : 3);
         return;
     }
+    if (g_show)
+        show_button(code, down, false);
 }
 
 void pad_release(Pad *p, PadEmit emit)
@@ -240,6 +250,8 @@ static struct {
     char name[64];
     int slot; /* where its descriptor is in the list for poll() */
     uint64_t next_try;
+    char path[64];
+    int seen[2], denied[2]; /* the last search: joystick / event devices there are, and how many may not be read */
 } g_dev = { .fd = -1 };
 static volatile bool g_dev_on;
 
@@ -255,6 +267,7 @@ static struct {
     bool spoke; /* it has written a line: the program is there and the script runs */
     bool off;   /* no bridge here, or it does not work: not tried again */
     bool loud;  /* its complaints go to the terminal (--pad) */
+    const char *why; /* ... it is off */
     int short_runs;
     uint64_t started, next_try, next_ping;
 } g_win = { .fd = -1, .keep = -1, .off = true };
@@ -310,9 +323,12 @@ static bool dev_open(const char *path, bool evdev, bool chosen)
     struct stat st;
     if (stat(path, &st) < 0 || !(S_ISCHR(st.st_mode) || (chosen && S_ISFIFO(st.st_mode))))
         return false;
+    g_dev.seen[evdev]++;
     int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0)
+    if (fd < 0) {
+        g_dev.denied[evdev] += errno == EACCES;
         return false;
+    }
     char name[sizeof g_dev.name] = "";
     memset(&g_dev.pad, 0, sizeof g_dev.pad);
     if (evdev) {
@@ -330,6 +346,7 @@ static bool dev_open(const char *path, bool evdev, bool chosen)
     }
     name[sizeof name - 1] = '\0';
     snprintf(g_dev.name, sizeof g_dev.name, "%s", name[0] ? name : "gamepad");
+    snprintf(g_dev.path, sizeof g_dev.path, "%s", path);
     g_dev.evdev = evdev;
     g_dev.fd = fd;
     g_dev_on = true;
@@ -343,6 +360,8 @@ static void dev_find(void)
     if (g_dev.fd >= 0 || t < g_dev.next_try)
         return;
     g_dev.next_try = t + 2000;
+    memset(g_dev.seen, 0, sizeof g_dev.seen);
+    memset(g_dev.denied, 0, sizeof g_dev.denied);
     const char *chosen = getenv("PORTAL_C_JOYSTICK");
     if (chosen) {
         const char *base = strrchr(chosen, '/');
@@ -403,7 +422,7 @@ static void dev_read(void)
  * of silence end the script as well. */
 static const char WIN_SCRIPT[] =
     "$ErrorActionPreference = 'Stop'\n"
-    "Add-Type -TypeDefinition @'\n"
+    "Add-Type -IgnoreWarnings -TypeDefinition @'\n"
     "using System;\n"
     "using System.Globalization;\n"
     "using System.IO;\n"
@@ -552,6 +571,9 @@ static void win_start(void)
     const char *name = win_program();
     if (!name || !win_locate(name, path, sizeof path)) {
         g_win.off = true;
+        g_win.why = name ? "powershell.exe was not found" :
+                    getenv("PORTAL_C_PAD_BRIDGE") ? "switched off (PORTAL_C_PAD_BRIDGE)" :
+                    getenv("PORTAL_C_JOYSTICK") ? "not asked: PORTAL_C_JOYSTICK names the pad" : "this is not WSL";
         return;
     }
     /* -InputFormat None: PowerShell itself leaves the input alone, it is the script's */
@@ -588,6 +610,7 @@ static void win_start(void)
         close(to[1]);
         close(from[0]);
         g_win.off = true;
+        g_win.why = "could not be started";
         return;
     }
     fcntl(to[1], F_SETFL, O_NONBLOCK);
@@ -636,8 +659,10 @@ static void win_read(void)
              * worked is started again - unless it keeps ending. */
             uint64_t t = mono_ms();
             g_win.short_runs = t - g_win.started < 30000 ? g_win.short_runs + 1 : 0;
-            if (!g_win.spoke || g_win.short_runs >= 5)
+            if (!g_win.spoke || g_win.short_runs >= 5) {
                 g_win.off = true;
+                g_win.why = g_win.spoke ? "powershell.exe keeps ending" : "powershell.exe ended without a report";
+            }
             g_win.next_try = t + 3000;
             win_end();
             return;
@@ -701,4 +726,110 @@ void pad_stop(void)
     g_dev_on = false;
     win_end();
     g_win.off = true;
+}
+
+/* ---- --pad: what is going on ---------------------------------------------- */
+
+static const char *code_name(int code, bool axis)
+{
+    static const struct {
+        int code;
+        const char *name;
+    } AXIS[] = { { ABS_X, "left stick, sideways" }, { ABS_Y, "left stick, up / down" },
+                 { ABS_RX, "right stick, sideways" }, { ABS_RY, "right stick, up / down" },
+                 { ABS_Z, "right stick, sideways (ABS_Z)" }, { ABS_RZ, "right stick, up / down (ABS_RZ)" },
+                 { ABS_HAT0X, "direction pad, sideways" }, { ABS_HAT0Y, "direction pad, up / down" } },
+      KEY[] = { { BTN_A, "A" }, { BTN_B, "B" }, { BTN_X, "X" }, { BTN_Y, "Y" }, { BTN_TL, "LB" }, { BTN_TR, "RB" },
+                { BTN_TL2, "LT" }, { BTN_TR2, "RT" }, { BTN_SELECT, "Back" }, { BTN_START, "Start" },
+                { BTN_MODE, "middle button" }, { BTN_THUMBL, "left stick pressed" },
+                { BTN_THUMBR, "right stick pressed" } };
+    if (axis) {
+        for (size_t k = 0; k < sizeof AXIS / sizeof *AXIS; k++)
+            if (AXIS[k].code == code)
+                return AXIS[k].name;
+    } else {
+        for (size_t k = 0; k < sizeof KEY / sizeof *KEY; k++)
+            if (KEY[k].code == code)
+                return KEY[k].name;
+    }
+    return "?";
+}
+
+static void show_button(int code, bool down, bool known)
+{
+    printf("  button 0x%03x (%s) %s%s\n", code, code_name(code, false), down ? "down" : "up",
+           known ? "" : "   - the game has no use for it");
+}
+
+static void show_axis(int code, int lean)
+{
+    static int8_t shown[PAD_EV_AXES];
+    if (code < 0 || code >= PAD_EV_AXES || shown[code] == lean)
+        return;
+    shown[code] = (int8_t)lean;
+    printf("  axis 0x%02x (%s) %s\n", code, code_name(code, true), lean < 0 ? "-" : lean > 0 ? "+" : "at rest");
+}
+
+static void show_key(int key, int act)
+{
+    static const struct {
+        int key;
+        const char *does;
+    } KEY[] = { { ' ', "jump (menus: choose)" }, { 'x', "orange rift" }, { 'z', "blue rift" }, { 'e', "grab / drop" },
+                { 'c', "clear rifts" }, { 'r', "restart" }, { K_ESC, "menu" }, { K_ENTER, "Enter" },
+                { K_STRAFE_L, "strafe left" }, { K_STRAFE_R, "strafe right" }, { 'w', "forward" }, { 's', "back" },
+                { K_LEFT, "turn left" }, { K_RIGHT, "turn right" }, { K_UP, "look up" }, { K_DOWN, "look down" } };
+    for (size_t k = 0; k < sizeof KEY / sizeof *KEY; k++)
+        if (KEY[k].key == key)
+            printf("      %s %s\n", act == 1 ? "=>" : "<=", KEY[k].does);
+}
+
+/* Where a pad was looked for and what came of it; printed whenever it changed. */
+static void show_search(void)
+{
+    static char last[640];
+    char now[640], device[2][160];
+    for (int evdev = 0; evdev < 2; evdev++) {
+        if (g_dev.fd >= 0 && g_dev.evdev == evdev)
+            snprintf(device[evdev], sizeof device[0], "%s: %s", g_dev.path, g_dev.name);
+        else if (!g_dev.seen[evdev])
+            snprintf(device[evdev], sizeof device[0], "none");
+        else if (g_dev.denied[evdev])
+            snprintf(device[evdev], sizeof device[0], "%d, of which %d may not be read - try: sudo chmod a+r /dev/input/%s*",
+                     g_dev.seen[evdev], g_dev.denied[evdev], evdev ? "event" : "js");
+        else
+            snprintf(device[evdev], sizeof device[0], "%d, no gamepad among them", g_dev.seen[evdev]);
+    }
+    snprintf(now, sizeof now,
+             "  joystick devices (/dev/input/js*)    %s\n"
+             "  event devices (/dev/input/event*)    %s\n"
+             "  Windows, through powershell.exe      %s\n",
+             device[0], device[1],
+             g_win.off ? g_win.why : !g_win.pid ? "about to start" : !g_win.spoke ? "started, no report yet ..." :
+             g_win.win.on ? "an Xbox pad" : "no Xbox pad is connected to Windows");
+    if (strcmp(now, last)) {
+        const char *pad = pad_name();
+        printf("%s%s%s\n\n", now, pad ? "gamepad: " : "no gamepad yet", pad ? pad : "");
+        memcpy(last, now, sizeof last);
+    }
+}
+
+int pad_monitor(void)
+{
+    signal(SIGPIPE, SIG_IGN); /* the bridge may end while it is being written to */
+    g_show = g_win.loud = true;
+    pad_start(show_key);
+    printf("Looking for a gamepad. Move its sticks and press its buttons; Ctrl-C ends this.\n\n");
+    for (;;) {
+        struct pollfd pfd[PAD_FDS];
+        int n = pad_pollfds(pfd);
+        int r = poll(pfd, (nfds_t)n, 200);
+        if (r < 0 && errno != EINTR)
+            break;
+        pad_service(pfd, r > 0 ? n : 0);
+        show_search();
+        fflush(stdout);
+    }
+    pad_stop();
+    return 1;
 }

@@ -75,4 +75,8 @@ void        pad_service(const struct pollfd *pfd, int n);  /* after poll(): read
 void        pad_stop(void);
 const char *pad_name(void); /* the connected pad, or NULL */
 
+/* --pad: instead of the game, show where a pad is looked for, what it reports
+ * and what that does in the game, until Ctrl-C. */
+int pad_monitor(void);
+
 #endif
