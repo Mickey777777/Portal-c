@@ -1,7 +1,6 @@
 /* main.c - command-line options and subsystem startup/shutdown. */
 #include "lobby.h"
 #include "menu.h"
-#include "net.h"
 #include "pool.h"
 #include "ui.h"
 
@@ -18,14 +17,16 @@ static void usage(const char *argv0)
            "  --truecolor      force 24-bit colour   (default: from $COLORTERM)\n"
            "  --256            force 256-colour output\n"
            "  --name NAME      player name used for records and co-op\n"
-           "  --host [PORT]    host a co-op game right away (first chamber, port 4620)\n"
+           "  --server HOST[:PORT]  the co-op server to use (default: the one typed last, port 4620)\n"
+           "  --host           open a co-op room on the server right away (first chamber)\n"
            "  --chamber N      with --host: the chamber to start with\n"
-           "  --join HOST[:PORT]  join a co-op game right away\n"
+           "  --join [NAME]    join a co-op room right away (NAME: the room of that player)\n"
            "  --levels DIR     campaign level directory (default: <exe dir>/levels)\n"
            "  --play FILE      play a single .lvl file and exit\n"
            "  --replay FILE    watch a .rpl replay and exit\n"
            "  --unlock-all     unlock every campaign level\n"
            "  --help           this text\n\n"
+           "co-op needs a server both players can reach: run ./portal-server on any machine\n"
            "data directory: ~/.portal-c  (records.dat, levels/, replays/)\n"
            "gamepad: /dev/input/js0 (override with PORTAL_C_JOYSTICK)\n",
            APP_VERSION, argv0);
@@ -34,8 +35,9 @@ static void usage(const char *argv0)
 int main(int argc, char **argv)
 {
     bool unlock_all = false;
-    const char *play_file = NULL, *replay_file = NULL, *join_addr = NULL;
-    int host_port = 0, host_first = 0;
+    const char *play_file = NULL, *replay_file = NULL, *join_who = NULL;
+    bool host = false, join = false;
+    int host_first = 0;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (!strcmp(a, "--tty"))
@@ -58,12 +60,17 @@ int main(int argc, char **argv)
             play_file = argv[++i];
         else if (!strcmp(a, "--replay") && i + 1 < argc)
             replay_file = argv[++i];
+        else if (!strcmp(a, "--server") && i + 1 < argc)
+            lobby_set_server(argv[++i]);
         else if (!strcmp(a, "--host"))
-            host_port = i + 1 < argc && atoi(argv[i + 1]) > 0 ? atoi(argv[++i]) : NET_DEFAULT_PORT;
+            host = true;
         else if (!strcmp(a, "--chamber") && i + 1 < argc)
             host_first = atoi(argv[++i]) > 0 ? atoi(argv[i]) - 1 : 0;
-        else if (!strcmp(a, "--join") && i + 1 < argc)
-            join_addr = argv[++i];
+        else if (!strcmp(a, "--join")) {
+            join = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-')
+                join_who = argv[++i];
+        }
         else if (!strcmp(a, "--help") || !strcmp(a, "-h")) {
             usage(argv[0]);
             return 0;
@@ -88,10 +95,10 @@ int main(int argc, char **argv)
         menu_play_file(play_file);
     } else if (replay_file) {
         menu_watch_replay(replay_file);
-    } else if (host_port) {
-        lobby_host(host_first, host_port);
-    } else if (join_addr) {
-        lobby_join(join_addr);
+    } else if (host) {
+        lobby_host(host_first);
+    } else if (join) {
+        lobby_join(join_who);
     } else {
         menu_run(unlock_all);
     }

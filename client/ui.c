@@ -108,6 +108,14 @@ int ui_list(UiList *L)
     if (L->sel < 0 || L->sel >= L->n)
         L->sel = 0;
     for (;;) {
+        if (L->tick) {
+            if (!L->tick(L, L->tick_arg)) {
+                L->key = 0;
+                return -1;
+            }
+            if (L->sel < 0 || L->sel >= L->n)
+                L->sel = 0;
+        }
         ui_background(anim++);
         int y0 = 1;
         if (scr_h >= 22) {

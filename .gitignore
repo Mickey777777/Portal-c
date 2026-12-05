@@ -1,4 +1,5 @@
 build/
 portal-c
+portal-server
 *.o
 *.d

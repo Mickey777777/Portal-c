@@ -292,7 +292,7 @@ void menu_run(bool unlock_all)
     static const UiItem items[] = {
         { "Campaign", "the chambers, in order", false },
         { "Custom levels & editor", "build, save, test, share", false },
-        { "Co-op escape", "two players, one way out (TCP)", false },
+        { "Co-op escape", "two players, one way out (through a server)", false },
         { "Replays", "watch recorded runs", false },
         { "Records", "best times", false },
         { "How to play", "controls and rules", false },

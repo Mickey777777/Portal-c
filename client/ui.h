@@ -29,7 +29,7 @@ typedef struct {
     bool locked;
 } UiItem;
 
-typedef struct {
+typedef struct UiList {
     const char *title;
     const char *subtitle;
     const UiItem *items;
@@ -37,6 +37,10 @@ typedef struct {
     const char *footer;
     const char *keys;     /* extra accepted keys, returned in .key */
     int key;              /* out: K_ENTER or one of .keys */
+    /* for a list that changes while it is shown: called before every frame, may
+     * replace items/n/sel/subtitle; returning false closes the list (-1, key 0) */
+    bool (*tick)(struct UiList *L, void *arg);
+    void *tick_arg;
 } UiList;
 
 bool ui_get(Event *ev, int timeout_ms);     /* key releases filtered out */

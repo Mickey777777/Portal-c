@@ -2,7 +2,10 @@
  * net.c - TCP protocol of the two-player co-op game.
  *
  * Each player simulates their own body; what the other one has to know goes
- * over one TCP connection.  Every message is
+ * over one TCP connection - to a portal-server, which found the partner
+ * (match.c) and now passes every byte on to it unread.  The player who opened
+ * the room is the host below, the one who joined the guest.  Every message is
+ * framed as common/proto.h says:
  *   [type:1][0:1][len:2 big-endian][payload].
  *
  *   HELLO   version:2 name:24                 both sides, first message
@@ -27,16 +30,14 @@
  * the socket's send queue is filling up; a send that cannot finish within a
  * few seconds ends the connection instead of freezing the game.
  *
- * System calls: socket, setsockopt, bind, listen, accept4, connect, poll,
- *               fcntl, getsockopt, ioctl, send, recv, shutdown, close,
- *               getaddrinfo, getifaddrs
+ * System calls: socket, setsockopt, connect, poll, fcntl, getsockopt, ioctl,
+ *               send, recv, shutdown, close, getaddrinfo
  */
 #include "net.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <ifaddrs.h>
 #include <math.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -56,30 +57,6 @@ enum { M_HELLO = 1, M_LEVEL, M_READY, M_GO, M_SNAP, M_COIN, M_PING, M_RESTART, M
 #define SNAP_CUBE   16
 #define SNAP_MAX    (SNAP_HEAD + MAX_CUBES * SNAP_CUBE)
 #define QUEUE_LIMIT 32768 /* unsent bytes above which snapshots are skipped */
-
-static void put16(uint8_t *p, uint16_t v)
-{
-    p[0] = (uint8_t)(v >> 8);
-    p[1] = (uint8_t)v;
-}
-
-static void put32(uint8_t *p, uint32_t v)
-{
-    p[0] = (uint8_t)(v >> 24);
-    p[1] = (uint8_t)(v >> 16);
-    p[2] = (uint8_t)(v >> 8);
-    p[3] = (uint8_t)v;
-}
-
-static uint16_t get16(const uint8_t *p)
-{
-    return (uint16_t)((p[0] << 8) | p[1]);
-}
-
-static uint32_t get32(const uint8_t *p)
-{
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
-}
 
 /* lengths in cells with 10 fractional bits */
 static void putf(uint8_t *p, float v)
@@ -130,11 +107,11 @@ static void send_msg(Net *n, int type, const uint8_t *payload, size_t len)
 {
     if (n->fd < 0 || len > 0xFFFF)
         return;
-    uint8_t hdr[4] = { (uint8_t)type, 0, 0, 0 };
+    uint8_t hdr[MSG_HDR] = { (uint8_t)type, 0, 0, 0 };
     put16(hdr + 2, (uint16_t)len);
     pthread_mutex_lock(&n->send_mu);
     /* a message cut short would leave the stream unreadable: give the connection up */
-    if (send_all(n->fd, hdr, 4) < 0 || (len && send_all(n->fd, payload, len) < 0))
+    if (send_all(n->fd, hdr, MSG_HDR) < 0 || (len && send_all(n->fd, payload, len) < 0))
         shutdown(n->fd, SHUT_RDWR);
     pthread_mutex_unlock(&n->send_mu);
 }
@@ -231,8 +208,8 @@ static void handle(Net *n, int type, const uint8_t *p, size_t len)
     case M_HELLO:
         if (len >= 26) {
             n->peer_version = get16(p);
-            memcpy(n->peer_name, p + 2, 24);
-            n->peer_name[23] = '\0';
+            memcpy(n->peer_name, p + 2, NAME_CAP);
+            n->peer_name[NAME_CAP - 1] = '\0';
             n->got_hello = true;
         }
         break;
@@ -325,10 +302,10 @@ static void handle(Net *n, int type, const uint8_t *p, size_t len)
 static void *net_thread(void *arg)
 {
     Net *n = arg;
-    uint8_t hdr[4];
+    uint8_t hdr[MSG_HDR];
     uint8_t *buf = malloc(65536);
     while (buf) {
-        if (recv_all(n->fd, hdr, 4) <= 0)
+        if (recv_all(n->fd, hdr, MSG_HDR) <= 0)
             break;
         size_t len = get16(hdr + 2);
         if (len && recv_all(n->fd, buf, len) <= 0)
@@ -352,46 +329,14 @@ static void *net_thread(void *arg)
 
 static void tune_socket(int fd)
 {
-    int one = 1;
+    int one = 1, idle = 30, every = 10, tries = 3;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-}
-
-int net_listen(int port, char *err, size_t errcap)
-{
-    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) {
-        snprintf(err, errcap, "socket: %s", strerror(errno));
-        return -1;
-    }
-    int one = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    struct sockaddr_in a;
-    memset(&a, 0, sizeof a);
-    a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_ANY);
-    a.sin_port = htons((uint16_t)port);
-    if (bind(fd, (struct sockaddr *)&a, sizeof a) < 0 || listen(fd, 1) < 0) {
-        snprintf(err, errcap, "port %d: %s", port, strerror(errno));
-        close(fd);
-        return -1;
-    }
-    return fd;
-}
-
-/* Returns a connected fd, -1 on timeout, -2 on error. */
-int net_accept(int lfd, int timeout_ms)
-{
-    struct pollfd p = { .fd = lfd, .events = POLLIN };
-    int r = poll(&p, 1, timeout_ms);
-    if (r < 0)
-        return errno == EINTR ? -1 : -2;
-    if (r == 0)
-        return -1;
-    int fd = accept4(lfd, NULL, NULL, SOCK_CLOEXEC);
-    if (fd < 0)
-        return -2;
-    tune_socket(fd);
-    return fd;
+    /* a server that vanished without a word is noticed within a minute, also
+     * while we only sit in a room and wait */
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one);
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle);
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &every, sizeof every);
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &tries, sizeof tries);
 }
 
 int net_connect(const char *host, int port, int timeout_ms, char *err, size_t errcap)
@@ -442,36 +387,6 @@ int net_connect(const char *host, int port, int timeout_ms, char *err, size_t er
     fcntl(fd, F_SETFL, fl);
     tune_socket(fd);
     return fd;
-}
-
-void net_local_addrs(char *out, size_t cap)
-{
-    out[0] = '\0';
-    struct ifaddrs *ifs = NULL;
-    if (getifaddrs(&ifs) == 0) {
-        size_t used = 0;
-        int shown = 0;
-        for (struct ifaddrs *i = ifs; i && shown < 3; i = i->ifa_next) {
-            if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET)
-                continue;
-            /* skip docker / virtual bridges, they only confuse players */
-            if (strncmp(i->ifa_name, "docker", 6) == 0 || strncmp(i->ifa_name, "br-", 3) == 0 ||
-                strncmp(i->ifa_name, "veth", 4) == 0 || strncmp(i->ifa_name, "virbr", 5) == 0)
-                continue;
-            char ip[INET_ADDRSTRLEN];
-            inet_ntop(AF_INET, &((struct sockaddr_in *)i->ifa_addr)->sin_addr, ip, sizeof ip);
-            if (strncmp(ip, "127.", 4) == 0)
-                continue;
-            int k = snprintf(out + used, cap - used, "%s%s", used ? "  " : "", ip);
-            if (k < 0 || (size_t)k >= cap - used)
-                break;
-            used += (size_t)k;
-            shown++;
-        }
-        freeifaddrs(ifs);
-    }
-    if (!out[0])
-        snprintf(out, cap, "127.0.0.1");
 }
 
 int net_start(Net *n, int fd, bool host)
@@ -548,7 +463,7 @@ void net_send_hello(Net *n)
     uint8_t b[26];
     memset(b, 0, sizeof b);
     put16(b, NET_VERSION);
-    snprintf((char *)b + 2, 24, "%s", player_name());
+    snprintf((char *)b + 2, NAME_CAP, "%s", player_name());
     send_msg(n, M_HELLO, b, sizeof b);
 }
 
