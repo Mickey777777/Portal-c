@@ -1,0 +1,192 @@
+# ![Portal-c](assets/portal-c-header.webp)
+
+<p align="center">
+  <img src="assets/badge-c11.svg" alt="C11">
+  <img src="assets/badge-linux.svg" alt="Linux">
+  <img src="assets/badge-wsl2.svg" alt="WSL2">
+</p>
+
+## 팀원 소개
+
+<div align="center">
+
+| [박우현](https://github.com/Mickey777777) | [김선우](https://github.com/tjsdn9138) |
+|:---:|:---:|
+| 2025005847 | 2025013139 |
+| <img src="https://github.com/Mickey777777.png?size=320" width="144" height="144" alt="박우현 GitHub 프로필 사진"> | <img src="https://github.com/tjsdn9138.png?size=320" width="144" height="144" alt="김선우 GitHub 프로필 사진"> |
+| **역할** · 거의 모든것을 개발 | **역할** · 모든것을 발표 |
+
+</div>
+
+## 게임 소개
+
+Portal-c는 터미널에서 하는 1인칭 퍼즐 게임이에요. 주어진 포탈건을 이용해 출구에 도착하면 끝!
+
+혼자 하는 캠페인과 친구와 함께 푸는 협동 스테이지가 있어요.
+
+## 게임 규칙
+
+![흰 바닥에 파란 포탈, 맞은편 벽에 주황 포탈을 설치한 스테이지](assets/portal-c-momentum.webp)
+
+- 포탈은 벽, 바닥, 천장의 흰 패널에 설치할 수 있어요.
+- 버튼을 밟거나 그 위에 상자를 올려 길을 열어 봐요.
+- 발사대를 타면 앞으로 빠르게 날아갈 수 있어요!!
+- **산성 웅덩이**에 빠지면 시작 지점에서 다시 시작해요.
+
+### 조작 키
+
+| 동작 | 키보드·마우스 | 게임패드 (Xbox 기준) |
+|---|---|---|
+| 이동 | <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> | 왼쪽 스틱 |
+| 시점 조작 | 마우스 또는 방향키 | 오른쪽 스틱 |
+| 점프 | <kbd>Space</kbd> | A |
+| 파란 포탈 발사 | 왼쪽 클릭 또는 <kbd>Z</kbd> | X |
+| 주황 포탈 발사 | 오른쪽 클릭 또는 <kbd>X</kbd> | B |
+| 상자 들기·놓기 | <kbd>E</kbd> | Y |
+| 포탈 둘 다 닫기 | <kbd>C</kbd> | LB |
+| 일시정지 메뉴 | <kbd>Esc</kbd> | Start |
+
+### 2인 협동
+
+![한 사람이 버튼을 밟고 있는 동안 팀원이 열린 문을 지나가는 모습](assets/portal-c-co-op.webp)
+
+각자 포탈을 쓸 수 있어요. 팀원이 열어 둔 포탈로도 건너갈 수 있어요.
+
+답답한 친구가 있다고요? <kbd>Q</kbd>를 눌러 위치를 알려주세요!
+
+두 사람 모두 출구에 도착해야 스테이지를 깰 수 있어요.
+
+## 빌드와 실행
+
+- **실행 환경** · Linux 또는 WSL2 (macOS에서는 SSH로 Linux에 접속)
+- **터미널** · UTF-8, 256색 지원
+
+### Step 1. 빌드 도구 설치 (Ubuntu 기준)
+
+```sh
+sudo apt install git build-essential
+```
+
+### Step 2. 소스 코드 다운로드
+
+```sh
+git clone https://github.com/Mickey777777/Portal-c.git
+cd Portal-c
+```
+
+### Step 3. 빌드 및 실행
+
+```sh
+make
+./portal-c
+```
+
+`make`로 게임과 멀티플레이 서버(`portal-server`)를 함께 빌드해요. 혼자 플레이하려면 **Campaign → First Rift**를 선택해요.
+
+### 멀티플레이 접속
+
+1. 두 사람 모두 접속할 수 있는 Linux 컴퓨터에서 `./portal-server`를 실행해요. 서버 화면에 접속 주소가 출력돼요. 기본 포트는 TCP 4620이에요.
+2. 각자 `./portal-c`를 실행하고 **Co-op escape**에서 같은 서버 주소를 입력해요. 한 컴퓨터에서 서버와 게임 두 개를 함께 띄웠다면 `127.0.0.1`로 접속할 수 있어요.
+3. 한 사람이 **Open a room**에서 스테이지를 고르면 팀원은 방 목록에서 `Join <이름>`을 선택해요.
+
+명령줄에서 바로 방을 열거나 참가할 수도 있어요. (`127.0.0.1`을 실제 서버 주소로 바꾸고 실행해 주세요!)
+
+```sh
+./portal-c --server 127.0.0.1 --host   # 방 열기
+./portal-c --server 127.0.0.1 --join   # 방 참가
+```
+
+## 스테이지 에디터
+
+**Custom levels & editor → + Create a new level**을 고르면 새 스테이지를 만들 수 있어요. 위에서 내려다본 지도에 벽, 발사대, 상자를 **마음대로** 놓아 봐요.
+
+- <kbd>Tab</kbd>이나 마우스 휠로 브러시를 고르고 <kbd>Space</kbd>로 한 칸씩 칠해요.
+- 마우스 왼쪽 버튼으로 드래그하면 여러 칸을 한 번에 칠해요. 지울 때는 오른쪽 버튼으로 드래그해요.
+- 소문자 <kbd>t</kbd>를 누르면 만들던 스테이지를 바로 플레이할 수 있어요. <kbd>Ctrl</kbd>+<kbd>S</kbd>로 저장하면 나중에 에디터 메뉴에서 다시 열 수 있어요.
+- 협동 스테이지를 만들 때는 대문자 <kbd>T</kbd>로 두 번째 시작 위치를 찍고 저장해요. **Open a room**에서 이 스테이지를 고르면 팀원이 방에 들어올 때 파일이 자동으로 전송돼요.
+
+직접 만든 스테이지는 `~/.portal-c/levels/`에 `.lvl` 텍스트 파일로 저장돼요. 기본 스테이지도 같은 형식이에요. [캠페인 스테이지](levels/) · [협동 스테이지](levels/coop/)
+
+파일 하나만 플레이하려면 `--play` 뒤에 경로를 넣어요.
+
+```sh
+./portal-c --play levels/01_first_rift.lvl
+```
+
+## 리플레이와 기록
+
+혼자서 스테이지를 깬 뒤 결과 화면에서 <kbd>V</kbd>를 누르면 방금 한 플레이를 다시 볼 수 있어요.
+
+- **Replays**에서 마지막 플레이와 스테이지별 최고 기록 리플레이를 골라 봐요. 재생 중에는 <kbd>Space</kbd>로 잠시 멈추거나 <kbd>+</kbd>와 <kbd>-</kbd>로 속도를 바꿀 수 있어요.
+- **Records**에서 스테이지별 최단 시간과 당시 발사 횟수, 총 시도·통과 횟수를 확인해요. 협동에서는 팀 기록만 남아요.
+
+마지막 리플레이는 `./portal-c --replay ~/.portal-c/replays/last.rpl`로 바로 재생할 수 있어요.
+
+## 문제 해결
+
+| 증상 | 해결 방법 |
+|---|---|
+| 글자가 깨지거나 메뉴 색이 이상해요 | 글자가 깨지면 `./portal-c --ascii`, 색이 이상하면 `./portal-c --256`으로 실행해요. |
+| 키를 뗐는데도 계속 걸어요 | 화면에 `B stop`이 보이면 <kbd>B</kbd>나 <kbd>Backspace</kbd>로 바로 멈출 수 있어요. |
+| 창 가장자리에서 시점이 계속 돌아가요 | 포인터를 가운데로 옮겨요. <kbd>[</kbd>와 <kbd>]</kbd>로 감도를 바꾸거나 방향키로 시점을 돌릴 수도 있어요. |
+| SSH에서 화면이 끊겨요 | 창을 줄이거나 글자를 키우면 전송량이 줄어요. 프레임률은 `~/.portal-c/perf.log`에서 확인할 수 있어요. |
+| 게임패드가 반응하지 않아요 | `./portal-c --pad`로 장치와 버튼 입력을 확인해요. WSL2에서는 Windows에 연결한 Xbox 패드도 쓸 수 있어요. |
+| 멀티플레이 서버에 접속이 안 돼요 | 서버가 켜져 있는지, 주소와 포트가 맞는지 확인해요. 버전 오류가 뜨면 두 사람의 게임과 서버를 같은 커밋에서 다시 빌드해요. |
+
+전체 실행 옵션은 `./portal-c --help`와 `./portal-server --help`에서 확인할 수 있어요.
+
+## 설계
+
+### 게임 루프와 화면 출력
+
+```mermaid
+flowchart TD
+    accTitle: 게임 입력부터 터미널 출력까지
+    accDescr: 게임 루프가 입력 스레드의 이벤트나 리플레이 입력을 받아 타이머에 맞춰 물리를 계산해요. 렌더러는 갱신된 상태를 그리고 터미널에는 바뀐 칸만 보내요.
+    Devices["키보드 · 마우스 · 게임패드"] --> Input["입력 스레드"]
+    Input -->|이벤트 큐| Loop["게임 루프"]
+    Timer["timerfd · 초당 60틱"] --> Loop
+    Replay["리플레이 파일"] -.->|재생 시 입력| Loop
+    Loop --> Physics["물리 계산 · 게임 상태 갱신"]
+    Physics -->|게임 상태| View["레이캐스팅 · 블록 문자 변환"]
+    View -->|달라진 칸만 출력| Terminal["터미널 화면"]
+```
+
+물리는 초당 60번 계산해요. 화면은 터미널이 다음 프레임을 받을 준비가 됐을 때 그려요. [게임 루프](client/play.c) · [렌더러](client/view.c)
+
+### 협동 통신
+
+두 사람 모두 같은 서버에 접속해요. 각자의 게임이 움직임을 계산하고, 서버는 스테이지 파일과 플레이어 상태를 중계해요. [방 접속](client/lobby.c) · [중계 서버](server/server.c)
+
+```mermaid
+sequenceDiagram
+    accTitle: 협동 방 생성부터 플레이 중 상태 전달까지
+    accDescr: 두 게임이 같은 서버에 접속해요. 방장이 서버를 통해 팀원에게 스테이지를 보내고, 플레이 중에도 두 사람의 상태가 서버를 거쳐 전달돼요.
+    participant H as 방장
+    participant S as portal-server
+    participant G as 팀원
+    H->>S: 방 열기
+    G->>S: 방 참가
+    H->>S: 스테이지 파일
+    S->>G: 스테이지 파일 전달
+    Note over H,G: 팀원이 준비되면 방장이 시작 신호를 보내요
+    loop 플레이 중
+        H->>S: 방장의 위치 · 포탈 · 상자 상태
+        S->>G: 방장의 상태 전달
+        G->>S: 팀원의 위치 · 포탈 · 상자 상태
+        S->>H: 팀원의 상태 전달
+    end
+```
+
+## 테스트와 기여
+
+| 명령 | 확인할 내용 |
+|---|---|
+| `make test` | 캠페인·협동 스테이지를 자동으로 플레이하고 포탈 물리, 리플레이 재현, 입력과 화질 조절을 확인해요. |
+| `make server-test` | 방을 만들고 팀원을 연결한 뒤 데이터가 잘 오가는지 확인해요. |
+| `make e2e` | 서버 하나와 게임 두 개를 띄워 협동 스테이지 7개를 끝까지 플레이해요. |
+| `make input-e2e` · `make term-e2e` · `make pad-e2e` | 가상 터미널에서 키보드·마우스 입력, 화면 출력, 게임패드 동작을 확인해요. |
+
+작업 브랜치는 `main`에서 만들고 이름은 `Prefix/kebab-case` 형식으로 지어요. 커밋 제목은 Conventional Commits 형식을 따라요. PR을 열기 전에 `make`와 `make test`가 통과하는지 확인해요. [PR 양식](.github/pull_request_template.md)
+
+![](assets/portal-c-footer.webp)
