@@ -9,14 +9,16 @@ game runs under WSL (PORTAL_C_PAD_BRIDGE).
 import base64
 import os
 from pathlib import Path
+import select
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from input_e2e import BACK, FWD, MOVE, RIGHT, ROOT, TURN_LEFT, Terminal  # noqa: E402
+from input_e2e import BACK, FWD, GAME, MOVE, RIGHT, ROOT, TURN_LEFT, Terminal  # noqa: E402
 
 LEFT, TURN_RIGHT, JUMP, FIRE_A, FIRE_B, USE, CLEAR, LOOK_UP, LOOK_DOWN = 4, 32, 64, 128, 256, 512, 1024, 2048, 4096
 LOOK = TURN_LEFT | TURN_RIGHT | LOOK_UP | LOOK_DOWN
@@ -257,7 +259,57 @@ def test_bridge_without_powershell(t, bridge):
     print("windows bridge: one that does not work is tried once; the keyboard goes on working")
 
 
+class Monitor:
+    """portal-c --pad: says on its output what the pad reports."""
+
+    def __init__(self, directory, extra):
+        env = dict(os.environ, HOME=str(directory), PORTAL_C_JOYSTICK=str(Path(directory) / "no-joystick"))
+        env.update(extra)
+        self.proc = subprocess.Popen([str(GAME), "--pad"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, env=env, cwd=ROOT)
+        self.text = ""
+
+    def expect(self, *wanted, timeout=4.0):
+        deadline = time.monotonic() + timeout
+        while not all(w in self.text for w in wanted):
+            left = deadline - time.monotonic()
+            assert left > 0, "--pad did not print %r; it printed:\n%s" % (wanted, self.text)
+            if select.select([self.proc.stdout], [], [], left)[0]:
+                data = os.read(self.proc.stdout.fileno(), 4096)
+                assert data, "--pad ended; it printed:\n" + self.text
+                self.text += data.decode()
+        self.text = ""
+
+    def close(self):
+        self.proc.terminate()
+        self.proc.wait(timeout=2)
+        self.proc.stdout.close()
+
+
+def test_monitor(directory):
+    pad = Device(directory, "js-pad")
+    bridge = Bridge(directory)
+    monitor = Monitor(directory, {"PORTAL_C_JOYSTICK": pad.path, "PORTAL_C_PAD_BRIDGE": bridge.path})
+    try:
+        monitor.expect("joystick devices (/dev/input/js*)    %s: gamepad" % pad.path, "gamepad: gamepad")
+        os.write(pad.fd, js(JS_BUTTON, 0, 1) + js(JS_BUTTON, 0, 0) + js(JS_AXIS, 3, -FULL) + js(JS_BUTTON, 9, 1))
+        monitor.expect("button 0x130 (A) down", "=> jump", "button 0x130 (A) up", "<= jump",
+                       "axis 0x03 (right stick, sideways) -", "=> turn left",
+                       "button 0x13d (left stick pressed) down   - the game has no use for it")
+        os.write(bridge.fd, b"N\r\n")
+        monitor.expect("no Xbox pad is connected to Windows")
+        os.write(bridge.fd, b"P 16384 0 0 0 0 0 0\r\n")
+        monitor.expect("Windows, through powershell.exe      an Xbox pad", "button 0x133 (X) down", "=> blue rift")
+        pad.unplug()
+        monitor.expect("gamepad: Xbox pad (Windows)", "<= turn left")
+    finally:
+        monitor.close()
+    print("--pad: says where a pad was found, what it reports and what that does")
+
+
 def main():
+    with tempfile.TemporaryDirectory(prefix="pad-e2e-", dir=ROOT) as directory:
+        test_monitor(directory)
     for mute, test in ((False, test_windows_bridge), (True, test_bridge_without_powershell)):
         terminal = None
         with tempfile.TemporaryDirectory(prefix="pad-e2e-", dir=ROOT) as directory:
