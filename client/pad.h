@@ -53,8 +53,21 @@ enum { PAD_EV_AXES = 64 };
 
 void pad_ev_event(Pad *p, const PadRange *range, int type, int code, int value, PadEmit emit); /* a struct input_event */
 
+/* The pad as Windows sees it (XInput), for a game that runs under WSL: the
+ * bridge (see pad.c) writes a line whenever something changes,
+ *     P buttons left-trigger right-trigger left-x left-y right-x right-y
+ * in XInput's own terms (the button word, sticks -32768 .. 32767 with up
+ * positive), or  N  when no pad is connected there. */
+typedef struct {
+    Pad pad;
+    bool on;          /* Windows has a pad */
+    unsigned buttons; /* the button word of the last line */
+} PadWin;
+
+bool pad_win_line(PadWin *w, const char *line, PadEmit emit); /* false: not a line of the bridge */
+
 /* ---- the devices (input thread) ----------------------------------------- */
-enum { PAD_FDS = 1 }; /* how many descriptors a pad can ask poll() to watch */
+enum { PAD_FDS = 2 }; /* how many descriptors a pad can ask poll() to watch */
 
 void        pad_start(PadEmit emit);
 int         pad_pollfds(struct pollfd *pfd);               /* fills in up to PAD_FDS entries, returns how many */

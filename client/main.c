@@ -29,7 +29,9 @@ static void usage(const char *argv0)
            "co-op needs a server both players can reach: run ./portal-server on any machine\n"
            "data directory: ~/.portal-c  (records.dat, levels/, replays/)\n"
            "gamepad: the first one among /dev/input/js* and /dev/input/event*\n"
-           "         (PORTAL_C_JOYSTICK=/dev/input/... names another)\n",
+           "         (PORTAL_C_JOYSTICK=/dev/input/... names another);\n"
+           "         under WSL also the Xbox pad that Windows has, read through powershell.exe\n"
+           "         (PORTAL_C_PAD_BRIDGE=off: do not)\n",
            APP_VERSION, argv0);
 }
 
