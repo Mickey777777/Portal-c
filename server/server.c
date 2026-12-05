@@ -66,7 +66,7 @@ typedef struct Conn {
     struct Conn *next;
 } Conn;
 
-static Conn *g_conns;
+static Conn *g_conns, **g_tail = &g_conns; /* oldest first: who waits longest is listed first */
 static int g_ep = -1, g_nconn, g_ndead, g_online, g_playing;
 static int g_max = 256, g_per_addr = 64, g_hello_timeout = 10, g_stall = 30;
 static uint16_t g_last_room;
@@ -447,8 +447,8 @@ static void accept_all(int lfd)
         c->born = c->moved = mono_s();
         c->ip = a.sin_addr.s_addr;
         inet_ntop(AF_INET, &a.sin_addr, c->addr, sizeof c->addr);
-        c->next = g_conns;
-        g_conns = c;
+        *g_tail = c;
+        g_tail = &c->next;
         g_nconn++;
     }
 }
@@ -464,16 +464,19 @@ static void sweep(void)
         if ((c->state == ST_HELLO && now - c->born > g_hello_timeout) || (c->nout && now - c->moved > g_stall))
             conn_close(c);
     }
-    for (Conn **pp = &g_conns; g_ndead && *pp;) {
-        Conn *c = *pp;
+    if (!g_ndead)
+        return;
+    g_tail = &g_conns;
+    while (*g_tail) {
+        Conn *c = *g_tail;
         if (c->fd < 0) {
-            *pp = c->next;
+            *g_tail = c->next;
             free(c);
-            g_ndead--;
         } else {
-            pp = &c->next;
+            g_tail = &c->next;
         }
     }
+    g_ndead = 0;
 }
 
 static int listen_on(int port)
