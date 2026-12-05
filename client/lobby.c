@@ -508,7 +508,7 @@ void lobby_join(const char *who)
         }
         if (r == 1) {
             int n = match_rooms(&m, rooms, LOBBY_MAX_ROOMS, &playing), i = 0;
-            while (i < n && who && strcmp(who, rooms[i].name) != 0)
+            while (i < n && who && strncmp(who, rooms[i].name, NAME_CAP - 1) != 0) /* names are cut on the wire */
                 i++;
             if (i < n) {
                 join_room(&m, rooms[i].id, true);
