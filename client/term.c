@@ -75,14 +75,17 @@ static volatile sig_atomic_t g_sync; /* synchronized output (mode 2026): 0 not k
  *
  * A terminal that was asked for pixels and then does not say "on" (or says
  * nothing) may have switched all the same: it is told to go back to cells
- * (PX_UNDO) - pixels read as cells put the pointer at the far edge for good,
- * and the middle of the window somewhere near its top left corner. */
+ * (PX_UNDO).  And whatever the reason, a report that is read as cells and lies
+ * beyond the window is no place in it: it is dropped and the terminal told
+ * again - pixels read as cells put the pointer at the far edge for good, and
+ * the middle of the window somewhere near its top left corner. */
 enum { PX_ASK, PX_NO, PX_KNOWN, PX_ASKED, PX_ON, PX_UNDO };
 static const char SEQ_PX_ASK[] = "\x1b[?1016$p\x1b[16t";  /* known?  and how big is a cell? */
 static const char SEQ_PX_ON[] = "\x1b[?1016h\x1b[?1016$p"; /* on - and is it on now?          */
 static const char SEQ_PX_OFF[] = "\x1b[?1016l\x1b[?1006h"; /* cells again, in the same notation as before */
 #define PX_WAIT_MS 1000 /* how long the answer to "is it on now?" may take */
 static volatile sig_atomic_t g_px = PX_ASK;
+static volatile sig_atomic_t g_px_stray;                /* a report beyond the window came while cells are read */
 static uint64_t g_px_at;                                /* when the last request went out (main thread) */
 static volatile sig_atomic_t g_cell_w, g_cell_h; /* pixels per cell, from CSI 16 t (0 = no answer)  */
 static volatile sig_atomic_t g_ws_cw, g_ws_ch;   /* ... from the window size in pixels (TIOCGWINSZ) */
@@ -123,7 +126,7 @@ void term_cell_report(int h, int w) /* answer to CSI 16 t (input thread) */
     }
 }
 
-void term_mouse_pos(int x, int y, float *fx, float *fy)
+bool term_mouse_pos(int x, int y, float *fx, float *fy)
 {
     if (x > g_far_x)
         g_far_x = x;
@@ -133,12 +136,16 @@ void term_mouse_pos(int x, int y, float *fx, float *fy)
     if (g_px == PX_ON && cw > 0 && ch > 0) {
         *fx = ((float)x - 0.5f) / (float)cw;
         *fy = ((float)y - 0.5f) / (float)ch;
+    } else if (x > scr_w + 1 || y > scr_h + 1) { /* cells are 1 .. width: this is something else */
+        g_px_stray = 1;
+        return false;
     } else { /* the middle of the cell */
         *fx = (float)x - 0.5f;
         *fy = (float)y - 0.5f;
     }
     *fx = *fx < 0.0f ? 0.0f : *fx;
     *fy = *fy < 0.0f ? 0.0f : *fy;
+    return true;
 }
 
 /* Once per frame (main thread): the next step towards mouse reports in pixels -
@@ -157,7 +164,12 @@ static void pixels_poll(void)
         g_px = PX_NO;
         g_px_at = now;
         seq = SEQ_PX_OFF;
+    } else if (g_px_stray && g_px != PX_ON && g_px != PX_ASKED && now - g_px_at > PX_WAIT_MS) {
+        g_px_at = now; /* (not more often than that: the reports on their way are still pixels) */
+        seq = SEQ_PX_OFF;
     }
+    if (g_px != PX_ASKED)
+        g_px_stray = 0;
     if (!seq)
         return;
     pthread_mutex_lock(&g_out_mu);
