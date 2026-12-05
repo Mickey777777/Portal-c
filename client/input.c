@@ -1,28 +1,25 @@
 /*
  * input.c - input thread.
  *
- * A pthread multiplexes stdin, an optional Linux joystick device and a
+ * A pthread multiplexes stdin, an optional gamepad (pad.c) and a
  * shutdown pipe with poll(2).  Raw bytes are decoded into key / mouse
  * events (xterm SGR mouse protocol) and pushed into a ring buffer guarded by
  * a mutex + condition variable, which the game and menu loops consume.
  *
- * System calls: poll, read, pipe, open, close, stat, ioctl(JSIOCGNAME),
- *               clock_gettime, write
+ * System calls: poll, read, pipe, close, clock_gettime, write
  */
 #include "input.h"
+#include "pad.h"
 #include "term.h"
 
 #include <errno.h>
 #include <fcntl.h>
-#include <linux/joystick.h>
 #include <math.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/ioctl.h>
-#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -36,13 +33,6 @@ static pthread_t g_th;
 static int g_stop_pipe[2] = { -1, -1 };
 static bool g_running;
 
-/* joystick state (only touched by the input thread, except js_name) */
-static int js_fd = -1;
-static uint64_t js_next_try;
-static int js_hdir, js_vdir, js_tdir, js_ldir;
-static int js_axis[8];
-static char js_name[64];
-static volatile bool js_on;
 volatile bool g_kitty_ok; /* terminal answered the kitty protocol query */
 volatile bool g_win32_ok; /* win32-input-mode is on, or one of its key reports arrived */
 volatile int g_clicks[4]; /* mouse presses received: left, middle, right, Ctrl+left */
@@ -113,6 +103,7 @@ static void push_key_act(int k, int act)
     push_key_source(k, act, false);
 }
 
+/* the gamepad (pad.c) */
 static void push_gamepad_act(int k, int act)
 {
     push_key_source(k, act, true);
@@ -163,7 +154,7 @@ void input_flush(void)
 
 const char *input_joystick(void)
 {
-    return js_on ? js_name : NULL;
+    return pad_name();
 }
 
 /* ---- escape sequence decoding ----------------------------------------- */
@@ -586,97 +577,6 @@ static void parse(Stream *s, uint64_t idle)
         s->waited = false;
 }
 
-/* ---- Linux joystick API (/dev/input/jsN) ------------------------------ */
-
-static void js_try_open(void)
-{
-    uint64_t t = mono_ms();
-    if (js_fd >= 0 || t < js_next_try)
-        return;
-    js_next_try = t + 2000; /* hot-plug: retry every 2 s */
-    const char *dev = getenv("PORTAL_C_JOYSTICK");
-    if (!dev)
-        dev = "/dev/input/js0";
-    struct stat st;
-    if (stat(dev, &st) < 0 || !S_ISCHR(st.st_mode))
-        return;
-    int fd = open(dev, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0)
-        return;
-    char name[64] = "gamepad";
-    if (ioctl(fd, JSIOCGNAME(sizeof name), name) < 0)
-        snprintf(name, sizeof name, "gamepad");
-    name[sizeof name - 1] = '\0';
-    memcpy(js_name, name, sizeof js_name);
-    js_fd = fd;
-    js_hdir = js_vdir = js_tdir = js_ldir = 0;
-    js_on = true;
-}
-
-static int axis_dir(int v)
-{
-    return v < -16000 ? -1 : v > 16000 ? 1 : 0;
-}
-
-static void js_direction(int *previous, int d, int negative, int positive)
-{
-    if (d == *previous)
-        return;
-    if (*previous)
-        push_gamepad_act(*previous < 0 ? negative : positive, 3);
-    if (d)
-        push_gamepad_act(d < 0 ? negative : positive, 1);
-    *previous = d;
-}
-
-static void js_read(void)
-{
-    struct js_event e;
-    for (;;) {
-        ssize_t k = read(js_fd, &e, sizeof e);
-        if (k != (ssize_t)sizeof e) {
-            if (k < 0 && (errno == EAGAIN || errno == EINTR))
-                return;
-            close(js_fd); /* unplugged */
-            js_fd = -1;
-            js_on = false;
-            js_direction(&js_hdir, 0, K_STRAFE_L, K_STRAFE_R);
-            js_direction(&js_vdir, 0, 'w', 's');
-            js_direction(&js_tdir, 0, K_LEFT, K_RIGHT);
-            js_direction(&js_ldir, 0, K_UP, K_DOWN);
-            return;
-        }
-        if (e.type & JS_EVENT_INIT)
-            continue;
-        if (e.type == JS_EVENT_BUTTON) {
-            /* A=jump  B=orange  X=blue  Y=grab  LB=clear  RB=blue  Back=restart  Start=menu */
-            static const int map[] = { ' ', 'x', 'z', 'e', 'c', 'z', 'r', K_ESC, K_ENTER };
-            if (e.number < sizeof map / sizeof *map)
-                push_gamepad_act(map[e.number], e.value ? 1 : 3);
-        } else if (e.type == JS_EVENT_AXIS) {
-            int v = e.value;
-            if (e.number < 8)
-                js_axis[e.number] = v;
-            int d = axis_dir(v);
-            if (e.number == 0 || e.number == 6) { /* strafe */
-                js_direction(&js_hdir, d, K_STRAFE_L, K_STRAFE_R);
-            } else if (e.number == 1 || e.number == 7) { /* forward / back (menus: up / down) */
-                js_direction(&js_vdir, d, 'w', 's');
-            } else if (e.number == 4) { /* right stick vertical: look up / down */
-                js_direction(&js_ldir, d, K_UP, K_DOWN);
-            } else if (e.number == 3) { /* right stick: turn */
-                js_direction(&js_tdir, d, K_LEFT, K_RIGHT);
-            }
-        }
-    }
-}
-
-/* Hot-plug check; sticks report press/release so no auto-repeat is needed. */
-static void js_tick(void)
-{
-    js_try_open();
-}
-
 /* ---- the thread -------------------------------------------------------- */
 
 static void *input_thread(void *arg)
@@ -685,16 +585,12 @@ static void *input_thread(void *arg)
     Stream *in = &g_wire;
     bool asked = false; /* the terminal was asked to say something after the pending ESC */
     for (;;) {
-        struct pollfd pfd[3];
-        int n = 0, jsi = -1;
-        pfd[n++] = (struct pollfd){ .fd = STDIN_FILENO, .events = POLLIN };
-        pfd[n++] = (struct pollfd){ .fd = g_stop_pipe[0], .events = POLLIN };
-        if (js_fd >= 0) {
-            jsi = n;
-            pfd[n++] = (struct pollfd){ .fd = js_fd, .events = POLLIN };
-        }
+        struct pollfd pfd[2 + PAD_FDS];
+        pfd[0] = (struct pollfd){ .fd = STDIN_FILENO, .events = POLLIN };
+        pfd[1] = (struct pollfd){ .fd = g_stop_pipe[0], .events = POLLIN };
+        int pads = pad_pollfds(pfd + 2);
         int timeout = in->n || g_text.n ? 30 : 500;
-        int r = poll(pfd, (nfds_t)n, timeout);
+        int r = poll(pfd, (nfds_t)(2 + pads), timeout);
         if (r < 0) {
             if (errno == EINTR)
                 continue;
@@ -731,9 +627,7 @@ static void *input_thread(void *arg)
         } else {
             asked = false;
         }
-        if (jsi >= 0 && (pfd[jsi].revents & (POLLIN | POLLERR | POLLHUP)))
-            js_read();
-        js_tick();
+        pad_service(pfd + 2, r > 0 ? pads : 0);
     }
     return NULL;
 }
@@ -744,6 +638,7 @@ int input_start(void)
         return 0;
     if (pipe(g_stop_pipe) < 0)
         return -1;
+    pad_start(push_gamepad_act);
     if (pthread_create(&g_th, NULL, input_thread, NULL) != 0)
         return -1;
     g_running = true;
@@ -759,8 +654,6 @@ void input_stop(void)
     pthread_join(g_th, NULL);
     close(g_stop_pipe[0]);
     close(g_stop_pipe[1]);
-    if (js_fd >= 0)
-        close(js_fd);
-    js_fd = -1;
+    pad_stop();
     g_running = false;
 }
