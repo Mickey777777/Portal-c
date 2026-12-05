@@ -71,11 +71,19 @@ static volatile sig_atomic_t g_sync; /* synchronized output (mode 2026): 0 not k
  * mode is switched on only once the terminal said it knows it and the size of
  * a cell is known (answer to CSI 16 t, else the window's pixel size), and the
  * reports are read as pixels only once it said the mode is on.  The request
- * and that question go out together, so no report can come in between. */
-enum { PX_ASK, PX_NO, PX_KNOWN, PX_ASKED, PX_ON };
+ * and that question go out together, so no report can come in between.
+ *
+ * A terminal that was asked for pixels and then does not say "on" (or says
+ * nothing) may have switched all the same: it is told to go back to cells
+ * (PX_UNDO) - pixels read as cells put the pointer at the far edge for good,
+ * and the middle of the window somewhere near its top left corner. */
+enum { PX_ASK, PX_NO, PX_KNOWN, PX_ASKED, PX_ON, PX_UNDO };
 static const char SEQ_PX_ASK[] = "\x1b[?1016$p\x1b[16t";  /* known?  and how big is a cell? */
 static const char SEQ_PX_ON[] = "\x1b[?1016h\x1b[?1016$p"; /* on - and is it on now?          */
+static const char SEQ_PX_OFF[] = "\x1b[?1016l\x1b[?1006h"; /* cells again, in the same notation as before */
+#define PX_WAIT_MS 1000 /* how long the answer to "is it on now?" may take */
 static volatile sig_atomic_t g_px = PX_ASK;
+static uint64_t g_px_at;                                /* when the last request went out (main thread) */
 static volatile sig_atomic_t g_cell_w, g_cell_h; /* pixels per cell, from CSI 16 t (0 = no answer)  */
 static volatile sig_atomic_t g_ws_cw, g_ws_ch;   /* ... from the window size in pixels (TIOCGWINSZ) */
 static volatile sig_atomic_t g_far_x, g_far_y;   /* the largest coordinates a report carried, as they came */
@@ -103,7 +111,7 @@ void term_mode_report(int mode, int value) /* answer to "is mode N known?" (inpu
          * switches all the same: it could never tell us that it did. */
         g_px = value >= 1 && value <= 3 ? PX_KNOWN : PX_NO;
     } else if (mode == 1016 && g_px == PX_ASKED) {
-        g_px = value == 1 || value == 3 ? PX_ON : PX_NO;
+        g_px = value == 1 || value == 3 ? PX_ON : PX_UNDO;
     }
 }
 
@@ -133,14 +141,27 @@ void term_mouse_pos(int x, int y, float *fx, float *fy)
     *fy = *fy < 0.0f ? 0.0f : *fy;
 }
 
-/* The terminal knows mode 1016 and the size of a cell is known: ask for it (main thread). */
-static void pixels_on(void)
+/* Once per frame (main thread): the next step towards mouse reports in pixels -
+ * or back to cells, when the terminal does not go along (see above). */
+static void pixels_poll(void)
 {
-    if (g_px != PX_KNOWN || !g_mouse || !(g_cell_w || g_ws_cw))
+    if (!g_mouse)
         return;
-    g_px = PX_ASKED;
+    const char *seq = NULL;
+    uint64_t now = mono_ms();
+    if (g_px == PX_KNOWN && (g_cell_w || g_ws_cw)) { /* it knows the mode, and the size of a cell is known */
+        g_px = PX_ASKED;
+        g_px_at = now;
+        seq = SEQ_PX_ON;
+    } else if (g_px == PX_UNDO || (g_px == PX_ASKED && now - g_px_at > PX_WAIT_MS)) {
+        g_px = PX_NO;
+        g_px_at = now;
+        seq = SEQ_PX_OFF;
+    }
+    if (!seq)
+        return;
     pthread_mutex_lock(&g_out_mu);
-    write_all(STDOUT_FILENO, SEQ_PX_ON, sizeof SEQ_PX_ON - 1);
+    write_all(STDOUT_FILENO, seq, strlen(seq));
     pthread_mutex_unlock(&g_out_mu);
 }
 
@@ -802,7 +823,7 @@ static void out_run(uint32_t ch, int n)
 
 void scr_flush(void)
 {
-    pixels_on();
+    pixels_poll();
     g_outlen = 0;
     /* synchronized output (DEC mode 2026): the terminal shows the frame only
      * when it is complete - no tearing.  Terminals without it ignore this. */
