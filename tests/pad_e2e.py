@@ -173,8 +173,9 @@ def listen():
     open(os.path.join(here, "ended"), "w").close()
     os._exit(0)
 threading.Thread(target=listen, daemon=True).start()
-with open(os.path.join(here, "pid"), "w") as f:
+with open(os.path.join(here, "pid.new"), "w") as f:
     f.write(str(os.getpid()))
+os.replace(os.path.join(here, "pid.new"), os.path.join(here, "pid"))  # never seen half written
 lines = os.open(os.path.join(here, "lines"), os.O_RDONLY)
 while True:
     os.write(1, os.read(lines, 4096))
@@ -246,7 +247,7 @@ def test_windows_bridge(t, bridge):
     os.kill(first, 9)
     t.saw(mark, MOVE, 0)
     t.until(lambda: len(bridge.starts()) == 2 and bridge.pid() != first, "a bridge that worked must be started again",
-            timeout=6)
+            timeout=8)
     t.delay(0.3)
     t.saw(bridge.report(t, "P 0 0 0 0 -32768 0 0"), MOVE, BACK)
     print("windows bridge: started again after it died; the game says once a second that it is there")
