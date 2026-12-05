@@ -229,6 +229,55 @@ static void test_js_right_stick_on_z(void)
     GOT("+right", "... also after the pad was gone for a while");
 }
 
+/* An event device says how far its axes go; a stick at rest is in the middle. */
+static void test_event_device(void)
+{
+    static PadRange range[PAD_EV_AXES];
+    Pad pad = { 0 };
+    range[ABS_X] = range[ABS_Y] = range[ABS_RX] = range[ABS_RY] = (PadRange){ -32768, 32767 }; /* Xbox pad */
+    range[ABS_HAT0X] = range[ABS_HAT0Y] = (PadRange){ -1, 1 };
+    range[ABS_Z] = range[ABS_RZ] = (PadRange){ 0, 255 };
+    pad_ev_event(&pad, range, EV_ABS, ABS_X, 0, emit);
+    pad_ev_event(&pad, range, EV_ABS, ABS_Z, 0, emit);
+    pad_ev_event(&pad, range, EV_ABS, ABS_Z, 255, emit);
+    GOT("", "Xbox pad: stick in the middle, trigger pulled");
+    pad_ev_event(&pad, range, EV_ABS, ABS_X, -32768, emit);
+    pad_ev_event(&pad, range, EV_ABS, ABS_X, 32767, emit);
+    pad_ev_event(&pad, range, EV_ABS, ABS_X, 0, emit);
+    GOT("+strafeL -strafeL +strafeR -strafeR", "Xbox pad: left stick from end to end");
+    pad_ev_event(&pad, range, EV_ABS, ABS_HAT0Y, -1, emit);
+    pad_ev_event(&pad, range, EV_ABS, ABS_HAT0Y, 1, emit);
+    pad_ev_event(&pad, range, EV_ABS, ABS_HAT0Y, 0, emit);
+    GOT("+w -w +s -s", "direction pad: -1, 0, 1");
+    pad_ev_event(&pad, range, EV_KEY, BTN_SOUTH, 1, emit);
+    pad_ev_event(&pad, range, EV_KEY, BTN_SOUTH, 2, emit);
+    pad_ev_event(&pad, range, EV_KEY, BTN_SOUTH, 0, emit);
+    GOT("+space -space", "button down, repeating, up");
+    pad_ev_event(&pad, range, EV_SYN, 0, 0, emit);
+    pad_ev_event(&pad, range, EV_MSC, 4, 589825, emit);
+    pad_ev_event(&pad, range, EV_ABS, 0x3f, 1, emit);
+    pad_ev_event(&pad, range, EV_ABS, 500, 1, emit);
+    GOT("", "reports that are not about buttons or sticks");
+
+    /* a pad whose sticks go from 0 to 255 and rest at 128 */
+    range[ABS_X] = range[ABS_Y] = range[ABS_RX] = range[ABS_RY] = (PadRange){ 0, 255 };
+    pad_ev_event(&pad, range, EV_ABS, ABS_RX, 128, emit);
+    pad_ev_event(&pad, range, EV_ABS, ABS_RY, 127, emit);
+    GOT("", "0 .. 255: at rest in the middle");
+    pad_ev_event(&pad, range, EV_ABS, ABS_RX, 0, emit);
+    pad_ev_event(&pad, range, EV_ABS, ABS_RX, 255, emit);
+    pad_ev_event(&pad, range, EV_ABS, ABS_RX, 128, emit);
+    GOT("+left -left +right -right", "0 .. 255: right stick from end to end");
+
+    /* a device that does not say: sticks are taken as they are, the direction pad as -1, 0, 1 */
+    memset(range, 0, sizeof range);
+    pad_ev_event(&pad, range, EV_ABS, ABS_Y, -32768, emit);
+    pad_ev_event(&pad, range, EV_ABS, ABS_Y, 0, emit);
+    pad_ev_event(&pad, range, EV_ABS, ABS_HAT0X, 1, emit);
+    pad_ev_event(&pad, range, EV_ABS, ABS_HAT0X, 0, emit);
+    GOT("+w -w +strafeR -strafeR", "range not known");
+}
+
 int main(void)
 {
     test_buttons();
@@ -238,6 +287,7 @@ int main(void)
     test_js_xbox();
     test_js_playstation();
     test_js_right_stick_on_z();
+    test_event_device();
     if (failures)
         printf("gamepad: %d FAILED\n", failures);
     else
