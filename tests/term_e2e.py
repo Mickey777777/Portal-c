@@ -32,7 +32,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 GAME = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / "portal-c").resolve()
-COLS, ROWS = 100, 30
+COLS, ROWS = 170, 50
 FRAME = re.compile(rb"\x1b\[\?2026h.*?\x1b\[\?2026l", re.S)  # what lies between frames is not picture
 
 

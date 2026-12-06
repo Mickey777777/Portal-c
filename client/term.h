@@ -22,6 +22,8 @@ typedef struct {
     uint8_t at;
 } Cell;
 
+enum { TERM_MIN_COLS = 170, TERM_MIN_ROWS = 50 };
+extern int term_cols, term_rows; /* reported window size, before renderer limits */
 extern int scr_w, scr_h;
 extern bool g_ascii;     /* --ascii: never emit non-ASCII glyphs     */
 extern bool g_mouse;     /* --no-mouse disables mouse reporting      */

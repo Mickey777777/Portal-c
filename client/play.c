@@ -311,15 +311,14 @@ static void draw_menu(const char *title, const char *const *items, int n, int se
  * terminal reports its size.
  */
 #define SQUEEZE_SPAN 0.40f /* a window this much narrower than at its widest joins the bridge */
-#define SQUEEZE_COLS 20    /* term.c never reports fewer columns than this */
 
 static float squeeze_of(int cols, int widest)
 {
-    float span = (float)widest * SQUEEZE_SPAN, room = (float)(widest - SQUEEZE_COLS);
+    if (cols <= TERM_MIN_COLS)
+        return 1.0f; /* the clamp can fully close at the smallest playable width */
+    float span = (float)widest * SQUEEZE_SPAN, room = (float)(widest - TERM_MIN_COLS);
     if (span > room)
         span = room; /* a small window cannot give up more than it has */
-    if (span < 1.0f)
-        return 0.0f;
     float s = (float)(widest - cols) / span;
     return s < 0.0f ? 0.0f : s > 1.0f ? 1.0f : s;
 }
@@ -561,6 +560,7 @@ PlayResult play_level(const PlayOpts *o)
     const bool squeezes = coop || o->mode == PM_TEST; /* not where a run is recorded: a replay knows nothing of windows */
     int widest = scr_w, on_plate = 0;
     uint64_t last_echo = 0;
+    bool waiting_for_size = false;
     bool pending_restart = false;
     CoopHud ch;
     NetView *nv = coop ? malloc(sizeof *nv) : NULL;
@@ -609,6 +609,28 @@ PlayResult play_level(const PlayOpts *o)
             if ((pfd[1].revents & POLLIN) && read(pfd[1].fd, &acks, sizeof acks) < 0)
                 acks = 0;
         }
+        /* Keep the link alive even when both players are at the resize notice. */
+        uint64_t poll_time = mono_ms();
+        if (coop && !ch.lost && poll_time - last_echo >= 1000) {
+            net_send_echo(o->net);
+            last_echo = poll_time;
+        }
+        UiSize size = ui_check_size();
+        if (size == UI_SIZE_SMALL) {
+            Event ignored;
+            while (ui_get_raw(&ignored, 0)) {}
+            waiting_for_size = true;
+            continue; /* the timer was drained above, so paused ticks never accrue */
+        }
+        if (waiting_for_size) {
+            clear_controls(&keys, &pend);
+            look_away();
+            input_flush();
+            exp = 0;
+            frames_sec = bytes_sec = 0;
+            fps_start = poll_time;
+            waiting_for_size = false;
+        }
         /* ---------- co-op: what the network thread received ---------- */
         bool coop_restart = pending_restart; /* set by the menu, R on the result screen, or the partner */
         pending_restart = false;
@@ -620,10 +642,6 @@ PlayResult play_level(const PlayOpts *o)
             if (!ch.lost && (!nv->connected || now - nv->last_rx > LINK_TIMEOUT_MS)) {
                 ch.lost = true;
                 paused = help = false;
-            }
-            if (now - last_echo >= 1000 && !ch.lost) {
-                net_send_echo(o->net);
-                last_echo = now;
             }
             if (nv->level_ready && !ch.host) { /* the host moved on to the next chamber */
                 result = PR_NEXT;
@@ -1013,7 +1031,7 @@ PlayResult play_level(const PlayOpts *o)
 
         /* ---------- render: one frame per new state the terminal is ready for ---------- */
         uint64_t now = mono_ms();
-        bool resized = term_check_resize();
+        bool resized = size == UI_SIZE_CHANGED;
         if (!resized && (anim == last_anim_drawn || now - last_draw < (uint64_t)frame_ms))
             continue; /* nothing new since the last frame */
         if (!resized && g_div > 1 && anim - last_anim_drawn < (uint32_t)g_div)

@@ -24,6 +24,7 @@
 #include <unistd.h>
 
 int scr_w = 80, scr_h = 24;
+int term_cols = 80, term_rows = 24;
 bool g_ascii = false;
 bool g_mouse = true;
 bool g_truecolor = true;
@@ -265,23 +266,19 @@ static void on_fatal(int sig)
     raise(sig);
 }
 
-static void query_size(void)
+static bool query_size(void)
 {
     struct winsize ws;
-    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0) {
-        scr_w = ws.ws_col;
-        scr_h = ws.ws_row;
-        g_ws_cw = ws.ws_xpixel / ws.ws_col; /* 0 where the terminal does not tell */
-        g_ws_ch = ws.ws_ypixel / ws.ws_row;
-    }
-    if (scr_w < 20)
-        scr_w = 20;
-    if (scr_w > 500)
-        scr_w = 500;
-    if (scr_h < 8)
-        scr_h = 8;
-    if (scr_h > 200)
-        scr_h = 200;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) < 0)
+        return false;
+    bool changed = term_cols != ws.ws_col || term_rows != ws.ws_row;
+    term_cols = ws.ws_col;
+    term_rows = ws.ws_row;
+    g_ws_cw = term_cols ? ws.ws_xpixel / term_cols : 0;
+    g_ws_ch = term_rows ? ws.ws_ypixel / term_rows : 0;
+    scr_w = term_cols < 1 ? 1 : term_cols > 500 ? 500 : term_cols;
+    scr_h = term_rows < 1 ? 1 : term_rows > 200 ? 200 : term_rows;
+    return changed;
 }
 
 void scr_invalidate(void)
@@ -354,16 +351,21 @@ void term_suspend(void)
     term_restore();
     kill(getpid(), SIGSTOP);
     raw_on();
-    query_size();
-    alloc_buffers();
+    g_winch = 1;
 }
 
 bool term_check_resize(void)
 {
-    if (!g_winch)
+    /* Some PTY hosts change the window size without delivering SIGWINCH. */
+    static uint64_t next_check;
+    uint64_t now = mono_ms();
+    bool signaled = g_winch;
+    if (!signaled && now < next_check)
         return false;
     g_winch = 0;
-    query_size();
+    next_check = now + 250;
+    if (!query_size() && !signaled)
+        return false;
     alloc_buffers();
     if (g_px == PX_ON || g_px == PX_ASKED) { /* a bigger font has bigger cells */
         pthread_mutex_lock(&g_out_mu);

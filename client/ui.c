@@ -25,12 +25,67 @@ bool ui_get_raw(Event *ev, int timeout_ms)
     return true;
 }
 
+static void resize_notice(void)
+{
+    char current[48], required[48];
+    if (scr_w < 54 || scr_h < 14) {
+        snprintf(required, sizeof required, "%dx%d minimum", TERM_MIN_COLS, TERM_MIN_ROWS);
+        snprintf(current, sizeof current, "%dx%d current", term_cols, term_rows);
+        scr_clear(INK);
+        int y = scr_h > 3 ? (scr_h - 3) / 2 : 0;
+        if (scr_h >= 3)
+            menu_text(0, y++, scr_w, "Resize terminal", AMBER, INK, AT_BOLD);
+        menu_text(0, y++, scr_w, required, PAPER, INK, AT_BOLD);
+        menu_text(0, y, scr_w, current, ICE, INK, 0);
+    } else {
+        MenuFrame frame = menu_frame("DISPLAY", NULL, "Ctrl-C  Quit");
+        int w = 50, x = (scr_w - w) / 2, y = (frame.top + frame.bottom - 6) / 2;
+        snprintf(current, sizeof current, "Current    %d columns x %d rows", term_cols, term_rows);
+        snprintf(required, sizeof required, "Minimum    %d columns x %d rows", TERM_MIN_COLS, TERM_MIN_ROWS);
+        scr_fill(x, y, w, 1, ' ', INK, PAPER);
+        scr_put(x, y, ' ', INK, AMBER, 0);
+        scr_text(x + 2, y, "RESIZE TERMINAL", INK, PAPER, AT_BOLD);
+        scr_fill(x, y + 1, w, 6, ' ', PAPER, SLATE);
+        scr_text(x + 2, y + 2, current, AMBER, SLATE, 0);
+        scr_text(x + 2, y + 3, required, PAPER, SLATE, AT_BOLD);
+        scr_text(x + 2, y + 5, "Enlarge the window or reduce the font size.", MUTED, SLATE, 0);
+    }
+    scr_flush();
+}
+
+UiSize ui_check_size(void)
+{
+    static bool showing_notice;
+    bool changed = term_check_resize();
+    if (term_cols < TERM_MIN_COLS || term_rows < TERM_MIN_ROWS) {
+        if (!showing_notice || changed)
+            resize_notice();
+        showing_notice = true;
+        return UI_SIZE_SMALL;
+    }
+    showing_notice = false;
+    return changed ? UI_SIZE_CHANGED : UI_SIZE_READY;
+}
+
+bool ui_wait_for_size(void)
+{
+    UiSize size = ui_check_size();
+    if (size != UI_SIZE_SMALL)
+        return size == UI_SIZE_CHANGED;
+    Event ignored;
+    do {
+        ui_get_raw(&ignored, 50); /* keep Ctrl-C and Ctrl-Z available */
+    } while (ui_check_size() == UI_SIZE_SMALL);
+    input_flush();
+    return true;
+}
+
 bool ui_get(Event *ev, int timeout_ms)
 {
-    term_check_resize();
-    if (!ui_get_raw(ev, timeout_ms))
+    if (ui_wait_for_size())
         return false;
-    return !(ev->type == EV_KEY && ev->act == 3);
+    bool got = ui_get_raw(ev, timeout_ms);
+    return !ui_wait_for_size() && got && !(ev->type == EV_KEY && ev->act == 3);
 }
 
 void ui_panel(int x, int y, int w, int h, const char *title, uint32_t fg)
