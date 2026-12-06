@@ -4,6 +4,7 @@
 #   make client     portal-c        the game; runs on each player's own machine
 #   make server     portal-server   where two players find each other for co-op
 
+WINCC   ?= x86_64-w64-mingw32-gcc
 CC      ?= gcc
 CFLAGS  ?= -O2 -g
 CFLAGS  += -std=c11 -Wall -Wextra -Wno-format-truncation -D_GNU_SOURCE -pthread -Icommon
@@ -29,12 +30,25 @@ PAD_TEST  := $(OBJDIR)/padtest
 TEST_OBJS := $(OBJDIR)/simtest.o $(COBJDIR)/game.o $(COBJDIR)/level.o $(COBJDIR)/util.o \
              $(COBJDIR)/replay.o $(COBJDIR)/records.o $(COBJDIR)/coop.o $(COBJDIR)/look.o
 
-.PHONY: all client server clean run test server-test input-e2e pad-e2e term-e2e e2e lines FORCE
+.PHONY: all client wsl-pad server clean run test server-test input-e2e pad-e2e term-e2e e2e lines FORCE
 
 all: client server
 
 client: $(CLIENT)
 	@echo "built $(CLIENT)"
+
+# The ordinary Linux build needs only a native C compiler.
+# On WSL, include the helper in a regular client build when MinGW is installed.
+ifneq ($(WSL_DISTRO_NAME),)
+ifneq ($(shell command -v $(firstword $(WINCC)) 2>/dev/null),)
+client: portal-pad.exe
+endif
+endif
+
+wsl-pad: $(CLIENT) portal-pad.exe
+
+portal-pad.exe: windows/pad.c
+	$(WINCC) -std=c11 -O2 -Wall -Wextra -o $@ $< -lxinput9_1_0
 
 server: $(SERVER)
 	@echo "built $(SERVER)"
@@ -111,6 +125,6 @@ lines:
 	       if ($$0 ~ /^[ \t]*\*/) next; if ($$0 ~ /^[ \t]*$$/) next; n++ } END { print n " lines of code (no comments/blank)" }'
 
 clean:
-	rm -rf $(OBJDIR) $(CLIENT) $(SERVER)
+	rm -rf $(OBJDIR) $(CLIENT) $(SERVER) portal-pad.exe
 
 -include $(DEPS) $(OBJDIR)/simtest.d $(OBJDIR)/keystest.d $(OBJDIR)/pacetest.d $(OBJDIR)/padtest.d

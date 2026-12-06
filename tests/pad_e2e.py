@@ -3,10 +3,8 @@
 
 Usage: python3 tests/pad_e2e.py [GAME_BINARY]
 No gamepad is needed: a named pipe stands in for the device (PORTAL_C_JOYSTICK),
-and a small program for powershell.exe, which reads the pad of Windows when the
-game runs under WSL (PORTAL_C_PAD_BRIDGE).
+and a small program stands in for the Windows XInput helper (PORTAL_C_PAD_BRIDGE).
 """
-import base64
 import os
 from pathlib import Path
 import select
@@ -153,9 +151,7 @@ def test_event_device(t, pad):
     print("event device: pulled out and plugged in again")
 
 
-# Stands in for powershell.exe: notes how it was started, passes on the lines the
-# test writes into the pipe "lines", and ends when its input does - as the
-# script does that the game hands to the real one.
+# Record how the helper starts and pass the simulated pad reports to the game.
 BRIDGE = """#!/usr/bin/env python3
 import os, sys, threading
 here = os.path.dirname(os.path.abspath(__file__))
@@ -186,7 +182,7 @@ class Bridge:
     def __init__(self, directory, mute=False):
         self.dir = Path(directory) / "bridge"
         self.dir.mkdir()
-        self.path = str(self.dir / "powershell.exe")
+        self.path = str(self.dir / "portal-pad.exe")
         Path(self.path).write_text(BRIDGE)
         os.chmod(self.path, os.stat(self.path).st_mode | stat.S_IXUSR)
         os.mkfifo(self.dir / "lines")
@@ -196,7 +192,7 @@ class Bridge:
 
     def starts(self):
         file = self.dir / "starts"
-        return [line.split("\x00") for line in file.read_text().splitlines()] if file.exists() else []
+        return [(line.split("\x00") if line else []) for line in file.read_text().splitlines()] if file.exists() else []
 
     def report(self, t, line):
         t.pump(0)
@@ -211,11 +207,7 @@ class Bridge:
 def test_windows_bridge(t, bridge):
     t.until(lambda: (bridge.dir / "pid").exists(), "the bridge was not started")
     args = bridge.starts()[0]
-    assert args[:-1] == ["-NoLogo", "-NoProfile", "-NonInteractive", "-InputFormat", "None", "-EncodedCommand"], args
-    script = base64.b64decode(args[-1], validate=True).decode("utf-16-le")
-    assert script.startswith("$ErrorActionPreference") and script.endswith("[PortalPad]::Run()\n"), script[-80:]
-    assert "XInputGetState" in script and script.isascii() and "\r" not in script
-    print("windows bridge: started with the script as one base64 argument (%d characters)" % len(args[-1]))
+    assert args == [], args
 
     bridge.report(t, "N")
     bridge.report(t, "P 0 0 0 0 0 0 0")
@@ -253,7 +245,7 @@ def test_windows_bridge(t, bridge):
     print("windows bridge: started again after it died; the game says once a second that it is there")
 
 
-def test_bridge_without_powershell(t, bridge):
+def test_failed_bridge(t, bridge):
     t.delay(4.5)  # a bridge that worked would be started again after 3 s
     assert len(bridge.starts()) == 1, "a bridge that never said a word must not be started over and over"
     t.saw(t.send(b"w"), MOVE, FWD)
@@ -300,7 +292,7 @@ def test_monitor(directory):
         os.write(bridge.fd, b"N\r\n")
         monitor.expect("no Xbox pad is connected to Windows")
         os.write(bridge.fd, b"P 16384 0 0 0 0 0 0\r\n")
-        monitor.expect("Windows, through powershell.exe      an Xbox pad", "button 0x133 (X) down", "=> blue rift")
+        monitor.expect("Windows XInput (portal-pad.exe)      an Xbox pad", "button 0x133 (X) down", "=> blue rift")
         pad.unplug()
         monitor.expect("gamepad: Xbox pad (Windows)", "<= turn left")
     finally:
@@ -311,7 +303,7 @@ def test_monitor(directory):
 def main():
     with tempfile.TemporaryDirectory(prefix="pad-e2e-", dir=ROOT) as directory:
         test_monitor(directory)
-    for mute, test in ((False, test_windows_bridge), (True, test_bridge_without_powershell)):
+    for mute, test in ((False, test_windows_bridge), (True, test_failed_bridge)):
         terminal = None
         with tempfile.TemporaryDirectory(prefix="pad-e2e-", dir=ROOT) as directory:
             try:

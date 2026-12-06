@@ -33,7 +33,7 @@ static void usage(const char *argv0)
            "data directory: ~/.portal-c  (records.dat, levels/, replays/)\n"
            "gamepad: the first one among /dev/input/js* and /dev/input/event*\n"
            "         (PORTAL_C_JOYSTICK=/dev/input/... names another);\n"
-           "         under WSL also the Xbox pad that Windows has, read through powershell.exe\n"
+           "         under WSL also the Xbox pad that Windows has, read through portal-pad.exe\n"
            "         (PORTAL_C_PAD_BRIDGE=off: do not)\n",
            APP_VERSION, argv0, TERM_MIN_COLS, TERM_MIN_ROWS);
 }
