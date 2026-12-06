@@ -3,3 +3,4 @@ portal-c
 portal-server
 *.o
 *.d
+/portal-pad.exe

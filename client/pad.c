@@ -8,8 +8,7 @@
  *     under WSL, whose kernel is built without joystick devices: a pad handed
  *     over with usbipd shows up there (an Xbox pad through xboxdrv);
  *   - under WSL without any of that, through Windows itself: the game starts
- *     powershell.exe with a small script that asks XInput for the pad and
- *     writes a line whenever something changed.  Nothing has to be installed.
+ *     portal-pad.exe, which reads XInput and reports changes over a pipe.
  * What they report is put in the kernel's own names first (BTN_SOUTH, ABS_RX
  * ...), so that one table says what every pad does in the game, whatever the
  * order in which a pad happens to number its buttons.
@@ -273,12 +272,12 @@ static volatile bool g_dev_on;
 static struct {
     pid_t pid;  /* the bridge, 0: not running */
     int fd;     /* what it writes */
-    int keep;   /* our end of its input: see WIN_SCRIPT */
+    int keep;   /* write one heartbeat each second */
     int slot;   /* where its descriptor is in the list for poll() */
     PadWin win;
     char line[160];
     size_t n;
-    bool spoke; /* it has written a line: the program is there and the script runs */
+    bool spoke; /* it has written a line: the bridge is working */
     bool off;   /* no bridge here, or it does not work: not tried again */
     bool loud;  /* its complaints go to the terminal (--pad) */
     const char *why; /* ... it is off */
@@ -427,117 +426,6 @@ static void dev_read(void)
     }
 }
 
-/* ---- Windows (XInput): the bridge ----------------------------------------
- * A program that runs under WSL cannot see a pad that is plugged into Windows,
- * but it can start Windows programs.  This script is handed to powershell.exe
- * (which every Windows has): it compiles the few lines of C# that ask XInput
- * for the first connected pad about 60 times a second, and writes a line for
- * pad_win_line() whenever the answer changed.
- *
- * It must not outlive the game.  Its input is a pipe from the game: when that
- * closes the game is gone, and so that nothing depends on how a closed pipe
- * looks from Windows, the game also writes a byte every second - five seconds
- * of silence end the script as well. */
-static const char WIN_SCRIPT[] =
-    "$ErrorActionPreference = 'Stop'\n"
-    "Add-Type -IgnoreWarnings -TypeDefinition @'\n"
-    "using System;\n"
-    "using System.Globalization;\n"
-    "using System.IO;\n"
-    "using System.Runtime.InteropServices;\n"
-    "using System.Text;\n"
-    "using System.Threading;\n"
-    "\n"
-    "public static class PortalPad\n"
-    "{\n"
-    "    [DllImport(\"xinput1_4.dll\")]\n"
-    "    static extern int XInputGetState(int index, byte[] state);\n"
-    "\n"
-    "    static volatile int heard;\n"
-    "\n"
-    "    static void Listen()\n"
-    "    {\n"
-    "        try {\n"
-    "            Stream input = Console.OpenStandardInput();\n"
-    "            byte[] b = new byte[16];\n"
-    "            while (input.Read(b, 0, b.Length) > 0)\n"
-    "                heard = Environment.TickCount;\n"
-    "        } catch (Exception) { }\n"
-    "        Environment.Exit(0);\n"
-    "    }\n"
-    "\n"
-    "    static void Say(Stream output, string line)\n"
-    "    {\n"
-    "        byte[] b = Encoding.ASCII.GetBytes(line);\n"
-    "        output.Write(b, 0, b.Length);\n"
-    "        output.Flush();\n"
-    "    }\n"
-    "\n"
-    "    public static void Run()\n"
-    "    {\n"
-    "        heard = Environment.TickCount;\n"
-    "        Thread listen = new Thread(new ThreadStart(Listen));\n"
-    "        listen.IsBackground = true;\n"
-    "        listen.Start();\n"
-    "        Stream output = Console.OpenStandardOutput();\n"
-    "        byte[] s = new byte[16];\n"
-    "        int[] now = new int[7], sent = new int[7];\n"
-    "        int slot = -1, said = 0;\n"
-    "        while (unchecked(Environment.TickCount - heard) < 5000) {\n"
-    "            if (slot >= 0 && XInputGetState(slot, s) != 0)\n"
-    "                slot = -1;\n"
-    "            for (int i = 0; i < 4 && slot < 0; i++)\n"
-    "                if (XInputGetState(i, s) == 0)\n"
-    "                    slot = i;\n"
-    "            if (slot < 0) {\n"
-    "                if (said != 1)\n"
-    "                    Say(output, \"N\\n\");\n"
-    "                said = 1;\n"
-    "                Thread.Sleep(500);\n"
-    "                continue;\n"
-    "            }\n"
-    "            now[0] = BitConverter.ToUInt16(s, 4);\n"
-    "            now[1] = s[6];\n"
-    "            now[2] = s[7];\n"
-    "            for (int i = 0; i < 4; i++)\n"
-    "                now[3 + i] = BitConverter.ToInt16(s, 8 + 2 * i);\n"
-    "            bool changed = said != 2 || now[0] != sent[0];\n"
-    "            for (int i = 1; i < 7; i++)\n"
-    "                if (Math.Abs(now[i] - sent[i]) >= (i < 3 ? 8 : 256))\n"
-    "                    changed = true;\n"
-    "            if (changed) {\n"
-    "                Say(output, String.Format(CultureInfo.InvariantCulture, \"P {0} {1} {2} {3} {4} {5} {6}\\n\",\n"
-    "                                          now[0], now[1], now[2], now[3], now[4], now[5], now[6]));\n"
-    "                Array.Copy(now, sent, 7);\n"
-    "                said = 2;\n"
-    "            }\n"
-    "            Thread.Sleep(4);\n"
-    "        }\n"
-    "    }\n"
-    "}\n"
-    "'@\n"
-    "[PortalPad]::Run()\n";
-
-/* powershell.exe takes a script as one argument when it is UTF-16 in base64:
- * nothing in it can be mistaken for the quoting of a command line. */
-static char *win_encoded(void)
-{
-    static const char digit[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    static char out[(2 * sizeof WIN_SCRIPT + 2) / 3 * 4 + 1];
-    size_t bytes = 2 * (sizeof WIN_SCRIPT - 1), o = 0;
-    for (size_t i = 0; i < bytes; i += 3) {
-        unsigned v = 0;
-        for (size_t k = 0; k < 3; k++) /* every character of the script is ASCII: itself, then a zero byte */
-            v = v << 8 | (i + k < bytes && (i + k) % 2 == 0 ? (unsigned char)WIN_SCRIPT[(i + k) / 2] : 0);
-        out[o++] = digit[v >> 18];
-        out[o++] = digit[v >> 12 & 63];
-        out[o++] = i + 1 < bytes ? digit[v >> 6 & 63] : '=';
-        out[o++] = i + 2 < bytes ? digit[v & 63] : '=';
-    }
-    out[o] = '\0';
-    return out;
-}
-
 static bool is_wsl(void)
 {
     char release[128] = "";
@@ -550,8 +438,7 @@ static bool is_wsl(void)
     return strcasestr(release, "microsoft") != NULL;
 }
 
-/* The program that is the bridge, NULL for none.  PORTAL_C_PAD_BRIDGE names
- * another one than powershell.exe, or switches it off ("off"). */
+/* PORTAL_C_PAD_BRIDGE overrides the bundled helper or switches it off ("off"). */
 static const char *win_program(void)
 {
     const char *env = getenv("PORTAL_C_PAD_BRIDGE");
@@ -559,25 +446,33 @@ static const char *win_program(void)
         return !*env || !strcmp(env, "off") || !strcmp(env, "0") ? NULL : env;
     if (getenv("PORTAL_C_JOYSTICK"))
         return NULL; /* the player said which pad */
-    return is_wsl() ? "powershell.exe" : NULL;
+    return is_wsl() ? "portal-pad.exe" : NULL;
 }
 
-/* Where that program is.  WSL can be told not to put the folders of Windows
- * on PATH, so powershell.exe is also looked for where Windows keeps it. */
+/* Resolve the bundled helper beside the running game, even when started elsewhere.
+ * An explicit override may be a path or a command on PATH. */
 static bool win_locate(const char *name, char *out, size_t cap)
 {
-    if (strchr(name, '/')) {
-        snprintf(out, cap, "%s", name);
+    if (!getenv("PORTAL_C_PAD_BRIDGE")) {
+        ssize_t n = readlink("/proc/self/exe", out, cap);
+        if (n < 0 || (size_t)n >= cap)
+            return false;
+        out[n] = 0;
+        char *base = strrchr(out, '/');
+        if (!base || strlen(name) >= cap - (size_t)(base + 1 - out))
+            return false;
+        strcpy(base + 1, name);
         return access(out, X_OK) == 0;
     }
+    if (strchr(name, '/'))
+        return snprintf(out, cap, "%s", name) < (int)cap && access(out, X_OK) == 0;
     for (const char *dir = getenv("PATH"); dir && *dir;) {
         size_t len = strcspn(dir, ":");
         if (len && snprintf(out, cap, "%.*s/%s", (int)len, dir, name) < (int)cap && access(out, X_OK) == 0)
             return true;
         dir += len + (dir[len] == ':');
     }
-    snprintf(out, cap, "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/%s", name);
-    return access(out, X_OK) == 0;
+    return false;
 }
 
 static void win_start(void)
@@ -589,14 +484,13 @@ static void win_start(void)
     const char *name = win_program();
     if (!name || !win_locate(name, path, sizeof path)) {
         g_win.off = true;
-        g_win.why = name ? "powershell.exe was not found" :
+        g_win.why = name ? (getenv("PORTAL_C_PAD_BRIDGE") ? "configured bridge not found" :
+                              "portal-pad.exe not found beside portal-c (build with make wsl-pad)") :
                     getenv("PORTAL_C_PAD_BRIDGE") ? "switched off (PORTAL_C_PAD_BRIDGE)" :
                     getenv("PORTAL_C_JOYSTICK") ? "not asked: PORTAL_C_JOYSTICK names the pad" : "this is not WSL";
         return;
     }
-    /* -InputFormat None: PowerShell itself leaves the input alone, it is the script's */
-    char *argv[] = { path, "-NoLogo", "-NoProfile", "-NonInteractive", "-InputFormat", "None",
-                     "-EncodedCommand", win_encoded(), NULL };
+    char *argv[] = { path, NULL };
     int to[2], from[2];
     if (pipe2(to, O_CLOEXEC) < 0)
         return;
@@ -609,7 +503,7 @@ static void win_start(void)
     pid_t pid = fork();
     if (pid == 0) {
         /* Only the three pipes and nothing of the game: not its terminal, whose
-         * settings are none of the script's business, and not its sockets. */
+         * settings are none of the bridge's business, and not its sockets. */
         dup2(to[0], STDIN_FILENO);
         dup2(from[1], STDOUT_FILENO);
         if (!g_win.loud) {
@@ -647,7 +541,7 @@ static void win_end(void)
 {
     if (!g_win.pid)
         return;
-    close(g_win.keep); /* the script ends when its input does */
+    close(g_win.keep); /* the bridge ends when its input does */
     close(g_win.fd);
     g_win.keep = g_win.fd = -1;
     kill(g_win.pid, SIGTERM);
@@ -673,13 +567,13 @@ static void win_read(void)
             return;
         if (k <= 0) {
             /* It ended.  One that never said a word is not going to: there is
-             * no such program here, or it may not run the script.  One that
+             * no usable bridge here.  One that
              * worked is started again - unless it keeps ending. */
             uint64_t t = mono_ms();
             g_win.short_runs = t - g_win.started < 30000 ? g_win.short_runs + 1 : 0;
             if (!g_win.spoke || g_win.short_runs >= 5) {
                 g_win.off = true;
-                g_win.why = g_win.spoke ? "powershell.exe keeps ending" : "powershell.exe ended without a report";
+                g_win.why = g_win.spoke ? "bridge keeps ending" : "bridge ended without a report";
             }
             g_win.next_try = t + 3000;
             win_end();
@@ -821,7 +715,7 @@ static void show_search(void)
     snprintf(now, sizeof now,
              "  joystick devices (/dev/input/js*)    %s\n"
              "  event devices (/dev/input/event*)    %s\n"
-             "  Windows, through powershell.exe      %s\n",
+             "  Windows XInput (portal-pad.exe)      %s\n",
              device[0], device[1],
              g_win.off ? g_win.why : !g_win.pid ? "about to start" : !g_win.spoke ? "started, no report yet ..." :
              g_win.win.on ? "an Xbox pad" : "no Xbox pad is connected to Windows");

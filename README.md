@@ -91,6 +91,18 @@ make
 
 `make`로 게임과 멀티플레이 서버(`portal-server`)를 함께 빌드해요. 혼자 플레이하려면 **Campaign → First Rift**를 선택해요.
 
+WSL에서 Windows에 연결한 Xbox 패드를 쓰려면 다음 명령을 실행해요.
+MinGW는 Windows용 C 프로그램을 빌드할 때만 필요해요.
+
+```sh
+sudo apt install gcc-mingw-w64-x86-64
+make wsl-pad
+./portal-c --pad
+```
+
+스틱을 움직이거나 A 버튼을 눌러 입력을 확인하고 Ctrl+C로 돌아와요.
+게임을 다른 폴더에 복사할 때는 함께 빌드된 `portal-pad.exe`를 `portal-c`과 같이 두어야해요.
+
 ### 멀티플레이 접속
 
 1. 두 사람 모두 접속할 수 있는 Linux 컴퓨터에서 `./portal-server`를 실행해요. 서버 화면에 접속 주소가 출력돼요. 기본 포트는 TCP 4620이에요.

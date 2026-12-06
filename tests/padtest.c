@@ -336,7 +336,7 @@ static void test_windows(void)
     CHECK(pad_win_line(&win, "\xEF\xBB\xBFP 4096 0 0 0 0 0 0", emit) && win.on, "a byte order mark in front");
     GOT("+space", "the pad is back");
     CHECK(!pad_win_line(&win, "", emit), "an empty line");
-    CHECK(!pad_win_line(&win, "Add-Type : Cannot add type.", emit), "a complaint of PowerShell");
+    CHECK(!pad_win_line(&win, "could not open input", emit), "a diagnostic from the bridge");
     CHECK(!pad_win_line(&win, "Nothing", emit), "a word that starts like \"no pad\"");
     CHECK(!pad_win_line(&win, "P 1 2 3", emit), "a line that is cut short");
     CHECK(!pad_win_line(&win, "P 0 0 0 0 0 0 0 0", emit), "a line with too much on it");
