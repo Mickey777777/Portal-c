@@ -34,6 +34,7 @@
 #include "pace.h"
 #include "records.h"
 #include "ui.h"
+#include "menu_style.h"
 #include "view.h"
 
 #include <fcntl.h>
@@ -242,18 +243,18 @@ static void overlay_lines(const char *title, const char *const *lines, int n, ui
     int h = n + 4, x = (scr_w - w) / 2, y = (scr_h - h) / 2;
     ui_panel(x, y, w, h, title, border);
     for (int i = 0; i < n; i++) {
-        uint32_t fg = C_TEXT;
+        uint32_t fg = PAPER;
         uint8_t at = 0;
         const char *s = lines[i];
         if (s[0] == '!') {
-            fg = C_GOLD;
+            fg = ICE;
             at = AT_BOLD;
             s++;
         } else if (s[0] == '~') {
-            fg = C_DIM;
+            fg = MUTED;
             s++;
         }
-        scr_text(x + 3, y + 2 + i, s, fg, C_PANEL, at);
+        scr_text(x + 3, y + 2 + i, s, fg, SLATE, at);
     }
 }
 
@@ -286,16 +287,7 @@ static const char *HELP_LINES[] = {
 
 void play_help(void)
 {
-    int anim = 0;
-    input_flush();
-    for (;;) {
-        ui_background(anim++);
-        overlay_lines("HOW TO PLAY", HELP_LINES, (int)(sizeof HELP_LINES / sizeof *HELP_LINES), C_BLUE2);
-        scr_flush();
-        Event ev;
-        if (ui_get(&ev, 60) && (ev.type == EV_KEY || (ev.type == EV_MOUSE && ev.down && !ev.motion)))
-            return;
-    }
+    ui_guide("HOW TO PLAY", HELP_LINES, (int)(sizeof HELP_LINES / sizeof *HELP_LINES));
 }
 
 static void draw_menu(const char *title, const char *const *items, int n, int sel)
@@ -304,11 +296,11 @@ static void draw_menu(const char *title, const char *const *items, int n, int se
     int x = (scr_w - w) / 2, y = (scr_h - h) / 2;
     ui_panel(x, y, w, h, title, C_ORANGE2);
     for (int i = 0; i < n; i++) {
-        uint32_t bg = i == sel ? C_SEL : C_PANEL;
+        uint32_t bg = i == sel ? ICE : SLATE;
         scr_fill(x + 1, y + 2 + i, w - 2, 1, ' ', C_TEXT, bg);
         if (i == sel)
-            scr_put(x + 2, y + 2 + i, glyph(0x25B6, '>'), C_ORANGE2, bg, AT_BOLD);
-        scr_text(x + 4, y + 2 + i, items[i], i == sel ? 231 : C_TEXT, bg, i == sel ? AT_BOLD : 0);
+            scr_put(x + 2, y + 2 + i, glyph(0x25B6, '>'), INK, bg, AT_BOLD);
+        scr_text(x + 4, y + 2 + i, items[i], i == sel ? INK : PAPER, bg, i == sel ? AT_BOLD : 0);
     }
 }
 

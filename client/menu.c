@@ -3,9 +3,11 @@
  * Command-line startup is in main.c; co-op sessions are in lobby.c.
  */
 #include "menu.h"
+#include "campaign.h"
 #include "editor.h"
 #include "level.h"
 #include "lobby.h"
+#include "library.h"
 #include "play.h"
 #include "records.h"
 #include "replay.h"
@@ -60,31 +62,23 @@ static void campaign_menu(bool unlock_all)
             snprintf(ids[i], sizeof ids[i], "campaign/%s", base);
             Record r;
             bool clr = rec_get(ids[i], &r) && r.best_ticks > 0;
-            snprintf(items[i].label, 96, "%2d  %s", i + 1, ents[i].name);
+            snprintf(items[i].label, sizeof items[i].label, "%s", ents[i].name);
             if (clr) {
                 char tb[16];
                 fmt_time(r.best_ticks, tb, sizeof tb);
                 Level tmp;
                 char e[8];
                 int par = level_load(ents[i].path, &tmp, e, sizeof e) == 0 ? tmp.par : 0;
-                snprintf(items[i].detail, 64, "best %s %s", tb, r.best_ticks <= (uint32_t)par * TICK_HZ ? "*" : " ");
+                snprintf(items[i].detail, 64, "%s%s", tb, r.best_ticks <= (uint64_t)par * TICK_HZ ? " *" : "");
                 cleared++;
-            } else {
-                snprintf(items[i].detail, 64, "--:--  ");
             }
             items[i].locked = !unlock_all && !prev_clear;
             prev_clear = clr;
         }
-        char sub[96];
-        snprintf(sub, sizeof sub, "%d / %d chambers cleared   ( * = under par )", cleared, n);
-        UiList L = { .title = "CAMPAIGN", .subtitle = sub, .items = items,
-                     .n = n, .sel = sel,
-                     .footer = "Enter play   Esc back   (a level unlocks when the previous one is cleared)" };
-        int s = (items && ids) ? ui_list(&L) : -1;
-        sel = s >= 0 ? s : sel;
-        if (s >= 0 && items[s].locked) {
-            ui_message_one("LOCKED", "Clear the previous chamber first.");
-        } else if (s >= 0) {
+        int s = (items && ids) ? campaign_select(ents, items, n, sel, cleared) : -1;
+        if (s >= 0)
+            sel = s;
+        if (s >= 0 && !items[s].locked) {
             for (int i = s; i < n; i++) {
                 PlayResult r = play_path(ents[i].path, ids[i], i + 1 < n);
                 if (r != PR_NEXT)
@@ -102,6 +96,34 @@ static void campaign_menu(bool unlock_all)
 
 /* ---- custom levels ----------------------------------------------------------- */
 
+static void custom_card(LibraryCard *card, int i, const UiList *list, void *arg)
+{
+    (void)list;
+    const LevelEntry *entries = arg;
+    if (!i) {
+        level_blank(&card->level, 24, 14);
+        card->has_map = true;
+        snprintf(card->title, sizeof card->title, "Create a new level");
+        snprintf(card->status, sizeof card->status, "New chamber");
+        card->label[0] = "DEFAULT SIZE";
+        snprintf(card->value[0], sizeof card->value[0], "24 x 14");
+        card->label[1] = "MAXIMUM SIZE";
+        snprintf(card->value[1], sizeof card->value[1], "%d x %d", LV_MAX_W, LV_MAX_H);
+        snprintf(card->note, sizeof card->note, "Choose a size, then paint your chamber. Saved levels appear in ~/.portal-c/levels.");
+        return;
+    }
+    const LevelEntry *e = &entries[i - 1];
+    snprintf(card->status, sizeof card->status, "%s", !e->valid ? "Invalid level" : e->two ? "Two-player chamber" : "Solo chamber");
+    card->label[0] = "MODIFIED";
+    struct tm tm;
+    localtime_r(&e->mtime, &tm);
+    strftime(card->value[0], sizeof card->value[0], "%Y-%m-%d %H:%M", &tm);
+    card->label[1] = "FILE SIZE";
+    snprintf(card->value[1], sizeof card->value[1], "%ld bytes", e->size);
+    if (library_load_level(card, e->path))
+        snprintf(card->note, sizeof card->note, "%s", e->file);
+}
+
 static void custom_menu(void)
 {
     int sel = 0;
@@ -114,25 +136,25 @@ static void custom_menu(void)
             free(ents);
             return;
         }
-        snprintf(items[0].label, 96, "+ Create a new level");
+        snprintf(items[0].label, 96, "Create a new level");
         for (int i = 0; i < n; i++) {
-            struct tm tm;
-            localtime_r(&ents[i].mtime, &tm);
-            char when[32];
-            strftime(when, sizeof when, "%Y-%m-%d %H:%M", &tm);
-            snprintf(items[i + 1].label, 96, "%s", ents[i].name);
-            snprintf(items[i + 1].detail, 64, "%-18.18s %5ldB  %s", ents[i].file, ents[i].size, when);
+            snprintf(items[i + 1].label, sizeof items[i + 1].label, "%s", ents[i].name);
+            snprintf(items[i + 1].detail, sizeof items[i + 1].detail, "%s",
+                     !ents[i].valid ? "Invalid" : ents[i].two ? "Co-op" : "Solo");
         }
-        char sub[PATH_CAP + 16];
-        snprintf(sub, sizeof sub, "stored in %s", custom_dir());
+        char sub[64];
+        snprintf(sub, sizeof sub, "%d saved", n);
         UiList L = { .title = "CUSTOM LEVELS & EDITOR", .subtitle = sub, .items = items,
                      .n = total, .sel = sel, .keys = "ed",
-                     .footer = "Enter play   E edit   D delete   Esc back" };
-        int s = ui_list(&L);
+                     .footer = "Enter open   E edit   D delete   Esc back" };
+        LibraryPage page = { .kind = LIB_CUSTOM, .heading = "LEVELS", .column = "MODE",
+                             .inspect = custom_card, .data = ents };
+        int s = library_select(&L, &page);
         if (s >= 0)
             sel = s;
         if (s == 0) {
-            editor_run(NULL);
+            if (L.key != 'd')
+                editor_run(NULL);
         } else if (s > 0) {
             LevelEntry *e = &ents[s - 1];
             if (L.key == 'e') {
@@ -188,6 +210,41 @@ void menu_watch_replay(const char *path)
     rp_close(&rp);
 }
 
+static const char *replay_kind(const char *file)
+{
+    return strncmp(file, "best-", 5) == 0 ? "Best" : strcmp(file, "last.rpl") == 0 ? "Last" : "File";
+}
+
+static void replay_card(LibraryCard *card, int i, const UiList *list, void *arg)
+{
+    (void)list;
+    const RpFile *file = &((const RpFile *)arg)[i];
+    Replay rp;
+    if (rp_open(file->path, &rp) < 0) {
+        snprintf(card->status, sizeof card->status, "Damaged recording");
+        snprintf(card->note, sizeof card->note, "Press D to delete this replay.");
+        card->caption = "Playback unavailable";
+        return;
+    }
+    char err[128];
+    card->has_map = level_parse(rp.level_text, rp.hdr->level_len, &card->level, err, sizeof err) == 0;
+    if (card->has_map)
+        snprintf(card->title, sizeof card->title, "%s", card->level.name);
+    snprintf(card->status, sizeof card->status, "%s recording", replay_kind(file->file));
+    card->label[0] = "DURATION";
+    fmt_time(rp.hdr->total_ticks, card->value[0], sizeof card->value[0]);
+    card->label[1] = "PLAYER";
+    snprintf(card->value[1], sizeof card->value[1], "%.24s", rp.hdr->player);
+    if (card->has_map)
+        snprintf(card->note, sizeof card->note, "%u shots   %u deaths   %u coins   |   Space pause   +/- speed",
+                 rp.hdr->shots, rp.hdr->deaths, rp.hdr->coins);
+    else {
+        card->caption = "Map unavailable";
+        snprintf(card->note, sizeof card->note, "%s", err);
+    }
+    rp_close(&rp);
+}
+
 static void replays_menu(void)
 {
     int sel = 0;
@@ -221,21 +278,27 @@ static void replays_menu(void)
             if (rp_open(files[i].path, &rp) == 0) {
                 char tb[16];
                 fmt_time(rp.hdr->total_ticks, tb, sizeof tb);
-                const char *kind = strncmp(files[i].file, "best-", 5) == 0 ? "best"
-                                   : strcmp(files[i].file, "last.rpl") == 0 ? "last"
-                                                                            : "file";
-                snprintf(items[i].label, 128, "[%s] %s", kind, rp.hdr->level_id);
-                snprintf(items[i].detail, 96, "%s by %.16s", tb, rp.hdr->player);
+                Level lv;
+                char error[80];
+                if (level_parse(rp.level_text, rp.hdr->level_len, &lv, error, sizeof error) == 0)
+                    snprintf(items[i].label, sizeof items[i].label, "%s", lv.name);
+                else
+                    snprintf(items[i].label, sizeof items[i].label, "%.64s", rp.hdr->level_id);
+                snprintf(items[i].detail, sizeof items[i].detail, "%s %s", replay_kind(files[i].file), tb);
                 rp_close(&rp);
             } else {
                 snprintf(items[i].label, 128, "%s", files[i].file);
                 snprintf(items[i].detail, 96, "damaged");
             }
         }
-        UiList L = { .title = "REPLAYS", .subtitle = "[best] = personal best per level,  [last] = most recent clear",
-                     .items = items, .n = n, .sel = sel, .keys = "d",
-                     .footer = "Enter watch   D delete   Esc back      (while watching: +/- speed, Space pause)" };
-        int s = items ? ui_list(&L) : -1;
+        char sub[64];
+        snprintf(sub, sizeof sub, "%d recording%s", n, n == 1 ? "" : "s");
+        UiList L = { .title = "REPLAYS", .subtitle = sub, .items = items, .n = n, .sel = sel,
+                     .keys = "d", .footer = "Enter watch   D delete   Esc back" };
+        LibraryPage page = { .kind = LIB_REPLAYS, .heading = "RECORDINGS", .column = "RUN",
+                             .empty = "No replays yet", .empty_note = "Clear a solo chamber to save your run.",
+                             .inspect = replay_card, .data = files };
+        int s = items ? library_select(&L, &page) : -1;
         if (s >= 0) {
             sel = s;
             if (L.key == 'd') {
@@ -255,7 +318,55 @@ static void replays_menu(void)
 
 static int cmp_rec(const void *a, const void *b)
 {
-    return strcmp(((const Record *)a)->id, ((const Record *)b)->id);
+    return strncmp(((const Record *)a)->id, ((const Record *)b)->id, sizeof ((const Record *)a)->id);
+}
+
+static void record_card(LibraryCard *card, int i, const UiList *list, void *arg)
+{
+    const Record *r = &((const Record *)arg)[i];
+    snprintf(card->status, sizeof card->status, "%.64s", r->id);
+    snprintf(card->feature, sizeof card->feature, "%.31s", r->best_ticks ? list->items[i].detail : "--:--");
+    card->caption = r->best_ticks ? "Best time" : "No clear yet";
+    card->label[0] = "CLEARS / ATTEMPTS";
+    snprintf(card->value[0], sizeof card->value[0], "%u / %u", r->clears, r->attempts);
+    if (r->best_ticks) {
+        card->label[1] = "RECORD HOLDER";
+        snprintf(card->value[1], sizeof card->value[1], "%.24s", r->player);
+        time_t t = (time_t)r->when;
+        struct tm local;
+        char day[24] = "";
+        if (localtime_r(&t, &local))
+            strftime(day, sizeof day, "%Y-%m-%d", &local);
+        snprintf(card->note, sizeof card->note, "%u shots   %u deaths   %u coins   |   %s",
+                 r->best_shots, r->best_deaths, r->best_coins, day);
+    }
+}
+
+/* Records outlive their level files. Prefer the current chamber title when
+ * its ID names a known collection, and keep the stored ID available. */
+static void record_label(const Record *record, char *label, size_t cap)
+{
+    char id[sizeof record->id + 1];
+    snprintf(id, sizeof id, "%.64s", record->id);
+    const char *base = strchr(id, '/');
+    snprintf(label, cap, "%s", base ? base + 1 : id);
+    if (!base || !base[1] || strchr(base + 1, '/'))
+        return;
+    const char *dir = NULL, *sub = "";
+    if (!strncmp(id, "campaign/", 9))
+        dir = levels_dir();
+    else if (!strncmp(id, "coop/", 5)) {
+        dir = levels_dir();
+        sub = "/coop";
+    } else if (!strncmp(id, "custom/", 7) || !strncmp(id, "coop-custom/", 12))
+        dir = custom_dir();
+    if (dir) {
+        Level lv;
+        char path[PATH_CAP + 80], err[64];
+        snprintf(path, sizeof path, "%s%s/%s.lvl", dir, sub, base + 1);
+        if (level_load(path, &lv, err, sizeof err) == 0)
+            snprintf(label, cap, "%s", lv.name);
+    }
 }
 
 static void records_menu(void)
@@ -266,48 +377,38 @@ static void records_menu(void)
         qsort(recs, (size_t)n, sizeof *recs, cmp_rec);
     UiItem *items = calloc((size_t)n + 1, sizeof *items);
     for (int i = 0; items && i < n; i++) {
-        snprintf(items[i].label, 80, "%s", recs[i].id);
-        if (recs[i].best_ticks) {
-            char tb[16], when[16];
-            time_t t = (time_t)recs[i].when;
-            struct tm tm;
-            localtime_r(&t, &tm);
-            strftime(when, sizeof when, "%m-%d", &tm);
-            fmt_time(recs[i].best_ticks, tb, sizeof tb);
-            snprintf(items[i].detail, 96, "%s  %-10.10s %2u shots %u/%u clears  %s", tb, recs[i].player,
-                     recs[i].best_shots, recs[i].clears, recs[i].attempts, when);
-        } else {
-            snprintf(items[i].detail, 96, "not cleared yet   0/%u", recs[i].attempts);
-        }
+        record_label(&recs[i], items[i].label, sizeof items[i].label);
+        if (recs[i].best_ticks)
+            fmt_time(recs[i].best_ticks, items[i].detail, sizeof items[i].detail);
+        else
+            snprintf(items[i].detail, sizeof items[i].detail, "--:--");
     }
-    UiList L = { .title = "RECORDS", .subtitle = "best time, holder, shots and clears/attempts per level",
-                 .items = items, .n = n, .footer = "Esc back" };
+    char sub[64];
+    snprintf(sub, sizeof sub, "%d chamber%s", n, n == 1 ? "" : "s");
+    UiList L = { .title = "RECORDS", .subtitle = sub, .items = items, .n = n, .footer = "W/S move   Esc back" };
+    LibraryPage page = { .kind = LIB_RECORDS, .heading = "CHAMBERS", .column = "BEST TIME",
+                         .empty = "No records yet", .empty_note = "Play a chamber to log your first attempt.",
+                         .inspect = record_card, .data = recs };
     if (items)
-        ui_list(&L);
+        library_select(&L, &page);
     free(items), free(recs);
 }
 
 void menu_run(bool unlock_all)
 {
     static const UiItem items[] = {
-        { "Campaign", "the chambers, in order", false },
-        { "Custom levels & editor", "build, save, test, share", false },
-        { "Co-op escape", "two players, one way out (through a server)", false },
-        { "Replays", "watch recorded runs", false },
-        { "Records", "best times", false },
-        { "How to play", "controls and rules", false },
-        { "Quit", "", false },
+        { "Campaign", "Solve the chambers in order.", false },
+        { "Custom levels & editor", "Play or build a custom chamber.", false },
+        { "Co-op escape", "Solve a chamber with a partner.", false },
+        { "Replays", "Watch a recorded run.", false },
+        { "Records", "View your best chamber times.", false },
+        { "How to play", "Learn the controls and rules.", false },
+        { "Quit", "Return to the terminal.", false },
     };
-    UiList L = { .items = items, .n = 7 };
+    uint64_t launch_time = mono_ms();
+    UiList L = { .items = items, .n = sizeof items / sizeof items[0], .keys = "c",
+                 .draw = ui_draw_title, .draw_arg = &launch_time };
     for (;;) {
-        char sub[128];
-        const char *pad = input_joystick();
-        snprintf(sub, sizeof sub, "player: %s    gamepad: %s    colour: %s (C switches)", player_name(),
-                 pad ? pad : "none", g_truecolor ? "24-bit" : "256");
-        L.keys = "c";
-        L.title = "first-person rift puzzles, rendered in your terminal";
-        L.subtitle = sub;
-        L.footer = "Up/Down + Enter  (mouse works too)   Ctrl-Z suspend   Ctrl-C quit";
         int s = ui_list(&L);
         if (s >= 0 && L.key == 'c') { /* terminal without 24-bit colour support: use 256 */
             g_truecolor = !g_truecolor;

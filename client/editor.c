@@ -9,6 +9,7 @@
 #include "level.h"
 #include "play.h"
 #include "ui.h"
+#include "menu_style.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -281,26 +282,26 @@ void editor_run(const char *path_in)
         int camy = lv->h <= vh ? 0 : (cy - vh / 2 < 0 ? 0 : cy - vh / 2 > lv->h - vh ? lv->h - vh : cy - vh / 2);
         int offx = lv->w <= vw ? (scr_w - lv->w * 2) / 2 : (scr_w - vw * 2) / 2;
         int offy = lv->h <= vh ? 1 + (vh - lv->h) / 2 : 1;
-        scr_clear(C_BG);
+        scr_clear(INK);
         for (int y = camy; y < lv->h && y - camy < vh; y++)
             for (int x = camx; x < lv->w && x - camx < vw; x++)
                 draw_cell(lv, x, y, offx + (x - camx) * 2, offy + (y - camy));
         int csx = offx + (cx - camx) * 2, csy = offy + (cy - camy);
         if ((anim / 8) & 1) {
-            scr_put(csx, csy, '[', 16, 226, AT_BOLD);
-            scr_put(csx + 1, csy, ']', 16, 226, AT_BOLD);
+            scr_put(csx, csy, '[', INK, AMBER, AT_BOLD);
+            scr_put(csx + 1, csy, ']', INK, AMBER, AT_BOLD);
         } else {
-            scr_setbg(csx, csy, 226);
-            scr_setbg(csx + 1, csy, 226);
+            scr_setbg(csx, csy, AMBER);
+            scr_setbg(csx + 1, csy, AMBER);
         }
-        scr_fill(0, 0, scr_w, 1, ' ', C_TEXT, C_PANEL);
+        scr_fill(0, 0, scr_w, 1, ' ', INK, PAPER);
         char top[220];
         const char *slash = path[0] ? strrchr(path, '/') : NULL;
         const char *fname = path[0] ? (slash ? slash + 1 : path) : "(unsaved)";
-        snprintf(top, sizeof top, " EDITOR  %s%s   \"%s\"  %dx%d  par %ds  cubes %d  cursor %d,%d", fname,
+        snprintf(top, sizeof top, " PORTAL-C / EDITOR  %s%s   \"%s\"  %dx%d  par %ds  cubes %d  cursor %d,%d", fname,
                  dirty ? " *" : "", lv->name, lv->w, lv->h, lv->par, lv->ncube, cx, cy);
-        scr_text(0, 0, top, 231, C_PANEL, AT_BOLD);
-        scr_fill(0, scr_h - 2, scr_w, 2, ' ', C_TEXT, C_PANEL);
+        scr_text(0, 0, top, INK, PAPER, AT_BOLD);
+        scr_fill(0, scr_h - 2, scr_w, 2, ' ', PAPER, SLATE);
         char labs[NBRUSH][24];
         for (int i = 0; i < NBRUSH; i++) {
             if (BRUSHES[i].tile == B_PAD)
@@ -319,16 +320,16 @@ void editor_run(const char *path_in)
         }
         int px = 1;
         if (first > 0)
-            px += scr_text(px, scr_h - 2, "<", C_DIM, C_PANEL, 0) + 1;
+            px += scr_text(px, scr_h - 2, "<", MUTED, SLATE, 0) + 1;
         for (int i = first; i < NBRUSH; i++) {
             if (px + (int)strlen(labs[i]) > scr_w - 2) {
-                scr_text(scr_w - 2, scr_h - 2, ">", C_DIM, C_PANEL, 0);
+                scr_text(scr_w - 2, scr_h - 2, ">", MUTED, SLATE, 0);
                 break;
             }
-            uint32_t bg = i == brush ? C_ORANGE : C_PANEL, fg = i == brush ? 16 : C_TEXT;
+            uint32_t bg = i == brush ? ICE : SLATE, fg = i == brush ? INK : PAPER;
             px += scr_text(px, scr_h - 2, labs[i], fg, bg, i == brush ? AT_BOLD : 0) + 1;
         }
-        scr_text(1, scr_h - 1, status, C_DIM, C_PANEL, 0);
+        scr_text(1, scr_h - 1, status, MUTED, SLATE, 0);
         scr_flush();
 
         Event ev;
