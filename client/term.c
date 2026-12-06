@@ -40,13 +40,12 @@ static size_t g_outlen, g_outcap;
 
 /* alt screen, hide cursor, disable autowrap */
 /* alt screen, hide cursor, no autowrap, xterm: hide the mouse pointer while in the window */
-static const char SEQ_ENTER[] = "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[>3p";
+static const char SEQ_ENTER[] = "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[>3p\x1b[>0u";
 /* click + any-motion tracking, SGR extended coordinates */
 static const char SEQ_MOUSE_ON[] = "\x1b[?1000h\x1b[?1003h\x1b[?1006h\x1b[?1004h"; /* + focus events */
-/* ... and key reports off (see term_key_reports): left on, they would turn every
- * key typed at the shell into an escape code */
+/* Pop the keyboard mode pushed by raw_on before handing control back to the shell. */
 static const char SEQ_LEAVE[] =
-    "\x1b[>1p\x1b[<u\x1b[<u\x1b[?9001l\x1b[?1004l\x1b[?1000l\x1b[?1003l\x1b[?1016l\x1b[?1006l\x1b[0m\x1b[?7h"
+    "\x1b[>1p\x1b[<u\x1b[?9001l\x1b[?1004l\x1b[?1000l\x1b[?1003l\x1b[?1016l\x1b[?1006l\x1b[0m\x1b[?7h"
     "\x1b[?25h\x1b[?1049l";
 
 /* Does the terminal know REP (CSI n b, "repeat the last character")?  It
@@ -96,15 +95,24 @@ static pthread_mutex_t g_out_mu = PTHREAD_MUTEX_INITIALIZER; /* held while a fra
 
 /* Key presses AND releases, which a terminal does not tell by itself.  Two
  * protocols do; a terminal that knows neither ignores both requests.
- *   - kitty keyboard protocol: push flags 1|2|8 (disambiguate, press / repeat /
+ *   - kitty keyboard protocol: set flags 1|2|8 (disambiguate, press / repeat /
  *     release events, all keys as escape codes), then ask which flags are in
  *     effect now (kitty, Ghostty, iTerm2, foot, WezTerm, ...).
  *   - win32-input-mode (mode 9001): every key arrives as a Windows key event,
  *     down or up (Windows Terminal, also through OpenSSH for Windows); then ask
  *     whether that mode is on. */
-static const char SEQ_KEYS_ON[] = "\x1b[>11u\x1b[?u\x1b[?9001h\x1b[?9001$p";
-static const char SEQ_KEYS_OFF[] = "\x1b[<u\x1b[?9001l";
-static bool g_key_reports;
+static const char SEQ_KEYS_ON[] = "\x1b[=11u\x1b[?u\x1b[?9001h\x1b[?9001$p";
+static const char SEQ_TEXT_INPUT[] = "\x1b[=0u\x1b[?9001l";
+static bool g_text_input;
+
+void term_text_input(bool on)
+{
+    g_text_input = on;
+    if (on)
+        write_all(STDOUT_FILENO, SEQ_TEXT_INPUT, sizeof SEQ_TEXT_INPUT - 1);
+    else
+        write_all(STDOUT_FILENO, SEQ_KEYS_ON, sizeof SEQ_KEYS_ON - 1);
+}
 
 void term_mode_report(int mode, int value) /* answer to "is mode N known?" (input thread) */
 {
@@ -232,8 +240,7 @@ static void raw_on(void)
     if (g_rep_glyph == 0 && !g_ascii && !getenv("PORTAL_C_NOREP"))
         write_all(STDOUT_FILENO, SEQ_REP_GLYPH, sizeof SEQ_REP_GLYPH - 1);
     write_all(STDOUT_FILENO, "\x1b[?2026$p", 9); /* does it know synchronized output? */
-    if (g_key_reports) /* back from Ctrl-Z in the middle of a game */
-        write_all(STDOUT_FILENO, SEQ_KEYS_ON, sizeof SEQ_KEYS_ON - 1);
+    term_text_input(g_text_input); /* restore the active input mode after Ctrl-Z */
     g_raw = 1;
     g_full_redraw = true;
 }
@@ -1057,13 +1064,4 @@ void term_ask_after_esc(void)
     ssize_t r = write(STDOUT_FILENO, "\x1b[c", 3);
     (void)r;
     pthread_mutex_unlock(&g_out_mu);
-}
-
-void term_key_reports(bool on)
-{
-    g_key_reports = on;
-    if (on)
-        write_all(STDOUT_FILENO, SEQ_KEYS_ON, sizeof SEQ_KEYS_ON - 1);
-    else
-        write_all(STDOUT_FILENO, SEQ_KEYS_OFF, sizeof SEQ_KEYS_OFF - 1);
 }

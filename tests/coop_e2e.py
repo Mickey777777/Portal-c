@@ -59,7 +59,8 @@ def spawn(name, args, script):
                    PORTAL_C_JOYSTICK=os.path.join(home, "no-joystick"))
         os.execve(game, [game, "--name", name] + args, env)
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
-    return {"name": name, "pid": pid, "fd": fd, "log": log, "alive": True, "asked": 0, "widths": []}
+    return {"name": name, "pid": pid, "fd": fd, "log": log, "alive": True, "asked": 0, "widths": [],
+            "query_tail": b""}
 
 
 def hand_on_the_window(p):
@@ -102,8 +103,14 @@ while any(p["alive"] for p in procs) and time.time() < deadline:
         hand_on_the_window(p)
         if p["fd"] in ready:
             try:
-                if not os.read(p["fd"], 65536):  # the picture itself is not looked at
+                data = os.read(p["fd"], 65536)
+                if not data:
                     p["alive"] = False
+                else:
+                    wire = p["query_tail"] + data
+                    if b"\x1b[?u" in wire:
+                        os.write(p["fd"], b"\x1b[?11u")
+                    p["query_tail"] = wire[-3:]
             except OSError:
                 p["alive"] = False
         if p["alive"] and os.waitpid(p["pid"], os.WNOHANG)[0]:

@@ -313,6 +313,9 @@ UiRows ui_draw_title(const UiList *L, int first, void *launch_time)
     int top = header ? head_y + 3 : 0;
     int footer_y = scr_h - 1 - (scr_h >= 22);
     int bottom = footer_y - (header ? 1 : 0);
+    bool warning_row = w >= 90 && scr_h >= 24;
+    if (warning_row)
+        bottom--; /* reserve the line before the probe finishes so the chamber stays still */
     bool big_logo = panel_w >= 29 && scr_h >= 19;
     int logo_h = big_logo ? (g_ascii ? 7 : 5) : 2;
     bool detail = bottom - top >= logo_h + L->n * stride + 2 && panel_w >= 31;
@@ -373,6 +376,11 @@ UiRows ui_draw_title(const UiList *L, int first, void *launch_time)
         scr_text(x, menu_y + rows * stride + 1, L->items[L->sel].detail, MUTED, INK, 0);
     if (header)
         menu_rule(x, footer_y - 1, w);
+    if (warning_row && input_key_release_status() == KEY_RELEASE_UNCONFIRMED) {
+        int y = footer_y - 2;
+        int label = scr_text(x, y, " KEYBOARD WARNING ", INK, AMBER, AT_BOLD);
+        scr_text(x + label + 2, y, "Key releases not detected. Press B or Backspace to stop moving.", PAPER, INK, 0);
+    }
     int key_end;
     if (w >= 32) {
         scr_text(x, footer_y, (!g_ascii && w >= 48) ? " ↑/↓ " : " W/S ", PAPER, RULE, AT_BOLD);

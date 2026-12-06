@@ -255,9 +255,48 @@ void ui_notice(const char *title, const char *const *lines, int n, const char *f
     notice(title, lines, n, footer, 0, false);
 }
 
+void ui_check_keyboard(void)
+{
+    static bool acknowledged;
+    const char *const checking[] = { "Checking whether the terminal reports key releases..." };
+    const char *const warning[] = {
+        "This terminal has not reported key releases.",
+        "Movement can continue briefly after you let go of a key.",
+        "Press B or Backspace to stop immediately.",
+        "",
+        "!Windows  /  Windows Terminal 1.25+",
+        "Open the menu next to + and select your WSL2 profile (e.g. Ubuntu).",
+        "In the game folder, run ./portal-c.",
+        "",
+        "!macOS  /  iTerm2 3.5.6+ or kitty 0.20.0+",
+        "Run ssh user@host using your Linux username and server address.",
+        "On that server, run ./portal-c from the game folder."
+    };
+    while (!acknowledged) {
+        KeyReleaseStatus status = input_key_release_status();
+        if (status == KEY_RELEASE_DETECTED)
+            return;
+        bool warn = status == KEY_RELEASE_UNCONFIRMED;
+        if (warn)
+            notice("KEYBOARD WARNING", warning, sizeof warning / sizeof warning[0],
+                   "Enter / Space  Continue", 0, true);
+        else
+            ui_notice("KEYBOARD", checking, 1, NULL);
+        scr_flush();
+        Event ev;
+        if (ui_get(&ev, 50) && warn && ev.type == EV_KEY && ev.act != 2 &&
+            (ev.key == K_ENTER || ev.key == ' ')) {
+            acknowledged = true;
+            input_flush();
+        }
+    }
+}
+
 bool ui_prompt(const char *title, const char *label, char *buf, size_t cap)
 {
+    term_text_input(true);
     size_t len = strlen(buf);
+    bool accepted;
     for (;;) {
         int rows = document_rows(&label, 1, (DialogBody){ .w = dialog_width() - 4 }, 0, false, false);
         DialogBody b = dialog(title, scr_w >= 30 ? "Enter confirm   Esc cancel" : "Enter OK  Esc back", rows + 2);
@@ -271,8 +310,10 @@ bool ui_prompt(const char *title, const char *label, char *buf, size_t cap)
         scr_flush();
         Event ev;
         if (!ui_get(&ev, 60) || ev.type != EV_KEY) continue;
-        if (ev.key == K_ENTER) return true;
-        if (ev.key == K_ESC) return false;
+        if (ev.key == K_ENTER || ev.key == K_ESC) {
+            accepted = ev.key == K_ENTER;
+            break;
+        }
         if (ev.key == K_BS) {
             if (len) buf[--len] = 0;
         } else if (ev.key >= 32 && ev.key < 127 && len + 1 < cap) {
@@ -280,6 +321,8 @@ bool ui_prompt(const char *title, const char *label, char *buf, size_t cap)
             buf[len] = 0;
         }
     }
+    term_text_input(false);
+    return accepted;
 }
 
 bool ui_confirm(const char *title, const char *msg)

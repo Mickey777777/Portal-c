@@ -53,6 +53,7 @@ typedef struct UiList {
 typedef enum { UI_SIZE_READY, UI_SIZE_CHANGED, UI_SIZE_SMALL } UiSize;
 UiSize ui_check_size(void);    /* draws the resize notice while too small */
 bool ui_wait_for_size(void);   /* true when the caller should redraw */
+void ui_check_keyboard(void);  /* explain fallback controls once, before interactive play */
 bool ui_get(Event *ev, int timeout_ms);     /* key releases filtered out */
 bool ui_get_raw(Event *ev, int timeout_ms); /* everything, incl. releases */
 void ui_notice(const char *title, const char *const *lines, int n, const char *footer);

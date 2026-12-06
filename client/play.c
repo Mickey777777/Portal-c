@@ -141,7 +141,6 @@ static void adapt_picture(int fps, int bytes, uint64_t now, bool adapt)
 /* ---- HUD and text overlays ------------------------------------------------------ */
 
 static int g_hud_fps;
-static bool g_told_keys;
 
 static void hud_hint(const Game *g, int room)
 {
@@ -150,7 +149,7 @@ static void hud_hint(const Game *g, int room)
     int start = 1;
     if (room < 4)
         return;
-    if (!g_kitty_ok && !g_win32_ok && room >= 20) {
+    if (input_key_release_status() == KEY_RELEASE_UNCONFIRMED && room >= 20) {
         start += scr_text(start, scr_h - 1, "B stop | ", C_GOLD, C_PANEL, AT_BOLD);
         room -= start - 1;
     }
@@ -513,6 +512,8 @@ static void restart_run(Game *g, const PlayOpts *o, RpRecorder *rec)
 
 PlayResult play_level(const PlayOpts *o)
 {
+    if (o->mode != PM_REPLAY)
+        ui_check_keyboard();
     Game *g = malloc(sizeof *g);
     if (!g)
         return PR_MENU;
@@ -525,7 +526,6 @@ PlayResult play_level(const PlayOpts *o)
     }
     struct itimerspec its = { { 0, 1000000000L / TICK_HZ }, { 0, 1000000000L / TICK_HZ } };
     timerfd_settime(tfd, 0, &its, NULL);
-    term_key_reports(true);
 
     const bool coop = o->mode == PM_COOP;
     int st = coop ? ST_COUNT : ST_PLAY;
@@ -878,12 +878,6 @@ PlayResult play_level(const PlayOpts *o)
                      g->deaths + g->peer.deaths);
         }
 
-        if (o->mode != PM_REPLAY && !g_kitty_ok && !g_win32_ok && anim >= 90 && !g_told_keys) {
-            snprintf(toast, sizeof toast, "Keyboard: hold/combine WASD to move; B stops immediately (no key releases).");
-            toast_t = 300;
-            g_told_keys = true;
-        }
-
         /* ---------- simulation ---------- */
         if (st != ST_PLAY || paused || help || ch.lost || !focused) {
             clear_controls(&keys, &pend);
@@ -1102,7 +1096,6 @@ PlayResult play_level(const PlayOpts *o)
     }
     if (trace)
         fclose(trace);
-    term_key_reports(false);
     close(tfd);
     rp_rec_free(&rec);
     if (coop)

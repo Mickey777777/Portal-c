@@ -33,8 +33,16 @@ static pthread_t g_th;
 static int g_stop_pipe[2] = { -1, -1 };
 static bool g_running;
 
-volatile bool g_kitty_ok; /* terminal answered the kitty protocol query */
-volatile bool g_win32_ok; /* win32-input-mode is on, or one of its key reports arrived */
+atomic_bool g_kitty_ok;
+atomic_bool g_win32_ok;
+static uint64_t key_probe_deadline;
+
+KeyReleaseStatus input_key_release_status(void)
+{
+    if (g_kitty_ok || g_win32_ok)
+        return KEY_RELEASE_DETECTED;
+    return mono_ms() < key_probe_deadline ? KEY_RELEASE_PENDING : KEY_RELEASE_UNCONFIRMED;
+}
 volatile int g_clicks[4]; /* mouse presses received: left, middle, right, Ctrl+left */
 volatile int g_input_stat[IS_N];
 
@@ -261,7 +269,6 @@ static int win32_named(int vk, bool shift)
 
 static void win32_key(int vk, uint32_t uc, bool down, int state)
 {
-    g_win32_ok = true;
     if (vk < 0 || vk > 255)
         return;
     /* Text, not a key: a character without a key (also the form in which ESC
@@ -272,6 +279,8 @@ static void win32_key(int vk, uint32_t uc, bool down, int state)
         text_char(uc);
         return;
     }
+    if (vk && vk != VK_PACKET)
+        g_win32_ok = true; /* wrapped text and terminal replies are not physical keys */
     if (!down) {
         if (g_vk[vk].key)
             push_key_act(g_vk[vk].key, 3);
@@ -462,6 +471,8 @@ static void parse_csi_key(const unsigned char *b, size_t end, unsigned char fin)
         break;
     }
     if (key) {
+        if (has_evt && act == 3)
+            g_kitty_ok = true; /* an actual key-up also confirms support on a silent terminal */
         /* Kitty may omit the default press type on CSI arrows and ~ keys,
          * as well as CSI u. Only latch them when releases were negotiated. */
         if (!has_evt && g_kitty_ok)
@@ -639,6 +650,7 @@ int input_start(void)
     if (pipe(g_stop_pipe) < 0)
         return -1;
     pad_start(push_gamepad_act);
+    key_probe_deadline = mono_ms() + 1500; /* allow fragmented replies over SSH */
     if (pthread_create(&g_th, NULL, input_thread, NULL) != 0)
         return -1;
     g_running = true;

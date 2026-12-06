@@ -225,6 +225,7 @@ static void saved_server(char *addr, size_t cap, bool save)
  * first and may try again.  False when there is no connection in the end. */
 static bool reach_server(Match *m, bool ask)
 {
+    ui_check_keyboard(); /* before either player starts waiting on a partner */
     m->fd = -1;
     if (!g_server[0]) {
         snprintf(g_server, sizeof g_server, "%s", DEFAULT_SERVER);

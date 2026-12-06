@@ -106,6 +106,8 @@ class Model:
                 break
             body, final = text[i + 2:j], text[j]
             i = j + 1
+            if body == "?" and final == "u":
+                answers += b"\x1b[?11u"
             if body[:1] in ("?", "<", ">", "="):
                 continue  # modes, keyboard protocol: no effect on the cells
             nums = [int(t) if t.isdigit() else 0 for t in body.split(";")] if body else []
