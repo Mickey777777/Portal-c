@@ -22,6 +22,8 @@ typedef struct {
     uint8_t at;
 } Cell;
 
+enum { TERM_MIN_COLS = 170, TERM_MIN_ROWS = 50 };
+extern int term_cols, term_rows; /* reported window size, before renderer limits */
 extern int scr_w, scr_h;
 extern bool g_ascii;     /* --ascii: never emit non-ASCII glyphs     */
 extern bool g_mouse;     /* --no-mouse disables mouse reporting      */
@@ -31,7 +33,7 @@ int      term_init(void);
 void     term_restore(void);
 void     term_suspend(void);
 bool     term_check_resize(void);
-void     term_key_reports(bool on); /* key press/release reporting (kitty protocol, win32-input-mode) */
+void     term_text_input(bool on); /* receive composed text while editing a field */
 bool     term_frame_ready(void);   /* flow control: may the next frame be sent?   */
 void     term_frame_ack(void);     /* the terminal answered a status report       */
 int      term_ack_fd(void);        /* eventfd that becomes readable on every ack   */

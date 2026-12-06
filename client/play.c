@@ -34,6 +34,7 @@
 #include "pace.h"
 #include "records.h"
 #include "ui.h"
+#include "menu_style.h"
 #include "view.h"
 
 #include <fcntl.h>
@@ -140,7 +141,6 @@ static void adapt_picture(int fps, int bytes, uint64_t now, bool adapt)
 /* ---- HUD and text overlays ------------------------------------------------------ */
 
 static int g_hud_fps;
-static bool g_told_keys;
 
 static void hud_hint(const Game *g, int room)
 {
@@ -149,7 +149,7 @@ static void hud_hint(const Game *g, int room)
     int start = 1;
     if (room < 4)
         return;
-    if (!g_kitty_ok && !g_win32_ok && room >= 20) {
+    if (input_key_release_status() == KEY_RELEASE_UNCONFIRMED && room >= 20) {
         start += scr_text(start, scr_h - 1, "B stop | ", C_GOLD, C_PANEL, AT_BOLD);
         room -= start - 1;
     }
@@ -242,18 +242,18 @@ static void overlay_lines(const char *title, const char *const *lines, int n, ui
     int h = n + 4, x = (scr_w - w) / 2, y = (scr_h - h) / 2;
     ui_panel(x, y, w, h, title, border);
     for (int i = 0; i < n; i++) {
-        uint32_t fg = C_TEXT;
+        uint32_t fg = PAPER;
         uint8_t at = 0;
         const char *s = lines[i];
         if (s[0] == '!') {
-            fg = C_GOLD;
+            fg = ICE;
             at = AT_BOLD;
             s++;
         } else if (s[0] == '~') {
-            fg = C_DIM;
+            fg = MUTED;
             s++;
         }
-        scr_text(x + 3, y + 2 + i, s, fg, C_PANEL, at);
+        scr_text(x + 3, y + 2 + i, s, fg, SLATE, at);
     }
 }
 
@@ -286,16 +286,7 @@ static const char *HELP_LINES[] = {
 
 void play_help(void)
 {
-    int anim = 0;
-    input_flush();
-    for (;;) {
-        ui_background(anim++);
-        overlay_lines("HOW TO PLAY", HELP_LINES, (int)(sizeof HELP_LINES / sizeof *HELP_LINES), C_BLUE2);
-        scr_flush();
-        Event ev;
-        if (ui_get(&ev, 60) && (ev.type == EV_KEY || (ev.type == EV_MOUSE && ev.down && !ev.motion)))
-            return;
-    }
+    ui_guide("HOW TO PLAY", HELP_LINES, (int)(sizeof HELP_LINES / sizeof *HELP_LINES));
 }
 
 static void draw_menu(const char *title, const char *const *items, int n, int sel)
@@ -304,11 +295,11 @@ static void draw_menu(const char *title, const char *const *items, int n, int se
     int x = (scr_w - w) / 2, y = (scr_h - h) / 2;
     ui_panel(x, y, w, h, title, C_ORANGE2);
     for (int i = 0; i < n; i++) {
-        uint32_t bg = i == sel ? C_SEL : C_PANEL;
+        uint32_t bg = i == sel ? ICE : SLATE;
         scr_fill(x + 1, y + 2 + i, w - 2, 1, ' ', C_TEXT, bg);
         if (i == sel)
-            scr_put(x + 2, y + 2 + i, glyph(0x25B6, '>'), C_ORANGE2, bg, AT_BOLD);
-        scr_text(x + 4, y + 2 + i, items[i], i == sel ? 231 : C_TEXT, bg, i == sel ? AT_BOLD : 0);
+            scr_put(x + 2, y + 2 + i, glyph(0x25B6, '>'), INK, bg, AT_BOLD);
+        scr_text(x + 4, y + 2 + i, items[i], i == sel ? INK : PAPER, bg, i == sel ? AT_BOLD : 0);
     }
 }
 
@@ -319,15 +310,14 @@ static void draw_menu(const char *title, const char *const *items, int n, int se
  * terminal reports its size.
  */
 #define SQUEEZE_SPAN 0.40f /* a window this much narrower than at its widest joins the bridge */
-#define SQUEEZE_COLS 20    /* term.c never reports fewer columns than this */
 
 static float squeeze_of(int cols, int widest)
 {
-    float span = (float)widest * SQUEEZE_SPAN, room = (float)(widest - SQUEEZE_COLS);
+    if (cols <= TERM_MIN_COLS)
+        return 1.0f; /* the clamp can fully close at the smallest playable width */
+    float span = (float)widest * SQUEEZE_SPAN, room = (float)(widest - TERM_MIN_COLS);
     if (span > room)
         span = room; /* a small window cannot give up more than it has */
-    if (span < 1.0f)
-        return 0.0f;
     float s = (float)(widest - cols) / span;
     return s < 0.0f ? 0.0f : s > 1.0f ? 1.0f : s;
 }
@@ -522,6 +512,8 @@ static void restart_run(Game *g, const PlayOpts *o, RpRecorder *rec)
 
 PlayResult play_level(const PlayOpts *o)
 {
+    if (o->mode != PM_REPLAY)
+        ui_check_keyboard();
     Game *g = malloc(sizeof *g);
     if (!g)
         return PR_MENU;
@@ -534,7 +526,6 @@ PlayResult play_level(const PlayOpts *o)
     }
     struct itimerspec its = { { 0, 1000000000L / TICK_HZ }, { 0, 1000000000L / TICK_HZ } };
     timerfd_settime(tfd, 0, &its, NULL);
-    term_key_reports(true);
 
     const bool coop = o->mode == PM_COOP;
     int st = coop ? ST_COUNT : ST_PLAY;
@@ -569,6 +560,7 @@ PlayResult play_level(const PlayOpts *o)
     const bool squeezes = coop || o->mode == PM_TEST; /* not where a run is recorded: a replay knows nothing of windows */
     int widest = scr_w, on_plate = 0;
     uint64_t last_echo = 0;
+    bool waiting_for_size = false;
     bool pending_restart = false;
     CoopHud ch;
     NetView *nv = coop ? malloc(sizeof *nv) : NULL;
@@ -617,6 +609,28 @@ PlayResult play_level(const PlayOpts *o)
             if ((pfd[1].revents & POLLIN) && read(pfd[1].fd, &acks, sizeof acks) < 0)
                 acks = 0;
         }
+        /* Keep the link alive even when both players are at the resize notice. */
+        uint64_t poll_time = mono_ms();
+        if (coop && !ch.lost && poll_time - last_echo >= 1000) {
+            net_send_echo(o->net);
+            last_echo = poll_time;
+        }
+        UiSize size = ui_check_size();
+        if (size == UI_SIZE_SMALL) {
+            Event ignored;
+            while (ui_get_raw(&ignored, 0)) {}
+            waiting_for_size = true;
+            continue; /* the timer was drained above, so paused ticks never accrue */
+        }
+        if (waiting_for_size) {
+            clear_controls(&keys, &pend);
+            look_away();
+            input_flush();
+            exp = 0;
+            frames_sec = bytes_sec = 0;
+            fps_start = poll_time;
+            waiting_for_size = false;
+        }
         /* ---------- co-op: what the network thread received ---------- */
         bool coop_restart = pending_restart; /* set by the menu, R on the result screen, or the partner */
         pending_restart = false;
@@ -628,10 +642,6 @@ PlayResult play_level(const PlayOpts *o)
             if (!ch.lost && (!nv->connected || now - nv->last_rx > LINK_TIMEOUT_MS)) {
                 ch.lost = true;
                 paused = help = false;
-            }
-            if (now - last_echo >= 1000 && !ch.lost) {
-                net_send_echo(o->net);
-                last_echo = now;
             }
             if (nv->level_ready && !ch.host) { /* the host moved on to the next chamber */
                 result = PR_NEXT;
@@ -868,12 +878,6 @@ PlayResult play_level(const PlayOpts *o)
                      g->deaths + g->peer.deaths);
         }
 
-        if (o->mode != PM_REPLAY && !g_kitty_ok && !g_win32_ok && anim >= 90 && !g_told_keys) {
-            snprintf(toast, sizeof toast, "Keyboard: hold/combine WASD to move; B stops immediately (no key releases).");
-            toast_t = 300;
-            g_told_keys = true;
-        }
-
         /* ---------- simulation ---------- */
         if (st != ST_PLAY || paused || help || ch.lost || !focused) {
             clear_controls(&keys, &pend);
@@ -1021,7 +1025,7 @@ PlayResult play_level(const PlayOpts *o)
 
         /* ---------- render: one frame per new state the terminal is ready for ---------- */
         uint64_t now = mono_ms();
-        bool resized = term_check_resize();
+        bool resized = size == UI_SIZE_CHANGED;
         if (!resized && (anim == last_anim_drawn || now - last_draw < (uint64_t)frame_ms))
             continue; /* nothing new since the last frame */
         if (!resized && g_div > 1 && anim - last_anim_drawn < (uint32_t)g_div)
@@ -1092,7 +1096,6 @@ PlayResult play_level(const PlayOpts *o)
     }
     if (trace)
         fclose(trace);
-    term_key_reports(false);
     close(tfd);
     rp_rec_free(&rec);
     if (coop)

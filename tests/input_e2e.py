@@ -17,18 +17,23 @@ import tempfile
 import termios
 import time
 
+from term_e2e import Model
+
 
 FWD, BACK, RIGHT, TURN_LEFT, SPRINT = 1, 2, 8, 16, 8192
 MOVE = 15
+COLS, ROWS = 170, 50
 ROOT = Path(__file__).resolve().parents[1]
 GAME = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / "portal-c").resolve()
 
 
 class Terminal:
-    def __init__(self, directory, win32=False, mouse=False, pixels=None, cell=(8, 16), extra=None):
+    def __init__(self, directory, win32=False, mouse=False, pixels=None, cell=(8, 16), extra=None,
+                 size=(COLS, ROWS), kitty_flags=11):
         self.home = Path(directory)
         self.knows_win32 = win32        # Windows Terminal: mode 9001 turns keys into press/release reports
         self.win32 = False              # ... and that mode is on
+        self.kitty_flags = kitty_flags  # None = silent, bit 2 = reports event types
         # mode 1016 (mouse reports in pixels): None = no answer, False = "unknown mode", True = knows it;
         # "liar" switches it on but goes on saying it is off, "mute" switches it on and says nothing more,
         # "iterm2" calls it permanently off whatever its state (iTerm2 looks the mode up as 10016) and switches too
@@ -42,7 +47,7 @@ class Terminal:
         self.trace = Path(directory) / "input.trace"
         master, slave = pty.openpty()
         self.fd = master
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", size[1], size[0], 0, 0))
         env = dict(os.environ, HOME=str(directory), TERM="xterm-256color",
                    PORTAL_C_TRACE=str(self.trace), PORTAL_C_QUALITY="1",
                    PORTAL_C_LOG=str(Path(directory) / "perf.log"),
@@ -58,6 +63,8 @@ class Terminal:
         self.yaws = []
         self.pixels_asked = False
         self.output = b""
+        self.capture = None
+        self.screen = None
         self.reader = None
         self.partial = ""
 
@@ -73,6 +80,10 @@ class Terminal:
                 data = os.read(self.fd, 131072)
             except OSError:
                 data = b""
+            if self.capture is not None:
+                self.capture.extend(data)
+            if self.screen is not None:
+                self.screen.feed(data)
             self.output += data
             if self.knows_win32:
                 on, off = self.output.rfind(b"\x1b[?9001h"), self.output.rfind(b"\x1b[?9001l")
@@ -89,6 +100,7 @@ class Terminal:
             for query, reply in ((b"\x1b[5n", b"\x1b[0n"),
                                  (b"\x1b[6n", b"\x1b[1;5R"),
                                  (b"\x1b[c", b"\x1b[?1;2c" if self.answers_attributes else b""),
+                                 (b"\x1b[?u", b"\x1b[?%du" % self.kitty_flags if self.kitty_flags is not None else b""),
                                  (b"\x1b[?2026$p", b"\x1b[?2026;2$y"),
                                  (b"\x1b[?9001$p", b"\x1b[?9001;%d$y" %
                                   ((1 if self.win32 else 2) if self.knows_win32 else 0)),
@@ -499,7 +511,7 @@ def test_pixel_mouse(t):
     t.ticks(20)
     yaw = t.yaws[-1]
     glide(t, 300, 380, 200, 2)
-    got, want = turned(t, yaw), 10 * 4.5 / 80  # a window width (80 cells) turns 4.5 rad
+    got, want = turned(t, yaw), 10 * 4.5 / COLS  # a window width turns 4.5 rad
     assert abs(got - want) < 0.01, "80 pixels turned the view %.3f rad, 10 cells should be %.3f" % (got, want)
     t.delay(1.2)
     log = (t.home / "perf.log").read_text()
@@ -529,7 +541,7 @@ def test_cell_mouse(t):
     t.ticks(20)
     yaw = t.yaws[-1]
     glide(t, 30, 40, 12, 1)
-    got, want = turned(t, yaw), 10 * 4.5 / 80
+    got, want = turned(t, yaw), 10 * 4.5 / COLS
     assert abs(got - want) < 0.01, "10 cells turned the view %.3f rad, should be %.3f" % (got, want)
     print("cell mouse: a terminal without mode 1016 keeps reporting cells")
 
@@ -539,7 +551,7 @@ def cells_turn_the_view(t):
     t.ticks(20)
     yaw = t.yaws[-1]
     glide(t, 30, 40, 12, 1)
-    got, want = turned(t, yaw), 10 * 4.5 / 80
+    got, want = turned(t, yaw), 10 * 4.5 / COLS
     assert abs(got - want) < 0.01, "10 cells turned the view %.3f rad, should be %.3f" % (got, want)
 
 
@@ -591,12 +603,94 @@ def test_no_cell_size(t):
     print("pixel mouse: stays off while the size of a cell is not known")
 
 
+def test_resize_gate():
+    with tempfile.TemporaryDirectory(prefix="resize-e2e-") as directory:
+        t = Terminal(directory, size=(COLS - 1, ROWS))
+        try:
+            t.capture = bytearray()
+
+            def resize(cols, rows):
+                t.capture.clear()
+                fcntl.ioctl(t.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+            def notice(cols, rows):
+                dimensions = b"%d columns x %d rows" % (cols, rows)
+                t.until(lambda: dimensions in t.capture and b"RESIZE TERMINAL" in t.capture,
+                        "missing resize notice for %dx%d" % (cols, rows))
+
+            notice(COLS - 1, ROWS)
+            assert b"170 columns x 50 rows" in t.capture
+            t.send(b"w\r")
+            resize(COLS, ROWS - 1)
+            notice(COLS, ROWS - 1)
+            assert not t.trace.exists(), "level opened below minimum size"
+            resize(COLS, ROWS)
+            t.ticks(6)
+            assert all(btn == 0 for _, btn in t.rows), "blocked startup input reached play"
+            t.saw(t.send(b"\x1b[119;1:1u"), MOVE, FWD)
+            resize(COLS - 1, ROWS + 1)
+            notice(COLS - 1, ROWS + 1)
+            t.send(b"w\r\x1b[27u")
+            halted(t, "simulation advanced behind the resize notice")
+            mark = len(t.rows)
+            resize(COLS + 1, ROWS)
+            t.ticks(8)
+            assert all(btn == 0 for _, btn in t.rows[mark:]), "held or blocked input survived resizing"
+            print("resize gate: both dimensions enforced, simulation and input paused, automatic resume")
+        finally:
+            t.close()
+
+
+def wait_for_keyboard_warning(t):
+    def visible(text):
+        return any(text in "".join(cell[0] for cell in row) for row in t.screen.cells)
+
+    t.until(lambda: visible("This terminal has not reported key releases.") and visible("Enter / Space"),
+            "missing keyboard warning", timeout=4)
+    assert visible("Press B or Backspace")
+    assert visible("Windows Terminal 1.25+")
+    assert visible("WSL2 profile (e.g. Ubuntu)")
+    assert visible("In the game folder, run ./portal-c.")
+    assert visible("macOS  /  iTerm2 3.5.6+ or kitty 0.20.0+")
+    assert visible("ssh user@host")
+    assert visible("On that server, run ./portal-c")
+    assert not t.trace.exists(), "game started before the warning was acknowledged"
+
+
+def test_keyboard_warning():
+    # A terminal can implement CSI u while declining the event-types flag.
+    # Positive replies and actual releases may also arrive after the timeout.
+    for flags, late in ((9, None), (None, b"\x1b[?11u"), (None, b"\x1b[119;1:3u"), (11, None)):
+        with tempfile.TemporaryDirectory(prefix="keyboard-e2e-") as directory:
+            t = Terminal(directory, kitty_flags=flags)
+            try:
+                t.screen = Model("all")
+                if late:
+                    wait_for_keyboard_warning(t)
+                    t.send(late)
+                elif flags == 9:
+                    wait_for_keyboard_warning(t)
+                    t.send(b" ")
+                t.ticks(4)
+                assert all(btn == 0 for _, btn in t.rows), "warning input leaked into play"
+            finally:
+                t.close()
+    print("keyboard warning: partial and silent replies, confirmed support, late reply and real release")
+
+
 def main():
+    test_resize_gate()
+    test_keyboard_warning()
     for test, win32 in ((run, False), (test_win32, True)):
         terminal = None
         with tempfile.TemporaryDirectory(prefix="input-e2e-", dir=ROOT) as directory:
             try:
-                terminal = Terminal(directory, win32)
+                terminal = Terminal(directory, win32, kitty_flags=None)
+                if not win32:
+                    terminal.screen = Model("all")
+                    wait_for_keyboard_warning(terminal)
+                    terminal.send(b"\r")
+                    terminal.screen = None
                 terminal.until(lambda: len(terminal.rows) >= 3, "game did not start")
                 test(terminal)
             finally:

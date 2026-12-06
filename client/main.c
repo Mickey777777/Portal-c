@@ -28,13 +28,14 @@ static void usage(const char *argv0)
            "  --unlock-all     unlock every campaign level\n"
            "  --pad            show what the gamepad reports and what that does, instead of the game\n"
            "  --help           this text\n\n"
+           "minimum terminal size: %d columns x %d rows\n"
            "co-op needs a server both players can reach: run ./portal-server on any machine\n"
            "data directory: ~/.portal-c  (records.dat, levels/, replays/)\n"
            "gamepad: the first one among /dev/input/js* and /dev/input/event*\n"
            "         (PORTAL_C_JOYSTICK=/dev/input/... names another);\n"
            "         under WSL also the Xbox pad that Windows has, read through powershell.exe\n"
            "         (PORTAL_C_PAD_BRIDGE=off: do not)\n",
-           APP_VERSION, argv0);
+           APP_VERSION, argv0, TERM_MIN_COLS, TERM_MIN_ROWS);
 }
 
 int main(int argc, char **argv)
@@ -98,6 +99,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "portal-c: cannot start the input thread\n");
         return 1;
     }
+    ui_wait_for_size();
     if (play_file) {
         menu_play_file(play_file);
     } else if (replay_file) {

@@ -5,6 +5,7 @@
 #define RIFT_INPUT_H
 
 #include "common.h"
+#include <stdatomic.h>
 
 enum {
     K_TAB = 9,
@@ -50,8 +51,10 @@ void        input_stop(void);
 bool        input_get(Event *ev, int timeout_ms); /* 0 = poll, <0 = wait */
 void        input_flush(void);
 const char *input_joystick(void); /* name of connected pad or NULL */
-extern volatile bool g_kitty_ok;   /* key releases are reported: kitty keyboard protocol */
-extern volatile bool g_win32_ok;   /* ... or win32-input-mode (Windows Terminal) */
+extern atomic_bool g_kitty_ok;   /* key releases are reported: kitty keyboard protocol */
+extern atomic_bool g_win32_ok;   /* ... or win32-input-mode (Windows Terminal) */
+typedef enum { KEY_RELEASE_PENDING, KEY_RELEASE_DETECTED, KEY_RELEASE_UNCONFIRMED } KeyReleaseStatus;
+KeyReleaseStatus input_key_release_status(void);
 extern volatile int g_clicks[4];   /* mouse presses received: left, middle, right, Ctrl+left */
 /* For the performance log: Esc key presses; escape codes that arrived in pieces
  * and were put together; pieces dropped because the rest never came; focus

@@ -29,6 +29,11 @@ typedef struct {
     bool locked;
 } UiItem;
 
+/* Visible list rows, shared by the renderer and mouse hit testing. */
+typedef struct {
+    int x, y, w, rows, stride, first;
+} UiRows;
+
 typedef struct UiList {
     const char *title;
     const char *subtitle;
@@ -41,18 +46,26 @@ typedef struct UiList {
      * replace items/n/sel/subtitle; returning false closes the list (-1, key 0) */
     bool (*tick)(struct UiList *L, void *arg);
     void *tick_arg;
+    UiRows (*draw)(const struct UiList *L, int first, void *arg);
+    void *draw_arg;
 } UiList;
 
+typedef enum { UI_SIZE_READY, UI_SIZE_CHANGED, UI_SIZE_SMALL } UiSize;
+UiSize ui_check_size(void);    /* draws the resize notice while too small */
+bool ui_wait_for_size(void);   /* true when the caller should redraw */
+void ui_check_keyboard(void);  /* explain fallback controls once, before interactive play */
 bool ui_get(Event *ev, int timeout_ms);     /* key releases filtered out */
 bool ui_get_raw(Event *ev, int timeout_ms); /* everything, incl. releases */
-void ui_background(int anim);
-void ui_logo(int y, int anim);
+void ui_notice(const char *title, const char *const *lines, int n, const char *footer);
+void ui_guide(const char *title, const char *const *lines, int n);
 int  ui_list(UiList *L);
+
+int    ui_first_row(const UiList *L, int first, int rows);
+UiRows ui_draw_title(const UiList *L, int first, void *launch_time);
 bool ui_prompt(const char *title, const char *label, char *buf, size_t cap);
 bool ui_confirm(const char *title, const char *msg);
 void ui_message_one(const char *title, const char *line);
 void ui_message(const char *title, const char *const *lines, int n);
 void ui_panel(int x, int y, int w, int h, const char *title, uint32_t fg);
-void ui_footer(const char *text);
 
 #endif

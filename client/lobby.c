@@ -1,6 +1,7 @@
 /* Co-op: the way to a server, its rooms, and a session with the partner found there. */
 #include "lobby.h"
 #include "level.h"
+#include "library.h"
 #include "match.h"
 #include "net.h"
 #include "play.h"
@@ -26,21 +27,14 @@
 
 static char g_server[80]; /* HOST[:PORT]: from --server, else the one typed last */
 
-static void lobby_frame(const char *title, const char *const *lines, int n, int anim)
+static void lobby_frame(const char *title, const char *const *lines, int n)
 {
-    ui_background(anim);
-    int w = 24;
-    for (int i = 0; i < n; i++)
-        if (utf8_len(lines[i]) + 6 > w)
-            w = utf8_len(lines[i]) + 6;
-    if (w > scr_w - 2)
-        w = scr_w - 2;
-    int h = n + 4, x = (scr_w - w) / 2, y = (scr_h - h) / 2;
-    ui_panel(x, y, w, h, title, 177);
-    for (int i = 0; i < n; i++)
-        scr_text(x + 3, y + 2 + i, lines[i], i == 0 ? 231 : C_TEXT, C_PANEL, i == 0 ? AT_BOLD : 0);
-    static const char spin[] = "|/-\\";
-    scr_put(x + w - 3, y + 2, (uint32_t)spin[(anim / 6) & 3], C_ORANGE2, C_PANEL, AT_BOLD);
+    const char *footer = NULL;
+    if (n && !strncmp(lines[n - 1], "Esc", 3)) {
+        footer = lines[--n];
+        while (n && !*lines[n - 1]) n--;
+    }
+    ui_notice(title, lines, n, footer);
     scr_flush();
 }
 
@@ -49,7 +43,7 @@ static int lobby_wait(Net *n, bool (*want)(Net *), const char *title, const char
                       int timeout_s)
 {
     time_t start = time(NULL);
-    for (int anim = 0;; anim++) {
+    for (;;) {
         pthread_mutex_lock(&n->mu);
         bool ok = want(n), alive = n->connected && !n->peer_quit;
         pthread_mutex_unlock(&n->mu);
@@ -59,7 +53,7 @@ static int lobby_wait(Net *n, bool (*want)(Net *), const char *title, const char
             return -1;
         if (time(NULL) - start > timeout_s)
             return 0;
-        lobby_frame(title, lines, nl, anim);
+        lobby_frame(title, lines, nl);
         Event ev;
         if (ui_get(&ev, 30) && ev.type == EV_KEY && ev.key == K_ESC)
             return 0;
@@ -231,6 +225,7 @@ static void saved_server(char *addr, size_t cap, bool save)
  * first and may try again.  False when there is no connection in the end. */
 static bool reach_server(Match *m, bool ask)
 {
+    ui_check_keyboard(); /* before either player starts waiting on a partner */
     m->fd = -1;
     if (!g_server[0]) {
         snprintf(g_server, sizeof g_server, "%s", DEFAULT_SERVER);
@@ -247,7 +242,7 @@ static bool reach_server(Match *m, bool ask)
         if (colon)
             *colon = '\0';
         const char *cl[] = { "Connecting to the server...", g_server };
-        lobby_frame(TITLE, cl, 2, 0);
+        lobby_frame(TITLE, cl, 2);
         if (host[0] && match_open(m, host, port) == 0) {
             if (ask)
                 saved_server(g_server, 0, true);
@@ -267,13 +262,13 @@ static bool reach_server(Match *m, bool ask)
 static int server_wait(Match *m, const char *const *lines, int nl, int timeout_s)
 {
     time_t start = time(NULL);
-    for (int anim = 0;; anim++) {
+    for (;;) {
         int r = match_recv(m, 0);
         if (r)
             return r;
         if (timeout_s && time(NULL) - start > timeout_s)
             return 0;
-        lobby_frame(TITLE, lines, nl, anim);
+        lobby_frame(TITLE, lines, nl);
         Event ev;
         if (ui_get(&ev, 30) && ev.type == EV_KEY && ev.key == K_ESC)
             return 0;
@@ -339,23 +334,37 @@ static void join_room(Match *m, uint16_t room, bool quiet)
 }
 
 /* The chamber a new room starts with; -1 = changed their mind. */
+static void coop_chamber_card(LibraryCard *card, int i, const UiList *list, void *arg)
+{
+    const Chamber *ch = &((const Chamber *)arg)[i];
+    snprintf(card->status, sizeof card->status, "%s", ch->custom ? "Custom co-op chamber" : "Two-player chamber");
+    card->label[0] = "PLAYERS";
+    snprintf(card->value[0], sizeof card->value[0], "2");
+    card->label[1] = "BEST TIME";
+    snprintf(card->value[1], sizeof card->value[1], "%s", list->items[i].detail);
+    if (library_load_level(card, ch->path))
+        snprintf(card->note, sizeof card->note, "%s", card->level.hint);
+}
+
 static int pick_chamber(const Chamber *ch, int total)
 {
     UiItem *items = calloc((size_t)total, sizeof *items);
     for (int i = 0; items && i < total; i++) {
-        snprintf(items[i].label, 96, "%2d  %s", i + 1, ch[i].name);
+        snprintf(items[i].label, 96, "%s", ch[i].name);
         Record r;
         if (rec_get(ch[i].id, &r) && r.best_ticks > 0) {
             char tb[16];
             fmt_time(r.best_ticks, tb, sizeof tb);
-            snprintf(items[i].detail, 64, "%s best %s", ch[i].custom ? "custom " : "", tb);
+            snprintf(items[i].detail, 64, "%s", tb);
         } else {
-            snprintf(items[i].detail, 64, "%s", ch[i].custom ? "custom" : "--:--");
+            snprintf(items[i].detail, 64, "--:--");
         }
     }
-    UiList L = { .title = "OPEN A CO-OP ROOM", .subtitle = "pick the chamber to start with - the next ones follow",
+    UiList L = { .title = "OPEN A CO-OP ROOM", .subtitle = "Starting chamber",
                  .items = items, .n = total, .footer = "Enter choose   Esc back" };
-    int first = items ? ui_list(&L) : -1;
+    LibraryPage page = { .kind = LIB_COOP, .heading = "CHAMBERS", .column = "BEST TIME",
+                         .inspect = coop_chamber_card, .data = (void *)ch };
+    int first = items ? library_select(&L, &page) : -1;
     free(items);
     return first;
 }
@@ -377,7 +386,8 @@ typedef struct {
     Match *m;
     MatchRoom rooms[LOBBY_MAX_ROOMS];
     UiItem items[1 + LOBBY_MAX_ROOMS];
-    int n;
+    int n, playing;
+    bool received;
     uint64_t asked;
     char sub[160];
 } Rooms;
@@ -391,8 +401,9 @@ static bool rooms_tick(UiList *L, void *arg)
         if (v->m->type != L_ROOMS)
             continue;
         uint16_t chosen = L->sel > 0 && L->sel <= v->n ? v->rooms[L->sel - 1].id : 0;
-        int playing = 0, sel = chosen ? 0 : L->sel; /* a chosen room that is gone must not turn into its neighbour */
-        v->n = match_rooms(v->m, v->rooms, LOBBY_MAX_ROOMS, &playing);
+        int sel = chosen ? 0 : L->sel; /* a chosen room that is gone must not turn into its neighbour */
+        v->n = match_rooms(v->m, v->rooms, LOBBY_MAX_ROOMS, &v->playing);
+        v->received = true;
         for (int i = 0; i < v->n; i++) {
             snprintf(v->items[1 + i].label, sizeof v->items[0].label, "Join %s", v->rooms[i].name);
             snprintf(v->items[1 + i].detail, sizeof v->items[0].detail, "%s", v->rooms[i].title);
@@ -401,8 +412,7 @@ static bool rooms_tick(UiList *L, void *arg)
         }
         L->n = 1 + v->n;
         L->sel = sel < L->n ? sel : 0;
-        snprintf(v->sub, sizeof v->sub, "server %.60s   -   %d waiting for a partner, %d playing", g_server, v->n,
-                 playing);
+        snprintf(v->sub, sizeof v->sub, "%d waiting   %d playing", v->n, v->playing);
     }
     if (r < 0)
         return false;
@@ -415,6 +425,26 @@ static bool rooms_tick(UiList *L, void *arg)
 
 enum { ROOMS_BACK = -1, ROOMS_LOST = -2, ROOMS_OPEN = 0, ROOMS_JOIN = 1 };
 
+static void room_card(LibraryCard *card, int i, const UiList *list, void *arg)
+{
+    (void)list;
+    const Rooms *v = arg;
+    snprintf(card->status, sizeof card->status, "%s", i ? "Waiting for a partner" : "Host a co-op session");
+    snprintf(card->feature, sizeof card->feature, "%s", i ? "1 / 2" : "2P");
+    card->caption = i ? "Players in room" : "Cooperative play";
+    card->label[0] = "SERVER";
+    snprintf(card->value[0], sizeof card->value[0], "%s", g_server);
+    card->label[1] = i ? "FIRST CHAMBER" : "OPEN ROOMS";
+    if (i)
+        snprintf(card->value[1], sizeof card->value[1], "%s", v->rooms[i - 1].title);
+    else if (v->received)
+        snprintf(card->value[1], sizeof card->value[1], "%d", v->n);
+    else
+        snprintf(card->value[1], sizeof card->value[1], "...");
+    snprintf(card->note, sizeof card->note, "%s",
+             i ? "Join this room to enter its first chamber together." : "Pick a starting chamber and wait for your partner.");
+}
+
 static int rooms_screen(Match *m, uint16_t *room)
 {
     Rooms *v = calloc(1, sizeof *v);
@@ -422,12 +452,13 @@ static int rooms_screen(Match *m, uint16_t *room)
         return ROOMS_BACK;
     v->m = m;
     snprintf(v->items[0].label, sizeof v->items[0].label, "Open a room");
-    snprintf(v->items[0].detail, sizeof v->items[0].detail, "pick a chamber, wait for a partner");
-    snprintf(v->sub, sizeof v->sub, "server %.60s   -   asking for the rooms...", g_server);
+    snprintf(v->items[0].detail, sizeof v->items[0].detail, "Host");
+    snprintf(v->sub, sizeof v->sub, "Finding rooms...");
     UiList L = { .title = TITLE, .subtitle = v->sub, .items = v->items, .n = 1,
-                 .footer = "Enter choose   Esc back   (rooms appear here by themselves)",
+                 .footer = "Enter choose   Esc back",
                  .tick = rooms_tick, .tick_arg = v };
-    int s = ui_list(&L), res = ROOMS_BACK;
+    LibraryPage page = { .kind = LIB_COOP, .heading = "ROOMS", .inspect = room_card, .data = v };
+    int s = library_select(&L, &page), res = ROOMS_BACK;
     if (s < 0)
         res = m->fd < 0 ? ROOMS_LOST : ROOMS_BACK;
     else if (s == 0)
@@ -496,7 +527,7 @@ void lobby_join(const char *who)
     const char *lines[] = { l1, l2, "", "Esc = cancel" };
     MatchRoom *rooms = calloc(LOBBY_MAX_ROOMS, sizeof *rooms);
     uint64_t asked = 0;
-    for (int anim = 0; rooms && m.fd >= 0; anim++) {
+    while (rooms && m.fd >= 0) {
         if (mono_ms() - asked >= 500) {
             match_list(&m);
             asked = mono_ms();
@@ -517,7 +548,7 @@ void lobby_join(const char *who)
             }
             continue; /* that room was taken in the meantime: keep looking */
         }
-        lobby_frame(TITLE, lines, 4, anim);
+        lobby_frame(TITLE, lines, 4);
         Event ev;
         if (ui_get(&ev, 30) && ev.type == EV_KEY && ev.key == K_ESC)
             break;

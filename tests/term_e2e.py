@@ -32,7 +32,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 GAME = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / "portal-c").resolve()
-COLS, ROWS = 100, 30
+COLS, ROWS = 170, 50
 FRAME = re.compile(rb"\x1b\[\?2026h.*?\x1b\[\?2026l", re.S)  # what lies between frames is not picture
 
 
@@ -106,6 +106,8 @@ class Model:
                 break
             body, final = text[i + 2:j], text[j]
             i = j + 1
+            if body == "?" and final == "u":
+                answers += b"\x1b[?11u"
             if body[:1] in ("?", "<", ">", "="):
                 continue  # modes, keyboard protocol: no effect on the cells
             nums = [int(t) if t.isdigit() else 0 for t in body.split(";")] if body else []

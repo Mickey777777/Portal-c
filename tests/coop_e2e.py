@@ -41,8 +41,8 @@ P2 = [
     "g 17.5 3.5 t 180 A g 15.5 5.5 g 13.5 5.5 t -75.96 B g 16.5 5.5 g 20.7 3.5",
     "b g 6.5 4.5 g 19.5 4.5 s 100 b x s 0 g 24.7 4.5",
 ]
-COLS, ROWS = 120, 40
-NARROW = 0.45  # share of the width a full squeeze takes away here (the game asks for 40%)
+COLS, ROWS = 200, 50
+NARROW_COLS = 170  # a full squeeze must fit inside the playable window range
 
 
 work = tempfile.mkdtemp(prefix="portal-c-e2e-")
@@ -59,7 +59,8 @@ def spawn(name, args, script):
                    PORTAL_C_JOYSTICK=os.path.join(home, "no-joystick"))
         os.execve(game, [game, "--name", name] + args, env)
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
-    return {"name": name, "pid": pid, "fd": fd, "log": log, "alive": True, "asked": 0, "widths": []}
+    return {"name": name, "pid": pid, "fd": fd, "log": log, "alive": True, "asked": 0, "widths": [],
+            "query_tail": b""}
 
 
 def hand_on_the_window(p):
@@ -68,7 +69,7 @@ def hand_on_the_window(p):
         return
     asks = [l.split() for l in open(p["log"]).read().splitlines() if l.startswith("squeeze ")]
     for ask in asks[p["asked"]:]:
-        cols = round(COLS * (1 - NARROW * int(ask[2]) / 100))
+        cols = COLS - round((COLS - NARROW_COLS) * int(ask[2]) / 100)
         fcntl.ioctl(p["fd"], termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, cols, 0, 0))
         p["widths"].append(cols)
     p["asked"] = len(asks)
@@ -102,8 +103,14 @@ while any(p["alive"] for p in procs) and time.time() < deadline:
         hand_on_the_window(p)
         if p["fd"] in ready:
             try:
-                if not os.read(p["fd"], 65536):  # the picture itself is not looked at
+                data = os.read(p["fd"], 65536)
+                if not data:
                     p["alive"] = False
+                else:
+                    wire = p["query_tail"] + data
+                    if b"\x1b[?u" in wire:
+                        os.write(p["fd"], b"\x1b[?11u")
+                    p["query_tail"] = wire[-3:]
             except OSError:
                 p["alive"] = False
         if p["alive"] and os.waitpid(p["pid"], os.WNOHANG)[0]:
@@ -121,9 +128,8 @@ for p in procs:
         failures.append("%s cleared %s, expected 1..%d" % (p["name"], cleared or "nothing", len(P1)))
     if not any(l.startswith("restart 1 ") for l in lines):
         failures.append(p["name"] + " did not restart chamber 1 with its partner")
-    narrow = round(COLS * (1 - NARROW))
-    if p["widths"] != [narrow, COLS]:
-        failures.append("%s's window went through the widths %s, expected %s" % (p["name"], p["widths"], [narrow, COLS]))
+    if p["widths"] != [NARROW_COLS, COLS]:
+        failures.append("%s's window went through the widths %s, expected %s" % (p["name"], p["widths"], [NARROW_COLS, COLS]))
     print("%-5s %s" % (p["name"], "; ".join(lines) if lines else "(no log)"))
 server.send_signal(signal.SIGTERM)
 server.wait()
