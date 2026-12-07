@@ -27,6 +27,7 @@
 
 static Event g_q[QCAP];
 static int g_qh, g_qt;
+static bool g_focused = true; /* updated by the input thread under the queue lock */
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
 static pthread_t g_th;
@@ -86,6 +87,13 @@ static void push(const Event *e)
         }
     }
     int nt = (g_qt + 1) % QCAP;
+    if (e->type == EV_KEY && !e->gamepad && e->act != 3) {
+        /* An actual key press also recovers from a missing focus-in report. */
+        bool focused = e->key != K_FOCUS_OUT;
+        if (focused != g_focused && nt == g_qh)
+            g_qh = (g_qh + 1) % QCAP; /* make room for the focus change */
+        g_focused = focused;
+    }
     if (nt != g_qh) {
         g_q[g_qt] = *e;
         g_qt = nt;
@@ -114,7 +122,9 @@ static void push_key_act(int k, int act)
 /* the gamepad (pad.c) */
 static void push_gamepad_act(int k, int act)
 {
-    push_key_source(k, act, true);
+    /* Keep reading the device while blurred so a held control is not a new press on refocus. */
+    if (g_focused)
+        push_key_source(k, act, true);
 }
 
 static void push_key(int k)
@@ -166,11 +176,13 @@ bool input_get(Event *ev, int timeout_ms)
     return ok;
 }
 
-void input_flush(void)
+bool input_flush(void)
 {
     pthread_mutex_lock(&g_mu);
     g_qh = g_qt;
+    bool focused = g_focused;
     pthread_mutex_unlock(&g_mu);
+    return focused;
 }
 
 const char *input_joystick(void)

@@ -17,7 +17,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from term_e2e import Model
-from input_e2e import BACK, FWD, GAME, MOVE, RIGHT, ROOT, TURN_LEFT, Terminal  # noqa: E402
+from input_e2e import BACK, FWD, GAME, MOVE, RIGHT, ROOT, TURN_LEFT, Terminal, packed  # noqa: E402
 
 LEFT, TURN_RIGHT, JUMP, FIRE_A, FIRE_B, USE, CLEAR, LOOK_UP, LOOK_DOWN = 4, 32, 64, 128, 256, 512, 1024, 2048, 4096
 LOOK = TURN_LEFT | TURN_RIGHT | LOOK_UP | LOOK_DOWN
@@ -249,6 +249,68 @@ def test_windows_bridge(t, bridge):
     print("windows bridge: started again after it died; the game says once a second that it is there")
 
 
+def test_terminal_focus():
+    with tempfile.TemporaryDirectory() as first_dir, tempfile.TemporaryDirectory() as second_dir:
+        pad1, pad2 = Bridge(first_dir), Bridge(second_dir)
+        first = Terminal(first_dir, win32=True, extra={"PORTAL_C_PAD_BRIDGE": pad1.path})
+        second = Terminal(second_dir, win32=True, mouse=True, args=[], extra={"PORTAL_C_PAD_BRIDGE": pad2.path})
+
+        def report(buttons=0, ly=0):
+            line = "P %d 0 0 0 %d 0 0" % (buttons, ly)
+            return pad1.report(first, line), pad2.report(second, line)
+
+        def menu_shows(text):
+            return any(text in "".join(cell[0] for cell in row) for row in second.screen.cells)
+
+        try:
+            first.capture, second.capture = bytearray(), bytearray()
+            second.screen = Model("all")
+            first.until(lambda: first.win32 and len(first.rows) >= 3 and pad1.starts(), "first game did not start")
+            second.until(lambda: second.win32 and menu_shows("W/S") and pad2.starts(), "second menu did not open")
+            second.send(packed("\x1b[O"))
+            mark, _ = report(0x1000, FULL)  # A and the left stick, on both bridges
+            first.saw(mark, MOVE, FWD)
+            second.delay(0.2)
+            assert menu_shows("W/S") and not menu_shows("CHAMBERS"), "background menu accepted the pad"
+            for t in (first, second):
+                assert b"\x1b[?1004h" in t.capture, "game must request terminal focus reports even with --no-mouse"
+                t.capture = None
+
+            first.send(b"\x1b[O")
+            second.send(packed("\x1b[I"))
+            report(0x1000, FULL)
+            second.delay(0.15)
+            assert menu_shows("W/S"), "refocusing replayed a held pad control"
+            report()
+            report(0x1000)
+            second.until(lambda: menu_shows("A  Play"), "focused pad did not select the campaign")
+            report()
+            report(0x1000)
+            second.until(lambda: len(second.rows) >= 3, "focused pad did not start the chamber")
+            _, mark = report(ly=FULL)
+            second.saw(mark, MOVE, FWD)
+            first.delay(0.1)
+            stopped = len(first.rows)
+            first.delay(0.15)
+            assert len(first.rows) == stopped, "background chamber kept running"
+
+            second.send(packed("\x1b[O"))
+            mark = first.send(b"\x1b[I")
+            held(first, mark, MOVE, 0, "held stick leaked into the refocused chamber", ticks=6)
+            mark, _ = report(ly=-FULL)
+            first.saw(mark, MOVE, BACK)
+            second.delay(0.1)
+            stopped = len(second.rows)
+            second.delay(0.15)
+            assert len(second.rows) == stopped, "second chamber kept running after focus returned to the first"
+        finally:
+            first.close()
+            second.close()
+            os.close(pad1.fd)
+            os.close(pad2.fd)
+    print("two terminals: only the focused game accepts the shared Xbox pad in menus and chambers")
+
+
 def test_failed_bridge(t, bridge):
     t.delay(4.5)  # a bridge that worked would be started again after 3 s
     assert len(bridge.starts()) == 1, "a bridge that never said a word must not be started over and over"
@@ -371,6 +433,7 @@ def test_campaign_clear(directory):
 
 
 def main():
+    test_terminal_focus()
     with tempfile.TemporaryDirectory(prefix="pad-e2e-", dir=ROOT) as directory:
         test_monitor(directory)
     with tempfile.TemporaryDirectory(prefix="pad-clear-") as directory:

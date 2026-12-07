@@ -38,11 +38,10 @@ static bool g_full_redraw;
 static char *g_out;
 static size_t g_outlen, g_outcap;
 
-/* alt screen, hide cursor, disable autowrap */
-/* alt screen, hide cursor, no autowrap, xterm: hide the mouse pointer while in the window */
-static const char SEQ_ENTER[] = "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[>3p\x1b[>0u";
+/* Alt screen, hidden cursor and pointer, no autowrap. Track focus even with --no-mouse. */
+static const char SEQ_ENTER[] = "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[>3p\x1b[>0u\x1b[?1004h";
 /* click + any-motion tracking, SGR extended coordinates */
-static const char SEQ_MOUSE_ON[] = "\x1b[?1000h\x1b[?1003h\x1b[?1006h\x1b[?1004h"; /* + focus events */
+static const char SEQ_MOUSE_ON[] = "\x1b[?1000h\x1b[?1003h\x1b[?1006h";
 /* Pop the keyboard mode pushed by raw_on before handing control back to the shell. */
 static const char SEQ_LEAVE[] =
     "\x1b[>1p\x1b[<u\x1b[?9001l\x1b[?1004l\x1b[?1000l\x1b[?1003l\x1b[?1016l\x1b[?1006l\x1b[0m\x1b[?7h"
