@@ -1,0 +1,17 @@
+name: Sense of Scale
+hint: The white cube stays as big as it looks. Look at it from a few steps back and press E: it goes as far as you look. Picked up close, it looks big and lands big. The square button needs it big.
+par: 45
+face: E
+face2: W
+map:
+XXXXXXXXXXXXXXXXXXXXXXXXXX
+X.......D........X.......X
+X.......~~~......X.......X
+X.......~~~......X...k...X
+X.......~~~......X.......X
+X.S.P...~~~..T...X.......E
+X.......~~~......X.......E
+X.......~~~......X.......X
+X.......~~~..............X
+X.......~~~..............X
+XXXXXXXXXXXXXXXXXXXXXXXXXX
