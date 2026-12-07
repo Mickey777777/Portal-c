@@ -11,7 +11,7 @@
 
 #include "game.h"
 
-enum { CS_DEAD = 1, CS_AT_EXIT = 2 };
+enum { CS_DEAD = 1, CS_AT_EXIT = 2, CS_SECONDARY_SHOT = 4 };
 enum { CC_ALIVE = 1, CC_HELD = 2 };
 
 typedef struct {

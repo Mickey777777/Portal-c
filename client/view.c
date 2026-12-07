@@ -42,7 +42,7 @@
 #define PLANE     0.90f /* tan(fov/2): ~84 degree horizontal field of view */
 #define MAX_DEPTH 10    /* rifts seen through rifts */
 #define MAX_MESH  6
-#define FIG_PARTS 10    /* boxes a figure is built from */
+#define FIG_PARTS 16    /* boxes a figure is built from */
 #define MAX_BOX   (MAX_CUBES + 2 * FIG_PARTS)
 #define MAX_BH    800   /* sample rows: the column renderer keeps per-row flags on the stack */
 #define PORTAL_A  0.40f /* oval half-width (cells)  */
@@ -355,14 +355,17 @@ static inline float lstep(float v)
 /* A cube is one box; a player is a small figure built from several: helmet,
  * torso, back pack, two arms (the right one bent forward, holding the rift
  * caster) and two legs that swing as it walks. */
-enum { BX_CRATE, BX_HEAD, BX_BODY, BX_PACK, BX_ARM_L, BX_ARM_R, BX_FOREARM, BX_TOOL, BX_TOOL_TIP, BX_LEG, BX_PCUBE };
+enum {
+    BX_CRATE, BX_HEAD, BX_CROWN, BX_JAW, BX_HEADSET, BX_BODY, BX_PACK, BX_ARM_L, BX_ARM_R,
+    BX_FOREARM, BX_GRIP, BX_PRISM, BX_LEG, BX_SHOE, BX_PCUBE
+};
 
 typedef struct {
     float x, y, rx, ry, z0, z1, c, s; /* footprint centre, half sizes along / across its facing, height range, rotation */
     float light;
     float shadow; /* radius of the blob shadow on the floor, 0 = casts none */
     uint8_t kind;
-    uint8_t pal;  /* figure colours: 0 = you, 1 = your partner */
+    uint8_t outfit; /* jacket colour follows the player across both clients */
     bool self;    /* your own body: only ever seen through a rift */
 } Box;
 
@@ -482,8 +485,8 @@ static uint32_t tex_wall(int tile, float u, float z, float fu, float fz, int ani
     case T_EXIT: {
         if (u < 0.10f || u > 0.90f || z > WALL_H * 0.90f)
             return 0x005F00u;
-        /* chevrons climbing up: "this way out" */
-        float ph = frac(z * 1.5f - fabsf(u - 0.5f) - (float)(anim / 4) * 0.08f);
+        /* chevrons climbing up, their tips leading: "this way out" */
+        float ph = frac(z * 1.5f + fabsf(u - 0.5f) - (float)(anim / 4) * 0.08f);
         return (ph < 0.22f ? 0xAFFFAFu : fabsf(u - 0.5f) < 0.24f ? 0x00D75Fu : 0x00AF5Fu) | EMIT;
     }
     }
@@ -601,8 +604,9 @@ static uint32_t tex_floor(const Frame *F, float wx, float wy, float fpx, float f
             return 0xD7AF00u | EMIT;
         float dx = t == T_PAD_E ? 1.0f : t == T_PAD_W ? -1.0f : 0.0f;
         float dy = t == T_PAD_S ? 1.0f : t == T_PAD_N ? -1.0f : 0.0f;
+        /* chevrons running the way it throws you, their tips leading */
         float a = (fx - 0.5f) * dx + (fy - 0.5f) * dy, b = fabsf((fx - 0.5f) * -dy + (fy - 0.5f) * dx);
-        return (frac((a - b) * 2.0f - (float)(F->anim / 4) * 0.12f) < 0.45f ? 0xFFD700u : 0xAF8700u) | EMIT;
+        return (frac((a + b) * 2.0f - (float)(F->anim / 4) * 0.12f) < 0.45f ? 0xFFD700u : 0xAF8700u) | EMIT;
     }
     case T_PAD_UP: { /* rings that close in on the middle: up, through the ceiling */
         if (fx < 0.07f || fy < 0.07f || fx > 0.93f || fy > 0.93f)
@@ -645,17 +649,24 @@ static uint32_t tex_ceil(const Game *g, float wx, float wy, float fpx, float fpy
     return mix(base, 0x262626u, kx > ky ? kx : ky);
 }
 
-/* The two suits.  You wear your rift colours (blue left shoulder, orange
- * right, as on the crosshair); your partner is purple with the colours its
- * rifts have on your screen.  Visor, chest light and pack cell glow, so a
- * figure can be made out in the dark and from behind. */
+/* The headset light, pack and caster use the owner's rift colours as seen by the
+ * viewer. Clothes follow the co-op spawn slot, even in a view through a rift. */
 typedef struct {
-    uint32_t helmet, suit, plate, legs, dark, visor, left, right;
+    uint32_t helmet, pack_trim, dark, visor, left;
 } FigPal;
 static const FigPal FIG[2] = {
-    { 0xE4E4E4u, 0x5F87AFu, 0x87AFD7u, 0x5F5F87u, 0x262626u, 0xFFAF00u, 0x0087FFu, 0xFF8700u },
-    { 0xD7AFFFu, 0xAF5FD7u, 0xD787FFu, 0x5F00AFu, 0x30003Au, 0xFF87D7u, 0xAF5FFFu, 0xFF5FAFu },
+    { 0xE4E4E4u, 0x5F5F87u, 0x262626u, 0xFFAF00u, 0x0087FFu },
+    { 0xD8DFE2u, 0x5F00AFu, 0x30003Au, 0xFF87D7u, 0xAF5FFFu },
 };
+
+typedef struct {
+    uint32_t jacket, rib, trousers, accent;
+} Outfit;
+static const Outfit OUTFITS[2] = {
+    { 0x398CB4u, 0x254B68u, 0x5A7085u, 0xFFAB62u }, /* petrol blue and apricot */
+    { 0xAB608Au, 0x553951u, 0x75667Fu, 0xFFA7AEu }, /* plum and rose */
+};
+#define CANVAS_CREAM 0xFFEACDu
 
 enum { FACE_FRONT, FACE_BACK, FACE_RIGHT, FACE_LEFT, FACE_TOP, FACE_BOTTOM };
 
@@ -664,7 +675,8 @@ enum { FACE_FRONT, FACE_BACK, FACE_RIGHT, FACE_LEFT, FACE_TOP, FACE_BOTTOM };
  * bottom: p back to front, q left to right. */
 static uint32_t tex_box(const Box *b, int face, float p, float q)
 {
-    const FigPal *f = &FIG[b->pal & 1];
+    const FigPal *f = &FIG[b->self ? 0 : 1];
+    const Outfit *outfit = &OUTFITS[b->outfit];
     bool side = face == FACE_RIGHT || face == FACE_LEFT, lid = face >= FACE_TOP;
     switch (b->kind) {
     case BX_CRATE: {
@@ -682,77 +694,108 @@ static uint32_t tex_box(const Box *b, int face, float p, float q)
     }
     case BX_PCUBE:
         return pcube_face(p, q);
-    case BX_HEAD: /* helmet: a glowing visor that wraps round to the sides, a stripe over the top */
+    case BX_CROWN: { /* the single off-centre stripe runs over both steps of the shell */
+        if (side || face == FACE_BOTTOM)
+            return f->helmet;
+        float across = face == FACE_TOP ? q : p;
+        return across > 0.25f && across < 0.40f ? outfit->jacket : f->helmet;
+    }
+    case BX_HEAD: {
         if (lid)
-            return fabsf(q - 0.5f) < 0.16f ? f->left : f->helmet;
-        if (q > 0.86f)
-            return f->dark; /* neck ring */
-        if (face == FACE_FRONT && q > 0.26f && q < 0.66f && p > 0.12f && p < 0.88f)
-            return f->visor | EMIT;
-        if (side && q > 0.26f && q < 0.66f && p > 0.58f)
-            return f->visor | EMIT;
-        if (side && hypotf(p - 0.34f, q - 0.46f) < 0.15f)
-            return f->dark; /* ear piece */
-        if (face == FACE_BACK && fabsf(p - 0.5f) < 0.16f && q < 0.70f)
-            return f->left;
-        return f->helmet;
-    case BX_BODY:
-        if (lid)
-            return f->plate;
-        if (q > 0.84f)
-            return f->dark; /* belt */
-        if (q < 0.10f)
-            return f->dark; /* collar */
+            return f->helmet;
         if (face == FACE_FRONT) {
-            if (fabsf(p - 0.5f) < 0.10f && q > 0.26f && q < 0.48f)
-                return f->visor | EMIT; /* chest light */
-            if (fabsf(p - 0.5f) < 0.30f && q > 0.16f && q < 0.62f)
-                return f->plate;
+            /* The clipped corners and dark rim frame a matte lens. */
+            float corner = fmaxf(0.0f, fabsf(2.0f * p - 1.0f) - 0.58f);
+            float brow = 0.10f + 0.60f * corner, chin = 0.90f - 0.70f * corner;
+            if (q < brow || q > chin)
+                return f->helmet;
+            if (q < brow + 0.13f || q > chin - 0.12f || p < 0.08f || p > 0.92f)
+                return 0x233243u;
+            return 0x344B60u;
         }
-        return f->suit;
+        if (side) {
+            if (p > 0.64f && q > 0.22f && q < 0.75f)
+                return p > 0.84f ? 0x385870u : 0x233243u;
+            if (p < 0.65f && q > 0.38f && q < 0.58f)
+                return outfit->rib; /* headset strap */
+        } else if (fabsf(p - 0.5f) < 0.31f && q > 0.28f && q < 0.76f) {
+            return q > 0.47f && q < 0.56f ? f->helmet : outfit->rib; /* rear exhaust slots */
+        }
+        return f->helmet;
+    }
+    case BX_HEADSET: { /* the ends of one cross-piece stand proud of the shell at each ear */
+        if (!side)
+            return outfit->rib;
+        float r = hypotf(2.0f * p - 1.0f, 2.0f * q - 1.0f);
+        if (r < 0.32f)
+            return f->visor | EMIT;
+        return r < 0.75f ? outfit->jacket : outfit->rib;
+    }
+    case BX_JAW:
+        if (face == FACE_BOTTOM || (!lid && q > 0.62f))
+            return 0x28323Cu; /* neck seal meeting the jacket collar */
+        return face == FACE_FRONT && fabsf(p - 0.5f) < 0.19f ? outfit->jacket : f->helmet;
+    case BX_BODY: {
+        if (lid)
+            return face == FACE_TOP ? CANVAS_CREAM : outfit->rib;
+        if (q > 0.80f) /* striped knit waistband */
+            return q > 0.86f && q < 0.92f ? outfit->accent : outfit->rib;
+        if (face == FACE_FRONT && fabsf(p - 0.5f) < 0.045f)
+            return q < 0.24f ? outfit->accent : outfit->rib; /* zipper and pull */
+        /* The cream yoke meets the sleeves at the same height on both sides. */
+        float seam = side ? 0.24f : 0.24f + 0.24f * (1.0f - fabsf(2.0f * p - 1.0f));
+        if (q < seam)
+            return CANVAS_CREAM;
+        if (q < seam + 0.065f)
+            return outfit->accent;
+        return outfit->jacket;
+    }
     case BX_PACK: /* power pack: its cell glows in the colour of the first rift */
         if (face == FACE_BACK && fabsf(p - 0.5f) < 0.20f && q > 0.14f && q < 0.82f)
             return f->left | EMIT;
         if (lid)
             return fabsf(q - 0.5f) < 0.20f ? f->left | EMIT : f->dark;
-        return face == FACE_BACK && (q < 0.08f || q > 0.90f) ? f->legs : f->dark;
+        return face == FACE_BACK && (q < 0.08f || q > 0.90f) ? f->pack_trim : f->dark;
     case BX_ARM_L:
-    case BX_ARM_R: /* shoulder pads in the two rift colours, gloves */
+    case BX_ARM_R:
         if (lid)
-            return b->kind == BX_ARM_L ? f->left : f->right;
-        if (q < 0.30f)
-            return b->kind == BX_ARM_L ? f->left : f->right;
-        return q > 0.80f ? f->dark : f->suit;
-    case BX_FOREARM: /* held out forwards: the glove is at the front end */
-        if (side || lid)
-            return p > 0.70f ? f->dark : f->suit;
-        return face == FACE_FRONT ? f->dark : f->suit;
-    case BX_TOOL: /* ivory grip, brass collar and the high end of the smoky glass */
-        if (face == FACE_BOTTOM || (side && q > 0.78f))
-            return 0x34484Bu;
-        if (face == FACE_BACK || p < 0.35f)
-            return 0xD8CFC7u;
-        if (p < 0.47f)
-            return 0xB59676u;
-        if (side && fabsf(q - (0.30f + 0.45f * p)) < 0.10f)
-            return f->left | EMIT;
-        return 0x7084A9u;
-    case BX_TOOL_TIP: /* lower, narrower end of the prism */
-        if (face == FACE_BOTTOM || (side && q > 0.73f))
-            return 0x34484Bu;
-        if (face == FACE_FRONT)
-            return fabsf(p - 0.5f) < 0.30f && fabsf(q - 0.5f) < 0.30f ? f->right | EMIT : 0x54688Bu;
-        if (side && fabsf(q - (0.56f - 0.13f * p)) < 0.13f)
-            return f->left | EMIT;
-        return 0x7084A9u;
+            return face == FACE_TOP ? CANVAS_CREAM : outfit->rib;
+        if (b->kind == BX_ARM_L && q > 0.87f)
+            return f->dark; /* free hand */
+        if (b->kind == BX_ARM_L && q > 0.72f)
+            return q < 0.77f ? outfit->accent : outfit->rib;
+        return q < 0.29f || q > 0.44f ? CANVAS_CREAM : outfit->jacket;
+    case BX_FOREARM:
+        if (side || lid) {
+            if (p < 0.53f)
+                return CANVAS_CREAM;
+            if (p < 0.74f)
+                return p < 0.60f ? outfit->accent : outfit->rib;
+            return f->dark;
+        }
+        return face == FACE_FRONT ? f->dark : CANVAS_CREAM;
+    case BX_GRIP:
+        if (face == FACE_BOTTOM || (side && q > 0.82f))
+            return GUN_BODY_COLORS['c' - 'a']; /* charcoal underframe */
+        if (face == FACE_FRONT || ((side || lid) && p > 0.68f + (side ? 0.15f * q : 0.0f)))
+            return GUN_BODY_COLORS['h' - 'a']; /* brass ferrule */
+        if (side && q > 0.54f + 0.22f * p)
+            return GUN_BODY_COLORS['w' - 'a']; /* recessed lower grip */
+        return GUN_BODY_COLORS['z' - 'a']; /* ivory grip */
     case BX_LEG:
-        if (lid)
-            return f->legs;
-        if (q > 0.80f)
-            return f->dark; /* boot */
-        if (face == FACE_FRONT && q > 0.40f && q < 0.56f)
-            return f->plate; /* knee pad */
-        return f->legs;
+        if (!lid && q > 0.85f)
+            return outfit->rib; /* gathered trouser cuff */
+        if (side && p > 0.44f && p < 0.62f)
+            return outfit->jacket;
+        return outfit->trousers;
+    case BX_SHOE:
+        if (face == FACE_BOTTOM || (!lid && q > 0.77f))
+            return outfit->rib; /* rubber sole */
+        if (face == FACE_TOP)
+            return p < 0.62f ? outfit->jacket : CANVAS_CREAM;
+        if ((side && p < 0.26f) || (face == FACE_BACK && fabsf(p - 0.5f) < 0.19f))
+            return outfit->accent; /* heel tab */
+        return CANVAS_CREAM;
     }
     return 0x808080u;
 }
@@ -789,6 +832,28 @@ static int flat_rift_at(const Frame *F, float wx, float wy, int nz, float *e)
     return -1;
 }
 
+/* The glass narrows in height and width from its ferrule to its emitter. */
+#define PRISM_DROP 0.72f
+#define PRISM_NARROW 0.50f
+enum { PRISM_ROOF = 3, PRISM_LEFT, PRISM_RIGHT };
+
+/* Intersect the current ray interval with the inside (distance <= 0) of a plane. */
+static bool clip_prism_plane(float distance, float speed, int face, float *enter, float *leave, int *axis)
+{
+    if (fabsf(speed) < 1e-7f)
+        return distance <= 0.0f;
+    float t = -distance / speed;
+    if (speed < 0.0f) {
+        if (t > *enter) {
+            *enter = t;
+            *axis = face;
+        }
+    } else if (t < *leave) {
+        *leave = t;
+    }
+    return *enter < *leave;
+}
+
 /* A ray from o along the unit vector d into a box: entry distance and the axis
  * of the entered face (0 front / back, 1 the sides, 2 top / bottom). */
 static bool box3(const Box *b, const float o[3], const float d[3], float tmax, float *t, int *axis)
@@ -797,6 +862,10 @@ static bool box3(const Box *b, const float o[3], const float d[3], float tmax, f
     float l[3] = { b->c * rx + b->s * ry, -b->s * rx + b->c * ry, o[2] };
     float ld[3] = { b->c * d[0] + b->s * d[1], -b->s * d[0] + b->c * d[1], d[2] };
     float lo[3] = { -b->rx, -b->ry, b->z0 }, hi[3] = { b->rx, b->ry, b->z1 };
+    if (b->kind == BX_PRISM) { /* clip the glass at a floor or ceiling rift without resizing it */
+        lo[2] = fmaxf(lo[2], 0.0f);
+        hi[2] = fminf(hi[2], WALL_H);
+    }
     float tin = -1e30f, tout = 1e30f;
     for (int a = 0; a < 3; a++) {
         if (fabsf(ld[a]) < 1e-7f) {
@@ -817,31 +886,70 @@ static bool box3(const Box *b, const float o[3], const float d[3], float tmax, f
         if (t2 < tout)
             tout = t2;
     }
+    if (b->kind == BX_PRISM && tout > tin) {
+        float invlen = 0.5f / b->rx, invh = 1.0f / (b->z1 - b->z0);
+        float u = (l[0] + b->rx) * invlen, du = ld[0] * invlen;
+        float v = l[1] / b->ry, dv = ld[1] / b->ry;
+        float h = (l[2] - b->z0) * invh, dh = ld[2] * invh;
+        if (!clip_prism_plane(h + PRISM_DROP * u - 1, dh + PRISM_DROP * du, PRISM_ROOF, &tin, &tout, axis) ||
+            !clip_prism_plane(-v + PRISM_NARROW * u - 1, -dv + PRISM_NARROW * du, PRISM_LEFT, &tin, &tout, axis) ||
+            !clip_prism_plane(v + PRISM_NARROW * u - 1, dv + PRISM_NARROW * du, PRISM_RIGHT, &tin, &tout, axis))
+            return false;
+    }
     if (tout <= tin || tin < 1e-4f || tin >= tmax)
         return false;
     *t = tin;
     return true;
 }
 
-static uint32_t box3_colour(const Box *b, const float o[3], const float d[3], float t, int axis)
+/* u runs from the grip to the tip; h and v are relative to the tapered cross-section. */
+static uint32_t prism_glass(int face, float u, float v, float h, uint32_t beam)
+{
+    const uint32_t *ink = GUN_BODY_COLORS; /* same materials as the first-person sprite */
+    if (face == FACE_BOTTOM || (face != FACE_TOP && h < 0.20f))
+        return ink['c' - 'a'];
+    if (face == FACE_FRONT)
+        return fabsf(v) < 0.61f && h > 0.28f && h < 0.86f ? beam | EMIT : ink['m' - 'a'];
+    if (face == FACE_TOP) {
+        if (fabsf(v) > 0.75f)
+            return ink['s' - 'a'];
+        return v > 0.08f + 0.46f * u ? ink['r' - 'a'] : ink['o' - 'a'];
+    }
+    if (face == FACE_BACK)
+        return ink['h' - 'a'];
+    /* The light bends near the ferrule, then follows the lower edge to the emitter. */
+    float line = u < 0.24f ? 0.83f - 1.72f * u : 0.42f + 0.14f * (u - 0.24f);
+    if (fabsf(h - line) < 0.12f)
+        return beam | EMIT;
+    return h > 0.70f - 0.28f * u ? ink['p' - 'a'] : ink['l' - 'a'];
+}
+
+static uint32_t box3_colour(const Game *g, const Box *b, const float o[3], const float d[3], float t, int axis)
 {
     float rx = o[0] + d[0] * t - b->x, ry = o[1] + d[1] * t - b->y, z = o[2] + d[2] * t;
     float lx = b->c * rx + b->s * ry, ly = -b->s * rx + b->c * ry;
     float ldx = b->c * d[0] + b->s * d[1], ldy = -b->s * d[0] + b->c * d[1];
     float pu = (lx + b->rx) * (0.5f / b->rx), pv = (ly + b->ry) * (0.5f / b->ry), q = (b->z1 - z) / (b->z1 - b->z0);
+    int face;
+    if (axis == 0)
+        face = ldx < 0.0f ? FACE_FRONT : FACE_BACK;
+    else if (axis == 1)
+        face = ldy < 0.0f ? FACE_RIGHT : FACE_LEFT;
+    else if (axis == 2)
+        face = d[2] < 0.0f ? FACE_TOP : FACE_BOTTOM;
+    else
+        face = axis == PRISM_ROOF ? FACE_TOP : axis == PRISM_LEFT ? FACE_LEFT : FACE_RIGHT;
+
     uint32_t c;
-    float l;
-    if (axis == 0) {
-        c = tex_box(b, ldx < 0.0f ? FACE_FRONT : FACE_BACK, pv, q);
-        l = 1.0f;
-    } else if (axis == 1) {
-        c = tex_box(b, ldy < 0.0f ? FACE_RIGHT : FACE_LEFT, pu, q);
-        l = 0.80f;
+    if (b->kind == BX_PRISM) {
+        float width = 1.0f - PRISM_NARROW * pu, height = 1.0f - PRISM_DROP * pu;
+        uint32_t beam = b->self ? GUN_BEAM_COLORS[game_secondary_shot(g)][4] : portal_rgb(2 + g->peer.secondary_shot);
+        c = prism_glass(face, pu, (2.0f * pv - 1.0f) / width, (1.0f - q) / height, beam);
     } else {
-        c = tex_box(b, d[2] < 0.0f ? FACE_TOP : FACE_BOTTOM, pu, pv);
-        l = d[2] < 0.0f ? 1.12f : 0.6f;
+        c = tex_box(b, face, axis == 0 ? pv : pu, axis == 2 ? pv : q);
     }
-    return (c & EMIT) ? (c & 0xFFFFFFu) : shade(c, b->light * l);
+    static const float face_light[] = { 1.0f, 1.0f, 0.80f, 0.80f, 1.12f, 0.60f };
+    return (c & EMIT) ? (c & 0xFFFFFFu) : shade(c, b->light * face_light[face]);
 }
 
 static uint32_t trace3(const Frame *F, float o[3], float d[3], float dist, int depth);
@@ -961,7 +1069,7 @@ static uint32_t trace3(const Frame *F, float o[3], float d[3], float dist, int d
             }
             if (e < 1.38f)
                 return fog(rift_rim(F, rk, e) & 0xFFFFFFu, dist + tb);
-            return fog(box3_colour(&F->box[bi], o, d, tb, bax), dist + tb);
+            return fog(box3_colour(g, &F->box[bi], o, d, tb, bax), dist + tb);
         }
         if (!hit && t > 1e29f)
             break;
@@ -1192,7 +1300,15 @@ static void render_column(const Frame *F, int x)
                 uint32_t c;
                 float T;
                 float zin = eye + k * Tin;
-                if (Tin > 0.03f && zin >= b->z0 && zin <= b->z1) {
+                if (b->kind == BX_PRISM) {
+                    float o[3] = { ox, oy, eye + k * t0 }, d[3] = { dx, dy, k };
+                    float t;
+                    int axis = 0;
+                    if (!box3(b, o, d, s, &t, &axis))
+                        continue;
+                    T = t0 + t;
+                    c = box3_colour(g, b, o, d, t, axis);
+                } else if (Tin > 0.03f && zin >= b->z0 && zin <= b->z1) {
                     float q = (b->z1 - zin) / (b->z1 - b->z0);
                     int rk = b->kind == BX_PCUBE ? F->box_rift[L->idx][face] : -1;
                     float e = rk >= 0 ? cube_rift_e(su, q) : 2.0f;
@@ -1546,7 +1662,7 @@ static void draw_gun(const Game *g, int anim)
     if (g->dead)
         return;
 
-    int last = g->shots ? (g->shot_who & 1) : 0;
+    int last = game_secondary_shot(g);
     bool flash = g->shot_life > 7;
     uint32_t colors['z' + 1];
     memcpy(colors + 'a', GUN_BODY_COLORS, sizeof GUN_BODY_COLORS);
@@ -1833,18 +1949,22 @@ static bool canvas_init(void)
 /* One part of a figure: centre (fwd, right) and half sizes in the figure's
  * own frame, heights above its feet. */
 static void add_part(Frame *F, float x, float y, float z, float c, float s, float fwd, float right, float rx, float ry,
-                     float z0, float z1, int kind, int pal, bool self, float light)
+                     float z0, float z1, int kind, int outfit, bool self, float light)
 {
     float lo = fmaxf(z + z0, 0.0f), hi = fminf(z + z1, WALL_H); /* half way into a floor or ceiling rift */
     if (F->nbox >= MAX_BOX || hi <= lo)
         return;
+    if (kind == BX_PRISM) { /* its sloped faces are measured from the uncut glass */
+        lo = z + z0;
+        hi = z + z1;
+    }
     F->box[F->nbox++] = (Box){ x + c * fwd - s * right, y + s * fwd + c * right, rx, ry, lo, hi, c, s, light, 0.0f,
-                               (uint8_t)kind, (uint8_t)pal, self };
+                               (uint8_t)kind, (uint8_t)outfit, self };
 }
 
 /* walk: phase that grows with the distance walked; stride 0..1: how much it
  * is striding right now (0 = standing still) */
-static void add_figure(Frame *F, float x, float y, float z, float yaw, int pal, bool self, float walk, float stride,
+static void add_figure(Frame *F, float x, float y, float z, float yaw, int outfit, bool self, float walk, float stride,
                        bool air)
 {
     float c = cosf(yaw), s = sinf(yaw), light = lm_at(x, y);
@@ -1852,20 +1972,28 @@ static void add_figure(Frame *F, float x, float y, float z, float yaw, int pal, 
     float leg = 0.065f * sw, arm = -0.045f * sw;
     float bob = air ? 0.0f : fabsf(cosf(walk * 1.5f)) * 0.014f * stride; /* up between two steps */
     int first = F->nbox;
-    add_part(F, x, y, z, c, s, leg, -0.058f, 0.046f, 0.044f, 0.0f, 0.36f + bob, BX_LEG, pal, self, light);
-    add_part(F, x, y, z, c, s, -leg, 0.058f, 0.046f, 0.044f, 0.0f, 0.36f + bob, BX_LEG, pal, self, light);
+    add_part(F, x, y, z, c, s, leg, -0.058f, 0.048f, 0.046f, 0.082f, 0.36f + bob, BX_LEG, outfit, self, light);
+    add_part(F, x, y, z, c, s, -leg, 0.058f, 0.048f, 0.046f, 0.082f, 0.36f + bob, BX_LEG, outfit, self, light);
+    add_part(F, x, y, z, c, s, leg + 0.015f, -0.058f, 0.064f, 0.049f, 0.0f, 0.082f, BX_SHOE, outfit, self, light);
+    add_part(F, x, y, z, c, s, -leg + 0.015f, 0.058f, 0.064f, 0.049f, 0.0f, 0.082f, BX_SHOE, outfit, self, light);
+    int torso = F->nbox;
     z += bob;
-    add_part(F, x, y, z, c, s, 0.0f, 0.0f, 0.066f, 0.112f, 0.36f, 0.645f, BX_BODY, pal, self, light);
-    add_part(F, x, y, z, c, s, -0.100f, 0.0f, 0.036f, 0.082f, 0.40f, 0.630f, BX_PACK, pal, self, light);
-    add_part(F, x, y, z, c, s, 0.004f, 0.0f, 0.080f, 0.086f, 0.655f, 0.860f, BX_HEAD, pal, self, light);
-    add_part(F, x, y, z, c, s, arm, -0.148f, 0.038f, 0.034f, 0.375f, 0.635f, BX_ARM_L, pal, self, light);
+    add_part(F, x, y, z, c, s, 0.0f, 0.0f, 0.072f, 0.118f, 0.36f, 0.645f, BX_BODY, outfit, self, light);
+    add_part(F, x, y, z, c, s, -0.100f, 0.0f, 0.036f, 0.082f, 0.40f, 0.630f, BX_PACK, outfit, self, light);
+    /* Narrow crown and chin around the wide visor band; the headset projects at each temple. */
+    add_part(F, x, y, z, c, s, 0.006f, 0.0f, 0.064f, 0.068f, 0.642f, 0.700f, BX_JAW, outfit, self, light);
+    add_part(F, x, y, z, c, s, 0.004f, 0.0f, 0.084f, 0.092f, 0.700f, 0.810f, BX_HEAD, outfit, self, light);
+    add_part(F, x, y, z, c, s, -0.001f, 0.0f, 0.076f, 0.081f, 0.810f, 0.842f, BX_CROWN, outfit, self, light);
+    add_part(F, x, y, z, c, s, -0.004f, 0.0f, 0.057f, 0.061f, 0.842f, 0.860f, BX_CROWN, outfit, self, light);
+    add_part(F, x, y, z, c, s, -0.022f, 0.0f, 0.025f, 0.105f, 0.726f, 0.780f, BX_HEADSET, outfit, self, light);
+    add_part(F, x, y, z, c, s, arm, -0.148f, 0.038f, 0.034f, 0.375f, 0.635f, BX_ARM_L, outfit, self, light);
     /* the right arm is bent: upper arm down to the elbow, forearm out forwards with the caster beyond the glove */
-    add_part(F, x, y, z, c, s, 0.0f, 0.148f, 0.038f, 0.034f, 0.490f, 0.635f, BX_ARM_R, pal, self, light);
-    add_part(F, x, y, z, c, s, 0.074f, 0.148f, 0.074f, 0.030f, 0.440f, 0.505f, BX_FOREARM, pal, self, light);
-    add_part(F, x, y, z, c, s, 0.195f, 0.148f, 0.052f, 0.030f, 0.432f, 0.522f, BX_TOOL, pal, self, light);
-    add_part(F, x, y, z, c, s, 0.279f, 0.148f, 0.032f, 0.022f, 0.432f, 0.478f, BX_TOOL_TIP, pal, self, light);
+    add_part(F, x, y, z, c, s, 0.0f, 0.148f, 0.038f, 0.034f, 0.490f, 0.635f, BX_ARM_R, outfit, self, light);
+    add_part(F, x, y, z, c, s, 0.074f, 0.148f, 0.074f, 0.030f, 0.440f, 0.505f, BX_FOREARM, outfit, self, light);
+    add_part(F, x, y, z, c, s, 0.160f, 0.148f, 0.048f, 0.041f, 0.445f, 0.538f, BX_GRIP, outfit, self, light);
+    add_part(F, x, y, z, c, s, 0.320f, 0.148f, 0.112f, 0.046f, 0.436f, 0.538f, BX_PRISM, outfit, self, light);
     if (first < F->nbox)
-        F->box[first + (F->nbox - first > 2 ? 2 : 0)].shadow = 0.36f; /* one shadow, under the torso */
+        F->box[torso < F->nbox ? torso : first].shadow = 0.36f;
 }
 
 void view_render(const Game *g, int anim)
@@ -1948,10 +2076,10 @@ void view_render(const Game *g, int anim)
         }
     }
     if (g->peer.on && !g->peer.dead)
-        add_figure(&F, g->peer.x, g->peer.y, g->peer.z, g->peer.yaw, 1, false, g->peer.walk, g->peer.stride,
+        add_figure(&F, g->peer.x, g->peer.y, g->peer.z, g->peer.yaw, 1 - g->who, false, g->peer.walk, g->peer.stride,
                    g->peer.z > 0.04f);
     if (game_any_link(g) && !g->dead)
-        add_figure(&F, g->px, g->py, g->pz, g->yaw, 0, true, g->walk, fminf(hypotf(g->vx, g->vy) / 3.0f, 1.0f),
+        add_figure(&F, g->px, g->py, g->pz, g->yaw, g->who, true, g->walk, fminf(hypotf(g->vx, g->vy) / 3.0f, 1.0f),
                    !g->ground);
     for (int k = 0; k < MAX_PORTALS; k++) {
         const Portal *p = &g->p[k];

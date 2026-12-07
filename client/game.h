@@ -145,7 +145,7 @@ typedef struct {
 } Cube;
 
 typedef struct { /* the other player of a co-op game */
-    bool on, dead, at_exit;
+    bool on, dead, at_exit, secondary_shot;
     float x, y, z, yaw;
     float walk, stride; /* for its walking animation: distance phase, and how much it is striding (0..1) */
     int deaths, shots;
@@ -241,6 +241,12 @@ typedef struct {
 
     bool light;                    /* a perspective cube lies on a heavy button it is too small for */
 } Game;
+
+/* Which beam the prism currently shows, including the blue start state. */
+static inline bool game_secondary_shot(const Game *g)
+{
+    return g->shots != 0 && g->shot_who == 1;
+}
 
 void  game_init(Game *g, const Level *lv);
 void  game_init_coop(Game *g, const Level *lv, int who);

@@ -28,6 +28,8 @@ void coop_snap(const Game *g, CoopSnap *s)
     s->z = g->pz;
     s->yaw = g->yaw;
     s->flags = (uint8_t)((g->dead ? CS_DEAD : 0) | (g->at_exit ? CS_AT_EXIT : 0));
+    if (game_secondary_shot(g))
+        s->flags |= CS_SECONDARY_SHOT;
     s->deaths = (uint16_t)g->deaths;
     s->shots = (uint16_t)g->shots;
     s->squeeze = g->squeeze;
@@ -83,6 +85,7 @@ bool coop_apply(Game *g, const CoopSnap *s, bool host, float ease)
     q->at_exit = (s->flags & CS_AT_EXIT) != 0;
     q->deaths = s->deaths;
     q->shots = s->shots;
+    q->secondary_shot = (s->flags & CS_SECONDARY_SHOT) != 0;
     q->squeeze = isfinite(s->squeeze) ? fminf(fmaxf(s->squeeze, 0.0f), 1.0f) : 0.0f;
 
     /* its rifts.  One face holds one rift: if both players opened one on the
