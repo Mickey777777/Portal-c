@@ -551,7 +551,7 @@ PlayResult play_level(const PlayOpts *o)
     const bool coop = o->mode == PM_COOP;
     int st = coop ? ST_COUNT : ST_PLAY;
     int countdown = 2 * TICK_HZ, go_flash = 0;
-    bool paused = false, help = false, replay_ended = false, done = false, focused = true;
+    bool paused = false, help = false, replay_ended = false, done = false;
     int psel = 0, speed = 1, toast_t = 0;
     look_settings(false);
     look_away();
@@ -607,7 +607,7 @@ PlayResult play_level(const PlayOpts *o)
     const char *fps_env = getenv("PORTAL_C_FPS");
     if (fps_env && atoi(fps_env) > 0)
         frame_ms = 1000 / atoi(fps_env);
-    input_flush();
+    bool focused = input_flush();
     if ((o->mode == PM_NORMAL || coop) && o->level_id)
         rec_attempt(o->level_id);
     FILE *trace = getenv("PORTAL_C_TRACE") ? fopen(getenv("PORTAL_C_TRACE"), "w") : NULL;
@@ -646,7 +646,7 @@ PlayResult play_level(const PlayOpts *o)
         if (waiting_for_size) {
             clear_controls(&keys, &pend);
             look_away();
-            input_flush();
+            focused = input_flush();
             exp = 0;
             frames_sec = bytes_sec = 0;
             fps_start = poll_time;
@@ -818,7 +818,7 @@ PlayResult play_level(const PlayOpts *o)
                         PlayOpts ro = { .lv = o->lv, .mode = PM_REPLAY, .replay = &rp };
                         play_level(&ro);
                         rp_close(&rp);
-                        input_flush();
+                        focused = input_flush();
                     }
                 } else if (k == K_ENTER || k == 'n' || k == 'N') {
                     result = o->has_next && o->mode == PM_NORMAL ? PR_NEXT : PR_MENU;

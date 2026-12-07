@@ -49,7 +49,7 @@ typedef struct {
 int         input_start(void);
 void        input_stop(void);
 bool        input_get(Event *ev, int timeout_ms); /* 0 = poll, <0 = wait */
-void        input_flush(void);
+bool        input_flush(void); /* discard queued events and return focus at that point */
 bool        input_using_gamepad(void); /* last active controls, queried by the UI thread */
 const char *input_joystick(void); /* name of connected pad or NULL */
 extern atomic_bool g_kitty_ok;   /* key releases are reported: kitty keyboard protocol */

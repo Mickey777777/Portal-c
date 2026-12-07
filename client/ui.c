@@ -85,7 +85,8 @@ bool ui_get(Event *ev, int timeout_ms)
     if (ui_wait_for_size())
         return false;
     bool got = ui_get_raw(ev, timeout_ms);
-    return !ui_wait_for_size() && got && !(ev->type == EV_KEY && ev->act == 3);
+    return !ui_wait_for_size() && got &&
+           !(ev->type == EV_KEY && (ev->act == 3 || ev->key == K_FOCUS_IN || ev->key == K_FOCUS_OUT));
 }
 
 void ui_panel(int x, int y, int w, int h, const char *title, uint32_t fg)
