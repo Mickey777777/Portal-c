@@ -31,6 +31,13 @@
 #define RIFT_ZC  0.92f /* height of the middle of a rift on a wall             */
 #define RIFT_R   0.42f /* radius of a rift on a floor or a ceiling (round, mid-cell) */
 
+/* A perspective cube ('P') has no size of its own: carried, it keeps the size
+ * it has on its carrier's screen, so it is as big as it is far away (game.c).
+ * Its half-width is CUBE_R * size. */
+#define CUBE_SIZE_MIN 0.25f
+#define CUBE_SIZE_MAX (WALL_H * 0.5f / CUBE_R) /* as tall as the room */
+#define HEAVY_SIZE    2.5f                     /* what a heavy button asks for */
+
 enum {
     T_EMPTY,
     T_WALL,    /* '#'  rift-able white panels            */
@@ -56,6 +63,7 @@ enum {
     T_SHAFT,   /* 'O'  white floor and white ceiling        */
     T_PAD_UP,  /* 'A'  launch pad straight up; the ceiling above it is white */
     T_EYE,     /* 'I'  eye plate: seen from its middle, the paint scattered over the walls is one picture */
+    T_HEAVY,   /* 'k'  heavy button, red: only a big perspective cube presses it */
     T_COUNT
 };
 
@@ -73,7 +81,7 @@ static inline bool tile_white_ceil(int t)
 /* colour channel of a button / door tile, or -1 */
 static inline int tile_button(int t)
 {
-    return t == T_BUTTON ? 0 : t == T_BUTTON2 ? 1 : t == T_BUTTON3 ? 2 : -1;
+    return t == T_BUTTON || t == T_HEAVY ? 0 : t == T_BUTTON2 ? 1 : t == T_BUTTON3 ? 2 : -1;
 }
 
 static inline int tile_door(int t)
@@ -91,6 +99,7 @@ typedef struct {
     bool two;          /* has a start of its own for the second player ('T') */
     int tx, ty, tface;
     int ncube, cx[MAX_CUBES], cy[MAX_CUBES];
+    uint8_t ckind[MAX_CUBES]; /* 0 = a crate ('B'), 1 = a perspective cube ('P') */
 } Level;
 
 typedef struct { /* an eye plate, and the way its picture is looked at from it */
@@ -119,6 +128,10 @@ typedef struct {
     bool remote;  /* co-op: the partner moves this cube, we only show it */
     uint16_t ver; /* co-op: grows with every grab; the newer claim wins   */
     int sx, sy, respawn;
+    bool persp;   /* a perspective cube                                   */
+    float size;   /* ... its half-width is CUBE_R * size (a crate: 1)     */
+    float rot;    /* ... which way it is turned: it turns with its carrier */
+    float look;   /* ... carried by you: half-width per unit of depth, which is how big it looks */
 } Cube;
 
 typedef struct { /* the other player of a co-op game */
@@ -175,6 +188,8 @@ enum {
     FX_DROP = 1 << 11,
     FX_PING = 1 << 12,
     FX_BRIDGE = 1 << 13, /* the halves of the bridge met, or came apart again */
+    FX_LIGHT = 1 << 14,  /* a perspective cube came to lie on a heavy button, and is too small for it */
+    FX_NO_ROOM = 1 << 15, /* a perspective cube cannot be put down where it is: you stand in it */
 };
 
 #define PING_LIFE 240
@@ -221,6 +236,8 @@ typedef struct {
     int neye;
     Eye eye[MAX_EYES];
     bool sight;                    /* you stand on an eye plate and have its picture in view */
+
+    bool light;                    /* a perspective cube lies on a heavy button it is too small for */
 } Game;
 
 void  game_init(Game *g, const Level *lv);
@@ -246,6 +263,12 @@ bool  game_button_down(const Game *g, int x, int y);
 /* returns true if the face hit can take a rift */
 bool  game_trace_shot(const Game *g, float ox, float oy, float oz, float yaw, float pitch, ShotHit *h);
 void  game_held_pos(const Game *g, float *x, float *y);
+/* half the width of a cube, and how far a point is from the square it stands on (0: under it) */
+static inline float game_cube_r(const Cube *c)
+{
+    return c->persp ? CUBE_R * c->size : CUBE_R;
+}
+float game_cube_dist(const Cube *c, float x, float y);
 void  game_finish(Game *g, uint32_t ticks);   /* co-op: the partner reports the chamber cleared */
 bool  game_take_coin(Game *g, int x, int y);  /* co-op: the partner picked this coin up */
 int   game_on_clamp(const Game *g);           /* who stands on a clamp plate: 1 = you, 2 = your partner (bits) */

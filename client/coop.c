@@ -6,7 +6,8 @@
  *   - a cube belongs to whoever grabbed it last (the first player to begin
  *     with).  Every grab raises the cube's version; a snapshot with a higher
  *     version takes the cube over, and when both grab in the same instant the
- *     first player keeps it;
+ *     first player keeps it.  A perspective cube comes with its size: how big
+ *     it is depends on where its carrier stands and looks;
  *   - buttons, doors and bridges are not sent at all: both sides work them
  *     out from the same bodies and cubes, from how far each player says its
  *     window is squeezed, and from whether it says it has the picture of an
@@ -38,7 +39,7 @@ void coop_snap(const Game *g, CoopSnap *s)
         if (c->remote)
             continue;
         s->cube[s->ncube++] = (CoopCube){ (uint8_t)i, (uint8_t)((c->alive ? CC_ALIVE : 0) | (c->held ? CC_HELD : 0)),
-                                          c->ver, c->x, c->y, c->z };
+                                          c->ver, c->x, c->y, c->z, c->size, c->rot };
     }
 }
 
@@ -128,6 +129,10 @@ bool coop_apply(Game *g, const CoopSnap *s, bool host, float ease)
             c->x = cc->x;
             c->y = cc->y;
             c->z = cc->z;
+        }
+        if (c->persp && isfinite(cc->size) && isfinite(cc->rot)) { /* only its carrier knows how big it looks */
+            c->size = fminf(fmaxf(cc->size, CUBE_SIZE_MIN), CUBE_SIZE_MAX);
+            c->rot = cc->rot;
         }
         c->vz = 0.0f;
         c->remote = true;

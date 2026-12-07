@@ -228,6 +228,20 @@ static int flat_rift(const Game *g, float x, float y, int nz)
 
 /* ---- collision ---------------------------------------------------------- */
 
+/* A crate is a circle to everything that bumps into it.  A perspective cube
+ * can be as wide as a room, so it is the square it looks like: how far (x,y)
+ * is from that square, 0 = under it. */
+float game_cube_dist(const Cube *c, float x, float y)
+{
+    float r = game_cube_r(c), co = cosf(c->rot), si = sinf(c->rot), dx = x - c->x, dy = y - c->y;
+    float lx = fabsf(dx * co + dy * si) - r, ly = fabsf(-dx * si + dy * co) - r;
+    if (lx < 0.0f)
+        lx = 0.0f;
+    if (ly < 0.0f)
+        ly = 0.0f;
+    return sqrtf(lx * lx + ly * ly);
+}
+
 /* Does a circle at (x,y) overlap something solid?  *bx,*by = blocking cell
  * (or -1 when a cube blocks).  Rifts are only passable for the player. */
 static bool circle_hits(const Game *g, float x, float y, float r, int self_cube, bool player, int *bx, int *by)
@@ -251,7 +265,7 @@ static bool circle_hits(const Game *g, float x, float y, float r, int self_cube,
         if (i == self_cube || !c->alive || c->held)
             continue;
         float dx = c->x - x, dy = c->y - y, rr = r + CUBE_R;
-        if (dx * dx + dy * dy < rr * rr) {
+        if (c->persp ? game_cube_dist(c, x, y) < r : dx * dx + dy * dy < rr * rr) {
             if (bx)
                 *bx = *by = -1;
             return true;
@@ -446,7 +460,10 @@ static void unstick(Game *g)
         return;
     static const float dirs[8][2] = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 },
                                       { .7f, .7f }, { -.7f, .7f }, { .7f, -.7f }, { -.7f, -.7f } };
-    for (float d = 0.05f; d < 0.8f; d += 0.05f)
+    bool wide = false; /* a perspective cube that came down on you can be much wider than a wall is thick */
+    for (int i = 0; i < g->ncube; i++)
+        wide |= g->cube[i].persp && g->cube[i].alive && !g->cube[i].held;
+    for (float d = 0.05f; d < (wide ? 3.2f : 0.8f); d += 0.05f)
         for (int i = 0; i < 8; i++) {
             float x = g->px + dirs[i][0] * d, y = g->py + dirs[i][1] * d;
             if (!circle_hits(g, x, y, PLAYER_R, -1, true, NULL, NULL)) {
@@ -461,15 +478,19 @@ static void unstick(Game *g)
 
 bool game_button_down(const Game *g, int x, int y)
 {
-    if (!g->dead && g->pz < 0.05f && (int)floorf(g->px) == x && (int)floorf(g->py) == y)
+    bool heavy = game_tile(g, x, y) == T_HEAVY; /* nobody is heavy enough for that one, and no crate */
+    if (!heavy && !g->dead && g->pz < 0.05f && (int)floorf(g->px) == x && (int)floorf(g->py) == y)
         return true;
     const Peer *q = &g->peer;
-    if (q->on && !q->dead && q->z < 0.05f && (int)floorf(q->x) == x && (int)floorf(q->y) == y)
+    if (!heavy && q->on && !q->dead && q->z < 0.05f && (int)floorf(q->x) == x && (int)floorf(q->y) == y)
         return true;
     for (int i = 0; i < g->ncube; i++) {
         const Cube *c = &g->cube[i];
-        if (c->alive && !c->held && c->z < 0.05f && (int)floorf(c->x) == x && (int)floorf(c->y) == y)
-            return true;
+        if (!c->alive || c->held || c->z >= 0.05f)
+            continue;
+        if (c->persp ? game_cube_dist(c, (float)x + 0.5f, (float)y + 0.5f) <= 0.0f && (!heavy || c->size >= HEAVY_SIZE)
+                     : !heavy && (int)floorf(c->x) == x && (int)floorf(c->y) == y)
+            return true; /* a perspective cube presses whatever button has its middle under it */
     }
     return false;
 }
@@ -504,7 +525,8 @@ static void update_doors(Game *g)
             if (g->peer.on && !g->peer.dead && overlaps_door(g, ch, g->peer.x, g->peer.y, PLAYER_R))
                 open = true;
             for (int i = 0; i < g->ncube && !open; i++)
-                if (g->cube[i].alive && !g->cube[i].held && overlaps_door(g, ch, g->cube[i].x, g->cube[i].y, CUBE_R))
+                if (g->cube[i].alive && !g->cube[i].held &&
+                    overlaps_door(g, ch, g->cube[i].x, g->cube[i].y, game_cube_r(&g->cube[i])))
                     open = true;
         }
         if (open != g->open[ch]) {
@@ -512,6 +534,19 @@ static void update_doors(Game *g)
             g->fx |= FX_DOOR;
         }
     }
+    bool light = false; /* a cube on a heavy button that it is too small for: worth a word, once */
+    for (int k = 0; k < g->nbtn && !light; k++) {
+        if (game_tile(g, g->btn_x[k], g->btn_y[k]) != T_HEAVY)
+            continue;
+        for (int i = 0; i < g->ncube; i++) {
+            const Cube *c = &g->cube[i];
+            light |= c->persp && c->alive && !c->held && c->z < 0.05f && c->size < HEAVY_SIZE &&
+                     game_cube_dist(c, (float)g->btn_x[k] + 0.5f, (float)g->btn_y[k] + 0.5f) <= 0.0f;
+        }
+    }
+    if (light && !g->light)
+        g->fx |= FX_LIGHT;
+    g->light = light;
 }
 
 /* ---- the squeezed window: clamp plates and bridges ----------------------------
@@ -781,8 +816,176 @@ void game_held_pos(const Game *g, float *x, float *y)
     *y = hy;
 }
 
+/* ---- perspective cubes ------------------------------------------------------------
+ * A perspective cube is carried by the eye, not by the hands.  The moment it
+ * is picked up, the size it has on the screen is noted (look = its half-width
+ * per unit of depth), and from then on it keeps that size on the screen: it
+ * sits on the line of sight, as far out as it can go before it touches a
+ * wall, the floor or the ceiling, and is as big as that distance makes it.
+ * To its carrier nothing ever changes - the cube is always in the middle of
+ * the view and always looks the same.  Everybody else sees it race across
+ * the room and swell or shrink.
+ *
+ * So: pick it up from afar (it looks small) and set it down at your feet, and
+ * it is small.  Pick it up close by (it looks big) and set it down across the
+ * room, and it is huge.  It can be picked up from any distance, by looking at
+ * it - but not through a grate, which no cube passes.
+ *
+ * The view is the sheared one the picture is drawn with (view.c): depth is
+ * measured along the floor, and looking up or down slants the line of sight
+ * by tan(pitch) per unit of depth.
+ */
+#define LOOK_MIN  0.02f
+#define LOOK_MAX  0.60f /* bigger than that and it would be all you see */
+#define HOLD_NEAR 0.30f /* a carried cube keeps this depth at least ... */
+#define HOLD_FAR  40.0f /* ... and this at most                           */
+#define HOLD_STEP 0.04f
+#define HOLD_GAP  0.012f /* it stops this far from what it would touch */
+
+/* does a square (half-width r, turned by co / si) at (x,y) reach into cell (cx,cy)? */
+static bool square_in_cell(float x, float y, float r, float co, float si, int cx, int cy)
+{
+    float dx = (float)cx + 0.5f - x, dy = (float)cy + 0.5f - y, k = fabsf(co) + fabsf(si);
+    if (fabsf(dx) >= 0.5f + r * k || fabsf(dy) >= 0.5f + r * k)
+        return false;
+    return fabsf(dx * co + dy * si) < r + 0.5f * k && fabsf(-dx * si + dy * co) < r + 0.5f * k;
+}
+
+/* Is there room for cube i with half-width r at (x,y)?  Walls, grates and
+ * closed doors, the other cubes and your partner are in its way; you are not. */
+static bool cube_fits(const Game *g, int i, float x, float y, float r, float rot)
+{
+    float co = cosf(rot), si = sinf(rot), reach = (r + HOLD_GAP) * 1.4143f;
+    for (int cy = (int)floorf(y - reach); cy <= (int)floorf(y + reach); cy++)
+        for (int cx = (int)floorf(x - reach); cx <= (int)floorf(x + reach); cx++)
+            if (game_solid(g, cx, cy) && square_in_cell(x, y, r + HOLD_GAP, co, si, cx, cy))
+                return false;
+    Cube me = { .x = x, .y = y, .persp = true, .size = (r + HOLD_GAP) / CUBE_R, .rot = rot };
+    for (int j = 0; j < g->ncube; j++) {
+        const Cube *o = &g->cube[j];
+        if (j != i && o->alive && !o->held && game_cube_dist(&me, o->x, o->y) < game_cube_r(o))
+            return false;
+    }
+    const Peer *q = &g->peer;
+    return !(q->on && !q->dead && game_cube_dist(&me, q->x, q->y) < PLAYER_R);
+}
+
+/* The cube you carry: out along your line of sight until something stops it. */
+static void hold_persp(Game *g, int i)
+{
+    Cube *c = &g->cube[i];
+    float cy = cosf(g->yaw), sy = sinf(g->yaw), m = tanf(g->pitch), ez = g->pz + EYE_H, a = c->look;
+    float far = fminf(HOLD_FAR, CUBE_R * CUBE_SIZE_MAX / a), near = HOLD_NEAR;
+    if (a - m > 1e-4f) /* its underside comes down on the floor */
+        far = fminf(far, ez / (a - m));
+    if (a + m > 1e-4f) /* its top meets the ceiling */
+        far = fminf(far, (WALL_H - ez) / (a + m));
+    float t = fminf(near, far);
+    if (cube_fits(g, i, g->px + cy * t, g->py + sy * t, a * t, g->yaw)) {
+        while (t + HOLD_STEP <= far && cube_fits(g, i, g->px + cy * (t + HOLD_STEP), g->py + sy * (t + HOLD_STEP),
+                                                 a * (t + HOLD_STEP), g->yaw))
+            t += HOLD_STEP;
+        float lo = t, hi = fminf(t + HOLD_STEP, far); /* and the last bit of the way */
+        for (int n = 0; n < 6; n++) {
+            float mid = 0.5f * (lo + hi);
+            if (cube_fits(g, i, g->px + cy * mid, g->py + sy * mid, a * mid, g->yaw))
+                lo = mid;
+            else
+                hi = mid;
+        }
+        t = lo;
+    } else { /* you stand right in front of something: it comes closer, and gets smaller with it */
+        while (t > 0.06f && !cube_fits(g, i, g->px + cy * t, g->py + sy * t, a * t, g->yaw))
+            t -= HOLD_STEP;
+        if (t < 0.06f)
+            t = 0.06f;
+    }
+    float r = a * t;
+    if (r < CUBE_R * CUBE_SIZE_MIN) { /* as small as it gets: from here on this is how big it looks */
+        r = CUBE_R * CUBE_SIZE_MIN;
+        c->look = fminf(r / t, LOOK_MAX);
+    }
+    c->x = g->px + cy * t;
+    c->y = g->py + sy * t;
+    c->z = fminf(fmaxf(ez + m * t - r, 0.0f), WALL_H - 2.0f * r);
+    c->vz = 0.0f;
+    c->size = r / CUBE_R;
+    c->rot = g->yaw;
+}
+
+/* nothing solid for a cube between two points (the cell of the first one does not count) */
+static bool cube_way(const Game *g, float ax, float ay, float bx, float by)
+{
+    int cx = (int)floorf(ax), cy = (int)floorf(ay);
+    float dx = bx - ax, dy = by - ay;
+    int stx = dx > 0 ? 1 : -1, sty = dy > 0 ? 1 : -1;
+    float tdx = fabsf(dx) < 1e-6f ? 1e30f : fabsf(1.0f / dx), tdy = fabsf(dy) < 1e-6f ? 1e30f : fabsf(1.0f / dy);
+    float tmx = fabsf(dx) < 1e-6f ? 1e30f : (dx > 0 ? ((float)cx + 1.0f - ax) : (ax - (float)cx)) * tdx;
+    float tmy = fabsf(dy) < 1e-6f ? 1e30f : (dy > 0 ? ((float)cy + 1.0f - ay) : (ay - (float)cy)) * tdy;
+    for (int n = 0; n < LV_MAX_W + LV_MAX_H; n++) {
+        if (fminf(tmx, tmy) >= 1.0f)
+            return true;
+        if (tmx < tmy) {
+            cx += stx;
+            tmx += tdx;
+        } else {
+            cy += sty;
+            tmy += tdy;
+        }
+        if (game_solid(g, cx, cy))
+            return false;
+    }
+    return true;
+}
+
+/* The perspective cube your line of sight meets first, or -1.  Any distance
+ * will do, as long as nothing a cube cannot pass is in between. */
+static int persp_under_view(const Game *g)
+{
+    float o[3] = { g->px, g->py, g->pz + EYE_H }, d[3] = { cosf(g->yaw), sinf(g->yaw), tanf(g->pitch) };
+    int best = -1;
+    float best_t = HOLD_FAR;
+    for (int i = 0; i < g->ncube; i++) {
+        const Cube *c = &g->cube[i];
+        if (!c->persp || !c->alive || c->held)
+            continue;
+        float r = game_cube_r(c), co = cosf(c->rot), si = sinf(c->rot), rx = o[0] - c->x, ry = o[1] - c->y;
+        float l[3] = { rx * co + ry * si, -rx * si + ry * co, o[2] - (c->z + r) };
+        float ld[3] = { d[0] * co + d[1] * si, -d[0] * si + d[1] * co, d[2] };
+        float tin = -1e30f, tout = 1e30f;
+        bool miss = false;
+        for (int k = 0; k < 3 && !miss; k++) {
+            if (fabsf(ld[k]) < 1e-7f) {
+                miss = fabsf(l[k]) > r;
+                continue;
+            }
+            float t1 = (-r - l[k]) / ld[k], t2 = (r - l[k]) / ld[k];
+            tin = fmaxf(tin, fminf(t1, t2));
+            tout = fminf(tout, fmaxf(t1, t2));
+        }
+        if (miss || tout <= tin || tout <= 0.0f || tin >= best_t)
+            continue;
+        if (tin > 0.0f && !cube_way(g, o[0], o[1], o[0] + d[0] * tin, o[1] + d[1] * tin))
+            continue;
+        best = i;
+        best_t = tin;
+    }
+    return best;
+}
+
 static void use_action(Game *g)
 {
+    if (g->held >= 0 && g->cube[g->held].persp) { /* it stays where it is, as big as it is - and falls, if in the air */
+        Cube *c = &g->cube[g->held];
+        if (game_cube_dist(c, g->px, g->py) < PLAYER_R + 0.02f) {
+            g->fx |= FX_NO_ROOM; /* it would stand on your feet */
+            return;
+        }
+        c->held = false;
+        g->held = -1;
+        g->fx |= FX_DROP;
+        return;
+    }
     if (g->held >= 0) { /* drop in front of the player */
         Cube *c = &g->cube[g->held];
         float dx = g->px + cosf(g->yaw) * HOLD_DIST, dy = g->py + sinf(g->yaw) * HOLD_DIST;
@@ -797,24 +1000,30 @@ static void use_action(Game *g)
         g->fx |= FX_DROP;
         return;
     }
-    int best = -1;
+    int best = persp_under_view(g); /* a perspective cube you look at, however far away - or else what is at hand */
     float best_d = 1.15f;
     float fx = cosf(g->yaw), fy = sinf(g->yaw);
-    for (int i = 0; i < g->ncube; i++) {
+    for (int i = 0; i < g->ncube && (best < 0 || best_d < 1.15f); i++) {
         const Cube *c = &g->cube[i];
         if (!c->alive || c->held) /* held: the partner has it */
             continue;
         float dx = c->x - g->px, dy = c->y - g->py, d = sqrtf(dx * dx + dy * dy);
-        if (d < best_d && (d < 0.5f || (dx * fx + dy * fy) / d > 0.55f)) {
+        float reach = c->persp ? fmaxf(d - game_cube_r(c) + CUBE_R, 0.01f) : d; /* a wide one is at hand when its side is */
+        if (reach < best_d && (reach < 0.5f || (dx * fx + dy * fy) / d > 0.55f)) {
             best = i;
-            best_d = d;
+            best_d = reach;
         }
     }
     if (best >= 0) {
+        Cube *c = &g->cube[best];
+        if (c->persp) { /* how big it looks right now is how big it will go on looking */
+            float depth = (c->x - g->px) * fx + (c->y - g->py) * fy;
+            c->look = fminf(fmaxf(game_cube_r(c) / fmaxf(depth, 0.25f), LOOK_MIN), LOOK_MAX);
+        }
         g->held = best;
-        g->cube[best].held = true;
-        g->cube[best].remote = false; /* ours to move from now on */
-        g->cube[best].ver++;
+        c->held = true;
+        c->remote = false; /* ours to move from now on */
+        c->ver++;
         g->fx |= FX_PICK;
     }
 }
@@ -842,6 +1051,8 @@ static void update_cubes(Game *g)
                 c->y = (float)c->sy + 0.5f;
                 c->z = 0.6f;
                 c->vz = 0;
+                c->size = 1.0f; /* a new perspective cube is as big as the first one was */
+                c->rot = 0.0f;
                 c->alive = true;
                 float dx = c->x - g->px, dy = c->y - g->py;
                 float qx = c->x - g->peer.x, qy = c->y - g->peer.y;
@@ -851,6 +1062,10 @@ static void update_cubes(Game *g)
                     c->respawn = 20;
                 }
             }
+            continue;
+        }
+        if (c->held && c->persp) {
+            hold_persp(g, i);
             continue;
         }
         if (c->held) {
@@ -1090,6 +1305,8 @@ void game_init_coop(Game *g, const Level *lv, int who)
         c->y = (float)c->sy + 0.5f;
         c->alive = true;
         c->remote = g->who == 1;
+        c->persp = lv->ckind[i] == 1;
+        c->size = 1.0f;
     }
     for (int y = 0; y < lv->h; y++)
         for (int x = 0; x < lv->w; x++) {

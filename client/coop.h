@@ -18,6 +18,7 @@ typedef struct {
     uint8_t idx, flags;
     uint16_t ver;
     float x, y, z;
+    float size, rot; /* a perspective cube: how big it is right now, and how it is turned */
 } CoopCube;
 
 typedef struct {
