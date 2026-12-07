@@ -27,10 +27,6 @@
  * A rift on a floor or a ceiling turns rays out of the vertical plane their
  * column casts in; from there on each sample is traced by itself (trace3).
  *
- * Eye plates: their paint is not a texture of a wall but a picture thrown
- * from the plate onto whatever it reaches first (game_eye_paint), so every
- * wall and ceiling sample asks whether it lies in one.
- *
  * The work is spread over all cores with the worker pool (pool.c).
  */
 #include "view.h"
@@ -53,7 +49,6 @@
 #define PORTAL_ZR 0.86f /* oval half-height          */
 #define FOG_RGB   0x0C0C0Cu
 #define EMIT      0x1000000u /* texture colour flag: glows by itself, not lit */
-#define BARE      0x2000000u /* ... and not dimmed by distance either (the paint of an eye plate) */
 
 int g_view_detail = 0;
 bool g_view_hd = false;
@@ -132,12 +127,6 @@ static inline uint32_t fog(uint32_t c, float dist)
     return mix(FOG_RGB, c, FOGT[i > 255 ? 255 : i]);
 }
 
-/* fog, for a texture colour with its flags: bare colours stay as they are */
-static inline uint32_t haze(uint32_t c, float dist)
-{
-    return (c & BARE) ? (c & 0xFFFFFFu) : fog(c & 0xFFFFFFu, dist);
-}
-
 static uint32_t portal_rgb(int k)
 {
     static const uint32_t RGB[MAX_PORTALS] = { 0x0087FFu, 0xFF8700u, 0xAF5FFFu, 0xFF5FAFu };
@@ -151,14 +140,6 @@ static const uint32_t DOOR_SEAM[NCHAN] = { 0x3A1C00u, 0x00303Au, 0x3A3000u };
 static const uint32_t DOOR_BAND[NCHAN] = { 0xD7AF00u, 0xD7D7D7u, 0xD7D7D7u };
 static const uint32_t BTN_UP[NCHAN] = { 0xD70000u, 0x005F87u, 0x875F00u };
 static const uint32_t BTN_RING[NCHAN] = { 0x9E9E9Eu, 0x00AFD7u, 0xFFD700u };
-
-/* Eye plates: each has its own paint.  It glows and distance does not dim it:
- * from the plate the pieces on a pillar close by and on the far wall have to
- * be one colour, or their borders would give the picture away - and the same
- * few colours wherever it lies is also what a slow link likes best. */
-static const uint32_t EYE_RGB[MAX_EYES] = { 0xD7005Fu, 0xFFD700u, 0x5F5FFFu, 0x00AFAFu };
-#define EYE_HELD  0x00AF5Fu /* somebody has the picture in view */
-#define EYE_WHOLE 0x87FF87u /* ... and the bridge it closes is whole */
 
 /* ---- colours -> xterm-256 ------------------------------------------------------- */
 
@@ -400,8 +381,6 @@ typedef struct {
     Glow glow[MAX_PORTALS];
     bool any_glow;
     int nflat, flat[MAX_PORTALS]; /* the rifts on floors and ceilings */
-    uint32_t eye_ink[MAX_EYES];   /* what the paint of each eye plate looks like right now */
-    int eye_first;                /* the plate you stand on: where pictures cross, yours is on top (-1: on none) */
     int8_t box_rift[MAX_BOX][6];  /* the rift on that side of that box (a perspective cube), or -1 */
     int npit;                     /* gaps in the floor with a carried cube over them: would it fit? */
     struct {
@@ -410,12 +389,6 @@ typedef struct {
     } pit[MAX_CUBES];
 } Frame;
 
-/* the paint of an eye plate on a wall or a ceiling covers what is there */
-static inline uint32_t eye_paint(const Frame *F, uint32_t c, float x, float y, float z, float nx, float ny)
-{
-    int k = game_eye_paint(F->g, F->eye_first, x, y, z, nx, ny);
-    return k < 0 ? c : F->eye_ink[k];
-}
 
 /* coloured light around a rift, added to a lit surface colour */
 static inline uint32_t add_glow(const Frame *F, uint32_t c, float wx, float wy, float wz, float bright)
@@ -577,28 +550,6 @@ static uint32_t tex_clamp(const Game *g, int cx, int cy, float fx, float fy, flo
     return 0xE4E4E4u;
 }
 
-/* An eye plate: white, with an eye on it in the colour of its paint and an
- * arrow head beyond the eye that points the way to look.  The picture turns
- * with the plate's line of sight; it is green while somebody holds the view. */
-static uint32_t tex_eye(const Frame *F, int k, float fx, float fy, float fp)
-{
-    const Eye *e = &F->g->eye[k];
-    uint32_t ink = F->eye_ink[k];
-    if (fabsf(fx - 0.5f) > 0.45f || fabsf(fy - 0.5f) > 0.45f)
-        return 0x767676u; /* rim */
-    if (fp > 0.08f) /* too far away for the picture: a plate tinted with its paint */
-        return mix(0xE4E4E4u, ink & 0xFFFFFFu, 0.45f);
-    float a = (fx - 0.5f) * e->dx + (fy - 0.5f) * e->dy, b = fabsf((fx - 0.5f) * -e->dy + (fy - 0.5f) * e->dx);
-    if (a * a + b * b < 0.075f * 0.075f)
-        return ink; /* the pupil */
-    float lid = 0.17f * (1.0f - (b / 0.36f) * (b / 0.36f)); /* the two lids are arcs that meet in the corners */
-    if (b < 0.36f && fabsf(a) < lid && fabsf(a) > lid - 0.045f)
-        return ink;
-    if (a > 0.27f && a < 0.41f && b < 0.41f - a)
-        return ink; /* the arrow head */
-    return 0xE4E4E4u;
-}
-
 /* fpx / fpy: sample footprint across a line x = const / y = const;
  * hx / hy: half the width such a line is drawn with */
 static uint32_t tex_floor(const Frame *F, float wx, float wy, float fpx, float fpy, float hx, float hy)
@@ -618,8 +569,6 @@ static uint32_t tex_floor(const Frame *F, float wx, float wy, float fpx, float f
         t = T_ACID; /* between the halves: the acid below */
     } else if (t == T_CLAMP) {
         return tex_clamp(g, cx, cy, fx, fy, fp);
-    } else if (t == T_EYE && game_eye_at(g, cx, cy) >= 0) {
-        return tex_eye(F, game_eye_at(g, cx, cy), fx, fy, fp);
     }
     if (t == T_PIT) { /* a gap: a dark shaft inside warning stripes - green when the cube carried over it would fill
                        * it, red when it would not */
@@ -1043,8 +992,6 @@ static uint32_t trace3(const Frame *F, float o[3], float d[3], float dist, int d
                 return rift_view(F, pk, p, d, dist + t, depth);
             }
             c = e < 1.38f ? rift_rim(F, pk, e) : tex_wall(tile, u, hz, fp, fp, F->anim);
-            if (g->neye && !(c & EMIT))
-                c = eye_paint(F, c, hx, hy, hz, (float)nx, (float)ny);
             if (!(c & EMIT)) {
                 float l = lm_at(hx + (float)nx * 0.2f, hy + (float)ny * 0.2f) * (side ? 0.86f : 1.0f);
                 if (tile_door(tile) >= 0)
@@ -1073,8 +1020,6 @@ static uint32_t trace3(const Frame *F, float o[3], float d[3], float dist, int d
                 }
             } else {
                 c = tex_ceil(g, hx, hy, fp, fp, hl, hl);
-                if (g->neye) /* a lamp in the way is painted over: a hole would spoil the picture */
-                    c = eye_paint(F, c, hx, hy, WALL_H, 0.0f, 0.0f);
                 if (!(c & EMIT)) {
                     c = shade(c, lstep(0.50f + 0.55f * lm_at(hx, hy)));
                     if (F->any_glow)
@@ -1082,7 +1027,7 @@ static uint32_t trace3(const Frame *F, float o[3], float d[3], float dist, int d
                 }
             }
         }
-        return haze(c, dist + t);
+        return fog(c & 0xFFFFFFu, dist + t);
     }
     return 0x121212u;
 }
@@ -1348,8 +1293,6 @@ static void render_column(const Frame *F, int x)
                     c = rift_rim(F, fk, fe);
                 } else if (ceil) {
                     c = tex_ceil(g, wx, wy, fpx, fpy, hx, hy);
-                    if (g->neye) /* a lamp in the way is painted over: a hole would spoil the picture */
-                        c = eye_paint(F, c, wx, wy, WALL_H, 0.0f, 0.0f);
                     if (!(c & EMIT)) {
                         c = shade(c, lstep(0.50f + 0.55f * lm_at(wx, wy)));
                         if (F->any_glow)
@@ -1389,7 +1332,7 @@ static void render_column(const Frame *F, int x)
                             c = add_glow(F, c, wx, wy, 0.0f, 0.75f);
                     }
                 }
-                c = haze(c, d * len);
+                c = fog(c & 0xFFFFFFu, d * len);
             } else {
                 float z = eye + (HZ - yc) * t1 / FOCAL;
                 dz = t1;
@@ -1411,8 +1354,6 @@ static void render_column(const Frame *F, int x)
                 } else {
                     c = tex_wall(tile, u, z, wfu, wfz, F->anim);
                 }
-                if (g->neye && !(c & EMIT))
-                    c = eye_paint(F, c, hx, hy, z, (float)nx, (float)ny);
                 if (!(c & EMIT)) {
                     float l = wl;
                     if (tile_door(tile) >= 0) {
@@ -1427,7 +1368,7 @@ static void render_column(const Frame *F, int x)
                     if (F->any_glow)
                         c = add_glow(F, c, hx, hy, z, 0.85f);
                 }
-                c = haze(c, wdist);
+                c = fog(c & 0xFFFFFFu, wdist);
             }
         put:
             B[y * BW + x] = c;
@@ -1779,10 +1720,6 @@ static uint32_t map_color(const Game *g, int x, int y)
     case T_COIN: return 0xFFD700u;
     case T_BRIDGE: return game_bridge_deck(g, (float)x + 0.5f, (float)y + 0.5f) ? 0xBCBCBCu : 0x005F00u;
     case T_CLAMP: return 0xFFFFFFu;
-    case T_EYE: {
-        int k = game_eye_at(g, x, y);
-        return k < 0 ? 0xFFFFFFu : game_eye_held(g, k) ? EYE_WHOLE : EYE_RGB[k];
-    }
     case T_PIT: return 0x870000u;
     case T_PLUG: return 0xFFFFFFu;
     case T_FLOOR_W: return 0x808080u;
@@ -2100,9 +2037,6 @@ void view_render(const Game *g, int anim)
     F.eye = EYE_H + g->pz + bob;
     for (int k = 0; k < MAX_PORTALS; k++)
         F.link[k] = game_linked(g, k);
-    for (int k = 0; k < g->neye; k++)
-        F.eye_ink[k] = (game_eye_held(g, k) ? (g->bridge >= 1.0f ? EYE_WHOLE : EYE_HELD) : EYE_RGB[k]) | EMIT | BARE;
-    F.eye_first = g->dead ? -1 : game_eye_at(g, (int)floorf(g->px), (int)floorf(g->py));
     HZ = (float)BH * 0.5f + tanf(g->pitch) * FOCAL; /* y-shearing fakes looking up/down */
     for (int y = 0; y < BH; y++) {
         float k = (HZ - ((float)y + 0.5f)) / FOCAL;

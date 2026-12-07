@@ -11,7 +11,7 @@
 
 #include "game.h"
 
-enum { CS_DEAD = 1, CS_AT_EXIT = 2, CS_SIGHT = 4 }; /* SIGHT: has the picture of an eye plate in view */
+enum { CS_DEAD = 1, CS_AT_EXIT = 2 };
 enum { CC_ALIVE = 1, CC_HELD = 2, CC_SUNK = 4 }; /* SUNK: a perspective cube that fills a gap in the floor */
 
 typedef struct {

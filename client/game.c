@@ -614,9 +614,6 @@ static void update_doors(Game *g)
  *
  * Like the doors, the bridge is not sent over the network: both sides work
  * it out from the same bodies and from the squeeze each player reports.
- *
- * An eye plate closes the bridges too, with a look instead of a window: see
- * the eye plates further down.
  */
 #define BRIDGE_TRAVEL 40 /* ticks the halves take from apart to joined */
 
@@ -643,8 +640,6 @@ float game_clamp_squeeze(const Game *g, int x, int y)
     return s;
 }
 
-static int peer_eye(const Game *g);
-
 static void update_bridge(Game *g)
 {
     int who = game_on_clamp(g);
@@ -653,8 +648,6 @@ static void update_bridge(Game *g)
         want = g->squeeze;
     if ((who & 2) && g->peer.squeeze > want)
         want = g->peer.squeeze;
-    if (g->sight || (g->peer.sight && peer_eye(g) >= 0))
-        want = 1.0f; /* a picture held in view from an eye plate (see below) */
     want = fminf(fmaxf(want, 0.0f), 1.0f);
     g->bridge = g->bridge < want ? fminf(g->bridge + step, want) : fmaxf(g->bridge - step, want);
     if ((was >= 1.0f) != (g->bridge >= 1.0f))
@@ -695,169 +688,6 @@ static bool deadly_floor(const Game *g, float x, float y)
 {
     int t = game_tile(g, (int)floorf(x), (int)floorf(y));
     return t == T_ACID || t == T_PIT || (t == T_BRIDGE && game_bridge_depth(g, x, y, NULL) < 0.0f);
-}
-
-/* ---- eye plates: a picture that is whole from one spot only -------------------
- * The paint of an eye plate was put on as if by a projector standing on the
- * plate, at eye height, pointing at the middle of the bridges: every wall and
- * ceiling its light reaches first carries a piece of the picture.  So from the
- * middle of the plate the pieces - on a pillar close by, on the far wall, drawn
- * out along a ceiling - are one flat drawing of a bridge; from anywhere else
- * they are scattered streaks, because near pieces shift more than far ones.
- *
- * While a player stands in the middle of a plate and keeps that drawing in
- * view, the bridges close, as under a clamp plate - and open again the moment
- * the view turns away.  Nobody can hold a bridge with their eyes and walk on it.
- *
- * Nothing here depends on the window or on time: where you stand and where
- * you look is all there is to it, so replays and solo levels can have plates.
- * In co-op each player works out its own view and says so in its snapshot.
- */
-#define EYE_R    0.15f  /* how close to the middle of the plate the eye has to be */
-#define EYE_PULL 0.012f /* a plate draws whoever stands still on it to its middle: this far a tick */
-#define EYE_YAW  0.22f  /* in view: looking no further than this past the middle of the picture ... */
-#define EYE_LOW  -0.10f /* ... and not further down or up than this (the picture hangs above eye level) */
-#define EYE_HIGH 0.48f
-#define EYE_NEAR 0.35f  /* no paint closer to the plate than this */
-
-/* An arch bridge: a deck across the whole width, an arch standing on it and
- * four hangers between the two.  Everything is above the line of sight, so
- * the paint lands on walls and ceilings and never on a floor. */
-bool game_eye_figure(float u, float w)
-{
-    float au = fabsf(u);
-    if (au > 0.55f || w < 0.02f || w > 0.42f)
-        return false;
-    if (w < 0.075f)
-        return true; /* the deck */
-    float ex = u / 0.50f, ez = (w - 0.075f) / 0.33f, e = ex * ex + ez * ez;
-    if (e > 1.0f)
-        return false;
-    if (e > 0.64f)
-        return true; /* the arch */
-    return fabsf(au - 0.15f) < 0.022f || fabsf(au - 0.31f) < 0.022f; /* the hangers */
-}
-
-int game_eye_at(const Game *g, int x, int y)
-{
-    for (int k = 0; k < g->neye; k++)
-        if (g->eye[k].x == x && g->eye[k].y == y)
-            return k;
-    return -1;
-}
-
-static int eye_under(const Game *g, float x, float y, float z)
-{
-    return z < 0.05f ? game_eye_at(g, (int)floorf(x), (int)floorf(y)) : -1;
-}
-
-/* the partner's word that it sees a picture only counts while it stands on a plate */
-static int peer_eye(const Game *g)
-{
-    const Peer *q = &g->peer;
-    return q->on && !q->dead ? eye_under(g, q->x, q->y, q->z) : -1;
-}
-
-int game_on_eye(const Game *g)
-{
-    return (!g->dead && eye_under(g, g->px, g->py, g->pz) >= 0 ? 1 : 0) | (peer_eye(g) >= 0 ? 2 : 0);
-}
-
-bool game_eye_held(const Game *g, int k)
-{
-    return (g->sight && eye_under(g, g->px, g->py, g->pz) == k) || (g->peer.sight && peer_eye(g) == k);
-}
-
-/* nothing solid between two points (the cell of the first one does not count) */
-static bool clear_line(const Game *g, float ax, float ay, float bx, float by)
-{
-    int cx = (int)floorf(ax), cy = (int)floorf(ay);
-    float dx = bx - ax, dy = by - ay;
-    int stx = dx > 0 ? 1 : -1, sty = dy > 0 ? 1 : -1;
-    float tdx = fabsf(dx) < 1e-6f ? 1e30f : fabsf(1.0f / dx), tdy = fabsf(dy) < 1e-6f ? 1e30f : fabsf(1.0f / dy);
-    float tmx = fabsf(dx) < 1e-6f ? 1e30f : (dx > 0 ? ((float)cx + 1.0f - ax) : (ax - (float)cx)) * tdx;
-    float tmy = fabsf(dy) < 1e-6f ? 1e30f : (dy > 0 ? ((float)cy + 1.0f - ay) : (ay - (float)cy)) * tdy;
-    for (int n = 0; n < LV_MAX_W + LV_MAX_H; n++) {
-        if (fminf(tmx, tmy) >= 1.0f)
-            return true; /* the next cell border lies beyond the second point */
-        if (tmx < tmy) {
-            cx += stx;
-            tmx += tdx;
-        } else {
-            cy += sty;
-            tmy += tdy;
-        }
-        if (game_blocks_view(g, game_tile(g, cx, cy)))
-            return false;
-    }
-    return true;
-}
-
-int game_eye_paint(const Game *g, int first, float x, float y, float z, float nx, float ny)
-{
-    for (int i = first >= 0 ? -1 : 0; i < g->neye; i++) {
-        int k = i < 0 ? first : i;
-        if (i >= 0 && k == first)
-            continue;
-        const Eye *e = &g->eye[k];
-        float ex = (float)e->x + 0.5f, ey = (float)e->y + 0.5f, vx = x - ex, vy = y - ey;
-        float depth = vx * e->dx + vy * e->dy;
-        if (depth < EYE_NEAR || !game_eye_figure((vx * -e->dy + vy * e->dx) / depth, (z - EYE_H) / depth))
-            continue;
-        if (clear_line(g, ex, ey, x + nx * 0.02f, y + ny * 0.02f))
-            return k;
-    }
-    return -1;
-}
-
-/* Your own view: are you in the middle of a plate, with its picture in front
- * of you?  A plate also draws you to its middle while you are not walking, so
- * that nobody has to place their feet to a hand's breadth with a keyboard. */
-static void update_eye(Game *g, const TickInput *in)
-{
-    g->sight = false;
-    int k = g->ground ? eye_under(g, g->px, g->py, g->pz) : -1;
-    if (k < 0)
-        return;
-    const Eye *e = &g->eye[k];
-    float dx = (float)e->x + 0.5f - g->px, dy = (float)e->y + 0.5f - g->py, d = sqrtf(dx * dx + dy * dy);
-    if (!(in->btn & (IN_FWD | IN_BACK | IN_LEFT | IN_RIGHT)) && d > 1e-4f) {
-        float step = fminf(d, EYE_PULL), px = g->px + dx / d * step, py = g->py + dy / d * step;
-        if (!circle_hits(g, px, py, PLAYER_R, -1, true, NULL, NULL)) {
-            g->px = px;
-            g->py = py;
-            d -= step;
-        }
-    }
-    float turn = g->yaw - atan2f(e->dy, e->dx);
-    turn = atan2f(sinf(turn), cosf(turn));
-    g->sight = d < EYE_R && fabsf(turn) < EYE_YAW && g->pitch > EYE_LOW && g->pitch < EYE_HIGH;
-}
-
-/* Every plate looks at the middle of all bridge cells (east, if there are none). */
-static void find_eyes(Game *g)
-{
-    float bx = 0.0f, by = 0.0f;
-    int nb = 0;
-    for (int y = 0; y < g->lv.h; y++)
-        for (int x = 0; x < g->lv.w; x++) {
-            if (g->lv.t[y][x] == T_BRIDGE) {
-                bx += (float)x + 0.5f;
-                by += (float)y + 0.5f;
-                nb++;
-            } else if (g->lv.t[y][x] == T_EYE && g->neye < MAX_EYES) {
-                g->eye[g->neye++] = (Eye){ x, y, 1.0f, 0.0f };
-            }
-        }
-    for (int k = 0; k < g->neye && nb; k++) {
-        Eye *e = &g->eye[k];
-        float dx = bx / (float)nb - ((float)e->x + 0.5f), dy = by / (float)nb - ((float)e->y + 0.5f);
-        float d = sqrtf(dx * dx + dy * dy);
-        if (d > 0.01f) {
-            e->dx = dx / d;
-            e->dy = dy / d;
-        }
-    }
 }
 
 void game_held_pos(const Game *g, float *x, float *y)
@@ -1517,7 +1347,6 @@ void game_init_coop(Game *g, const Level *lv, int who)
                 g->nbtn++;
             }
         }
-    find_eyes(g);
     update_doors(g);
     g->fx = 0;
 }
@@ -1761,7 +1590,6 @@ void game_tick(Game *g, const TickInput *in)
     g->at_exit = false;
 
     if (g->dead > 0) {
-        g->sight = false;
         if (--g->dead == 0)
             respawn(g);
         update_world(g);
@@ -1775,6 +1603,5 @@ void game_tick(Game *g, const TickInput *in)
     unstick(g);
     move_player(g);
     update_floor(g);
-    update_eye(g, in);
     update_world(g);
 }

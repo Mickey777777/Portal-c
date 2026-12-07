@@ -21,7 +21,6 @@
 #define MAX_BUTTONS 32
 #define MAX_PORTALS 4 /* 0,1 = yours (blue, orange)   2,3 = your partner's; k ^ 1 is the other end */
 #define NCHAN       3 /* button / door colours */
-#define MAX_EYES    4 /* eye plates of a level (each has a paint colour of its own) */
 
 #define WALL_H   2.0f  /* wall / ceiling height              */
 #define EYE_H    0.6f  /* camera height above the player's z */
@@ -69,7 +68,6 @@ enum {
     T_CEIL_W,  /* 'u'  white ceiling panel above a plain floor */
     T_SHAFT,   /* 'O'  white floor and white ceiling        */
     T_PAD_UP,  /* 'A'  launch pad straight up; the ceiling above it is white */
-    T_EYE,     /* 'I'  eye plate: seen from its middle, the paint scattered over the walls is one picture */
     T_HEAVY,   /* 'k'  heavy button, red: only a big perspective cube presses it */
     T_PIT,     /* 'g'  a gap in the floor, one cell big: deadly - until a perspective cube that fits fills it */
     T_PLUG,    /*      a gap with such a cube in it: floor again, and white (never in a level file) */
@@ -110,11 +108,6 @@ typedef struct {
     int ncube, cx[MAX_CUBES], cy[MAX_CUBES];
     uint8_t ckind[MAX_CUBES]; /* 0 = a crate ('B'), 1 = a perspective cube ('P') */
 } Level;
-
-typedef struct { /* an eye plate, and the way its picture is looked at from it */
-    int x, y;
-    float dx, dy; /* unit vector: towards the middle of the bridges */
-} Eye;
 
 typedef struct {
     bool on;
@@ -162,7 +155,6 @@ typedef struct { /* the other player of a co-op game */
     float walk, stride; /* for its walking animation: distance phase, and how much it is striding (0..1) */
     int deaths, shots;
     float squeeze;      /* how far it has narrowed its window, 0..1 */
-    bool sight;         /* it says it has the picture of an eye plate in view */
 } Peer;
 
 typedef struct { /* "look here": 0 = yours, 1 = your partner's */
@@ -254,13 +246,6 @@ typedef struct {
     float squeeze;
     float bridge;                  /* how far the halves of every bridge are out: 0 = apart, 1 = they meet */
 
-    /* Eye plates: from the middle of one, the paint on the walls and the
-     * ceiling in front of it lines up into the picture of a bridge - and
-     * while a player keeps that picture in view, the bridges close (game.c). */
-    int neye;
-    Eye eye[MAX_EYES];
-    bool sight;                    /* you stand on an eye plate and have its picture in view */
-
     bool light;                    /* a perspective cube lies on a heavy button it is too small for */
 } Game;
 
@@ -307,16 +292,5 @@ float game_clamp_squeeze(const Game *g, int x, int y); /* squeeze of whoever sta
  * the gap.  *west_east (may be NULL): which way the span runs. */
 float game_bridge_depth(const Game *g, float x, float y, bool *west_east);
 bool  game_bridge_deck(const Game *g, float x, float y);  /* is there deck under this point of a bridge cell? */
-int   game_eye_at(const Game *g, int x, int y);           /* the eye plate in that cell, or -1 */
-int   game_on_eye(const Game *g);                         /* who stands on an eye plate: 1 = you, 2 = your partner (bits) */
-bool  game_eye_held(const Game *g, int k);                /* somebody has the picture of eye plate k in view */
-/* The paint of the eye plates.  A point (x,y,z) of a wall or a ceiling, (nx,ny)
- * the way the wall faces (0,0 for a ceiling): the plate whose picture has paint
- * there, or -1.  Paint only lies where the plate's eye can see it.  Where two
- * pictures cross, the one of plate `first` is on top (-1: the lower number). */
-int   game_eye_paint(const Game *g, int first, float x, float y, float z, float nx, float ny);
-/* the picture itself, as the eye sees it: u to the right of and w above the
- * line of sight, both per unit of depth */
-bool  game_eye_figure(float u, float w);
 
 #endif
