@@ -37,6 +37,8 @@
 #define CUBE_SIZE_MIN 0.25f
 #define CUBE_SIZE_MAX (WALL_H * 0.5f / CUBE_R) /* as tall as the room */
 #define HEAVY_SIZE    2.5f                     /* what a heavy button asks for */
+#define PLUG_MIN      0.40f                    /* half-width of a cube that fills a gap in the floor: at least ... */
+#define PLUG_MAX      0.58f                    /* ... and at most (a gap is one cell, half-width 0.5) */
 
 enum {
     T_EMPTY,
@@ -64,13 +66,15 @@ enum {
     T_PAD_UP,  /* 'A'  launch pad straight up; the ceiling above it is white */
     T_EYE,     /* 'I'  eye plate: seen from its middle, the paint scattered over the walls is one picture */
     T_HEAVY,   /* 'k'  heavy button, red: only a big perspective cube presses it */
+    T_PIT,     /* 'g'  a gap in the floor, one cell big: deadly - until a perspective cube that fits fills it */
+    T_PLUG,    /*      a gap with such a cube in it: floor again, and white (never in a level file) */
     T_COUNT
 };
 
 /* can the floor / the ceiling of this cell take a rift? */
 static inline bool tile_white_floor(int t)
 {
-    return t == T_FLOOR_W || t == T_SHAFT;
+    return t == T_FLOOR_W || t == T_SHAFT || t == T_PLUG;
 }
 
 static inline bool tile_white_ceil(int t)
@@ -132,6 +136,7 @@ typedef struct {
     float size;   /* ... its half-width is CUBE_R * size (a crate: 1)     */
     float rot;    /* ... which way it is turned: it turns with its carrier */
     float look;   /* ... carried by you: half-width per unit of depth, which is how big it looks */
+    bool sunk;    /* ... it sits in a gap in the floor and fills it: ground, not a cube, until it is picked up */
 } Cube;
 
 typedef struct { /* the other player of a co-op game */
@@ -190,6 +195,8 @@ enum {
     FX_BRIDGE = 1 << 13, /* the halves of the bridge met, or came apart again */
     FX_LIGHT = 1 << 14,  /* a perspective cube came to lie on a heavy button, and is too small for it */
     FX_NO_ROOM = 1 << 15, /* a perspective cube cannot be put down where it is: you stand in it */
+    FX_PLUG = 1 << 16,   /* a perspective cube came to fill a gap in the floor */
+    FX_FELL = 1 << 17,   /* a cube was lost down a gap (with FX_CUBE_LOST) */
 };
 
 #define PING_LIFE 240
@@ -269,6 +276,11 @@ static inline float game_cube_r(const Cube *c)
     return c->persp ? CUBE_R * c->size : CUBE_R;
 }
 float game_cube_dist(const Cube *c, float x, float y);
+/* a perspective cube over a gap: does it fill it? */
+static inline bool game_cube_plugs(const Cube *c)
+{
+    return c->persp && game_cube_r(c) >= PLUG_MIN && game_cube_r(c) <= PLUG_MAX;
+}
 void  game_finish(Game *g, uint32_t ticks);   /* co-op: the partner reports the chamber cleared */
 bool  game_take_coin(Game *g, int x, int y);  /* co-op: the partner picked this coin up */
 int   game_on_clamp(const Game *g);           /* who stands on a clamp plate: 1 = you, 2 = your partner (bits) */
