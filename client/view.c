@@ -30,6 +30,7 @@
  * The work is spread over all cores with the worker pool (pool.c).
  */
 #include "view.h"
+#include "gun_sprite.h"
 #include "pool.h"
 #include "term.h"
 
@@ -354,7 +355,7 @@ static inline float lstep(float v)
 /* A cube is one box; a player is a small figure built from several: helmet,
  * torso, back pack, two arms (the right one bent forward, holding the rift
  * caster) and two legs that swing as it walks. */
-enum { BX_CRATE, BX_HEAD, BX_BODY, BX_PACK, BX_ARM_L, BX_ARM_R, BX_FOREARM, BX_TOOL, BX_LEG, BX_PCUBE };
+enum { BX_CRATE, BX_HEAD, BX_BODY, BX_PACK, BX_ARM_L, BX_ARM_R, BX_FOREARM, BX_TOOL, BX_TOOL_TIP, BX_LEG, BX_PCUBE };
 
 typedef struct {
     float x, y, rx, ry, z0, z1, c, s; /* footprint centre, half sizes along / across its facing, height range, rotation */
@@ -726,14 +727,24 @@ static uint32_t tex_box(const Box *b, int face, float p, float q)
         if (side || lid)
             return p > 0.70f ? f->dark : f->suit;
         return face == FACE_FRONT ? f->dark : f->suit;
-    case BX_TOOL: /* the rift caster in its hand: pale shell, dark underside, a lit muzzle */
+    case BX_TOOL: /* ivory grip, brass collar and the high end of the smoky glass */
+        if (face == FACE_BOTTOM || (side && q > 0.78f))
+            return 0x34484Bu;
+        if (face == FACE_BACK || p < 0.35f)
+            return 0xD8CFC7u;
+        if (p < 0.47f)
+            return 0xB59676u;
+        if (side && fabsf(q - (0.30f + 0.45f * p)) < 0.10f)
+            return f->left | EMIT;
+        return 0x7084A9u;
+    case BX_TOOL_TIP: /* lower, narrower end of the prism */
+        if (face == FACE_BOTTOM || (side && q > 0.73f))
+            return 0x34484Bu;
         if (face == FACE_FRONT)
-            return f->right | EMIT;
-        if (face == FACE_TOP)
-            return fabsf(q - 0.5f) < 0.22f && p > 0.25f ? f->left | EMIT : 0xE4E4E4u;
-        if (side)
-            return p > 0.86f ? 0x303030u : q > 0.58f ? 0x4E4E4Eu : 0xE4E4E4u;
-        return 0x4E4E4Eu;
+            return fabsf(p - 0.5f) < 0.30f && fabsf(q - 0.5f) < 0.30f ? f->right | EMIT : 0x54688Bu;
+        if (side && fabsf(q - (0.56f - 0.13f * p)) < 0.13f)
+            return f->left | EMIT;
+        return 0x7084A9u;
     case BX_LEG:
         if (lid)
             return f->legs;
@@ -1528,158 +1539,44 @@ static void draw_crosshair(const Game *g)
     }
 }
 
-/*
- * The rift caster in your hand: a few dozen boxes in front of the camera, ray
- * traced per sample (all parts share one orientation, so in the caster's own
- * space they are axis-aligned and a ray needs one slab test per part).
- *
- * It is seen from behind and a little from the left, so what tells you
- * something is on top and at the back: a conduit for each of your two rifts
- * runs along the top and ends in a status light on the end cap - bright
- * while that rift is open, dark while it is not, flashing when you fire it.
- * The lens between the two jaws and the groove in the side glow in the
- * colour of the last shot.
- */
-typedef struct {
-    float f, r, u;    /* centre: forward, right, up */
-    float sr, su, sf; /* half sizes: right, up, forward */
-    uint32_t col;
-    int glow;         /* 0 plain, 1 colour of the last shot, 2 pulsing lens, 3 / 4 the blue / orange rift's channel */
-} GunPart;
-static const GunPart GUN[] = {
-    /* power cell at the back: end cap with the two status lights, a vent panel on top */
-    { -0.150f, 0.000f, 0.000f, 0.058f, 0.054f, 0.060f, 0xD0D0D0u, 0 },
-    { -0.213f, 0.000f, 0.000f, 0.052f, 0.048f, 0.004f, 0x262626u, 0 },
-    { -0.219f, -0.026f, 0.006f, 0.018f, 0.018f, 0.003f, 0, 3 },
-    { -0.219f, 0.026f, 0.006f, 0.018f, 0.018f, 0.003f, 0, 4 },
-    { -0.150f, 0.000f, 0.056f, 0.040f, 0.003f, 0.040f, 0x3A3A3Au, 0 },
-    /* body: a graphite frame between two pale shells; the groove between them glows */
-    { 0.022f, 0.000f, -0.004f, 0.036f, 0.034f, 0.116f, 0x3A3A3Au, 0 },
-    { 0.022f, 0.000f, 0.030f, 0.045f, 0.012f, 0.106f, 0xE4E4E4u, 0 },
-    { 0.022f, 0.000f, -0.036f, 0.045f, 0.012f, 0.106f, 0xBCBCBCu, 0 },
-    { 0.022f, 0.000f, -0.003f, 0.040f, 0.006f, 0.100f, 0, 1 },
-    /* the two conduits along the top */
-    { 0.022f, -0.022f, 0.043f, 0.011f, 0.003f, 0.100f, 0, 3 },
-    { 0.022f, 0.022f, 0.043f, 0.011f, 0.003f, 0.100f, 0, 4 },
-    /* emitter: a collar, then a fork of two jaws with the lens between them */
-    { 0.146f, 0.000f, 0.000f, 0.053f, 0.051f, 0.012f, 0x303030u, 0 },
-    { 0.180f, 0.000f, 0.000f, 0.022f, 0.022f, 0.022f, 0, 2 },
-    { 0.220f, -0.043f, 0.000f, 0.009f, 0.020f, 0.064f, 0xE4E4E4u, 0 },
-    { 0.220f, 0.043f, 0.000f, 0.009f, 0.020f, 0.064f, 0xE4E4E4u, 0 },
-    { 0.287f, -0.043f, 0.000f, 0.006f, 0.012f, 0.004f, 0, 1 },
-    { 0.287f, 0.043f, 0.000f, 0.006f, 0.012f, 0.004f, 0, 1 },
-    /* grip */
-    { -0.072f, 0.000f, -0.092f, 0.022f, 0.046f, 0.028f, 0x262626u, 0 },
-};
-#define GUN_SCALE 1.25f
-#define NGUN ((int)(sizeof GUN / sizeof *GUN))
-
-typedef struct {
-    float base[3], ax[3][3]; /* gun origin and axes (right, up, forward) in view space */
-    uint32_t glow, chan[2];
-    float pulse;
-    int x0, y0;
-} GunJob;
-
-static void gun_rows(int lo, int hi, void *arg)
-{
-    const GunJob *j = arg;
-    float o[3];
-    for (int a = 0; a < 3; a++)
-        o[a] = -(j->base[0] * j->ax[a][0] + j->base[1] * j->ax[a][1] + j->base[2] * j->ax[a][2]);
-    for (int y = j->y0 + lo; y < j->y0 + hi; y++)
-        for (int x = j->x0; x < BW; x++) {
-            float v[3] = { ((float)x + 0.5f - (float)BW * 0.5f) / FOCAL, -((float)y + 0.5f - (float)BH * 0.5f) / FOCAL, -1.0f };
-            float d[3];
-            for (int a = 0; a < 3; a++)
-                d[a] = v[0] * j->ax[a][0] + v[1] * j->ax[a][1] + v[2] * j->ax[a][2];
-            float best = 1e30f;
-            int bi = -1, bax = 0;
-            for (int i = 0; i < NGUN; i++) {
-                const GunPart *p = &GUN[i];
-                float c[3] = { p->r * GUN_SCALE, p->u * GUN_SCALE, p->f * GUN_SCALE };
-                float h[3] = { p->sr * GUN_SCALE, p->su * GUN_SCALE, p->sf * GUN_SCALE };
-                float tin = -1e30f, tout = 1e30f;
-                int axis = 0;
-                bool miss = false;
-                for (int a = 0; a < 3 && !miss; a++) {
-                    float rel = o[a] - c[a];
-                    if (fabsf(d[a]) < 1e-7f) {
-                        miss = fabsf(rel) > h[a];
-                        continue;
-                    }
-                    float t1 = (-h[a] - rel) / d[a], t2 = (h[a] - rel) / d[a];
-                    if (t1 > t2) {
-                        float tmp = t1;
-                        t1 = t2;
-                        t2 = tmp;
-                    }
-                    if (t1 > tin) {
-                        tin = t1;
-                        axis = a;
-                    }
-                    if (t2 < tout)
-                        tout = t2;
-                }
-                if (miss || tout <= tin || tin < 0.0f || tin >= best)
-                    continue;
-                best = tin;
-                bi = i;
-                bax = axis;
-            }
-            if (bi < 0)
-                continue;
-            const GunPart *p = &GUN[bi];
-            uint32_t c;
-            if (p->glow == 2)
-                c = mix(j->glow, 0xFFFFFFu, 0.25f + 0.35f * j->pulse);
-            else if (p->glow == 1)
-                c = j->glow;
-            else if (p->glow >= 3)
-                c = j->chan[p->glow - 3];
-            else /* three flat shades: top, side, end faces */
-                c = shade(p->col, bax == 1 ? (d[1] < 0 ? 1.0f : 0.45f) : bax == 0 ? 0.78f : 0.60f);
-            B[y * BW + x] = c;
-        }
-}
-
+/* Keep the optical wedge in proportion on resize. Its grip runs off the lower
+ * right corner even at the top of the walk cycle. */
 static void draw_gun(const Game *g, int anim)
 {
     if (g->dead)
         return;
-    float spd = hypotf(g->vx, g->vy);
-    /* it sways with your steps - unless the link is the limit: a caster that moves
-     * has to be sent again every frame (measured: a sixth of a walking frame) */
-    float bob = g->ground && !g_view_still ? sinf(g->walk * 3.0f) * 0.010f * fminf(spd / 3.0f, 1.0f) : 0.0f;
-    float rec = g->shot_life > 0 ? (float)g->shot_life / 14.0f * 0.08f : 0.0f;
-    float a = 0.44f, tilt = 0.17f; /* turned towards the crosshair and slightly up */
-    GunJob j;
-    float vh = (float)BH / (2.0f * FOCAL); /* half the vertical field of view (tan) */
-    /* far enough away that perspective does not blow up the near end */
-    j.base[2] = -1.10f + rec;
-    j.base[0] = 0.57f * PLANE * 1.10f;
-    j.base[1] = -vh * 0.60f * 1.10f + bob;
-    float ca = cosf(a), sa = sinf(a), ct = cosf(tilt), st = sinf(tilt);
-    /* forward: mostly into the screen, a little left and up */
-    float fwd[3] = { -sa * ct, st, -ca * ct };
-    float right[3] = { ca, 0.0f, -sa };
-    float up[3] = { right[1] * fwd[2] - right[2] * fwd[1], right[2] * fwd[0] - right[0] * fwd[2],
-                    right[0] * fwd[1] - right[1] * fwd[0] }; /* right x forward */
-    for (int k = 0; k < 3; k++) {
-        j.ax[0][k] = right[k];
-        j.ax[1][k] = up[k];
-        j.ax[2][k] = fwd[k];
+
+    int last = g->shots ? (g->shot_who & 1) : 0;
+    bool flash = g->shot_life > 7;
+    uint32_t colors['z' + 1];
+    memcpy(colors + 'a', GUN_BODY_COLORS, sizeof GUN_BODY_COLORS);
+    for (int i = 0; i < GUN_BEAM_SHADES; i++) {
+        uint32_t beam = GUN_BEAM_COLORS[last][i];
+        colors['0' + i] = flash ? mix(beam, 0xFFFFFFu, 0.65f) : beam;
     }
-    j.glow = portal_rgb(g->shots > 0 ? g->shot_who & 1 : 0); /* the lens keeps the colour of the last shot */
-    for (int k = 0; k < 2; k++) { /* each rift's channel: lit while it is open, a flash when it is fired */
-        j.chan[k] = g->p[k].on ? portal_rgb(k) : k ? 0xAF875Fu : 0x5F87AFu; /* unlit: the painted colour code */
-        if (g->shot_life > 7 && g->shot_who == k)
-            j.chan[k] = mix(portal_rgb(k), 0xFFFFFFu, 0.7f);
+    if ((anim / 10) & 1)
+        colors['5'] = mix(colors['5'], 0xFFFFFFu, 0.16f);
+
+    /* The reference frame is 340 x 192 samples (170 x 50 terminal cells). */
+    float scale = fminf((float)BW / 340.0f, (float)BH / 192.0f);
+    int w = (int)fmaxf(1.0f, roundf(GUN_SPRITE_W * scale));
+    int h = (int)fmaxf(1.0f, roundf(GUN_SPRITE_H * scale));
+    float bob = 0.0f;
+    if (g->ground && !g_view_still)
+        bob = 2.0f * sinf(g->walk * 3.0f) * fminf(hypotf(g->vx, g->vy) / 3.0f, 1.0f);
+    float recoil = (float)g->shot_life / 14.0f;
+    int left = BW - w + (int)lroundf(4.0f * recoil * scale);
+    int top = BH - h + (int)lroundf((3.0f + 5.0f * recoil - bob) * scale);
+
+    for (int dy = 0; dy < h && top + dy < BH; dy++) {
+        const char *row = GUN_SPRITE[dy * GUN_SPRITE_H / h];
+        uint32_t *dest = B + (size_t)(top + dy) * BW + left;
+        for (int dx = 0; dx < BW - left; dx++) {
+            unsigned char ink = (unsigned char)row[dx * GUN_SPRITE_W / w];
+            if (ink > ' ')
+                dest[dx] = colors[ink];
+        }
     }
-    j.pulse = (anim / 10) & 1 ? 1.0f : 0.0f;
-    j.x0 = BW / 2;
-    j.y0 = BH / 2;
-    pool_run(gun_rows, BH - j.y0, &j);
 }
 
 static uint32_t map_color(const Game *g, int x, int y)
@@ -1965,7 +1862,8 @@ static void add_figure(Frame *F, float x, float y, float z, float yaw, int pal, 
     /* the right arm is bent: upper arm down to the elbow, forearm out forwards with the caster beyond the glove */
     add_part(F, x, y, z, c, s, 0.0f, 0.148f, 0.038f, 0.034f, 0.490f, 0.635f, BX_ARM_R, pal, self, light);
     add_part(F, x, y, z, c, s, 0.074f, 0.148f, 0.074f, 0.030f, 0.440f, 0.505f, BX_FOREARM, pal, self, light);
-    add_part(F, x, y, z, c, s, 0.215f, 0.148f, 0.074f, 0.027f, 0.432f, 0.520f, BX_TOOL, pal, self, light);
+    add_part(F, x, y, z, c, s, 0.195f, 0.148f, 0.052f, 0.030f, 0.432f, 0.522f, BX_TOOL, pal, self, light);
+    add_part(F, x, y, z, c, s, 0.279f, 0.148f, 0.032f, 0.022f, 0.432f, 0.478f, BX_TOOL_TIP, pal, self, light);
     if (first < F->nbox)
         F->box[first + (F->nbox - first > 2 ? 2 : 0)].shadow = 0.36f; /* one shadow, under the torso */
 }
