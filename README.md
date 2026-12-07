@@ -216,7 +216,7 @@ sequenceDiagram
 |---|---|
 | `make test` | 캠페인·멀티플레이 스테이지를 자동으로 플레이하고 포탈 물리, 리플레이 재현, 입력과 화질 조절을 확인해요. |
 | `make server-test` | 방을 만들고 팀원을 연결한 뒤 데이터가 잘 오가는지 확인해요. |
-| `make e2e` | 서버 하나와 게임 두 개를 띄워 멀티플레이 스테이지 7개를 끝까지 플레이해요. |
+| `make e2e` | 서버 하나와 게임 두 개를 띄워 멀티플레이 스테이지 10개를 끝까지 플레이해요. |
 | `make input-e2e` · `make term-e2e` · `make pad-e2e` | 가상 터미널에서 키보드·마우스 입력, 화면 출력, 게임패드 동작을 확인해요. |
 
 작업 브랜치는 `main`에서 만들고 이름은 `Prefix/kebab-case` 형식으로 지어요. 커밋 제목은 Conventional Commits 형식을 따라요. PR을 열기 전에 `make`와 `make test`가 통과하는지 확인해요. [PR 양식](.github/pull_request_template.md)
