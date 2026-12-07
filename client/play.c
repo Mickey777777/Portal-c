@@ -289,6 +289,8 @@ static const char *HELP_LINES[] = {
     "far away and it is huge, at your feet and it is small. The square button",
     "needs a big one. A gap in the floor wants one that just fits: carried over",
     "it, the cube's light is green. It fills the gap - ground, and white for rifts.",
+    "Set down in the air, the cube stays there. A rift sticks to the side of a big",
+    "one and goes where the cube goes - also while your partner carries it.",
 };
 
 void play_help(void)
@@ -1037,7 +1039,7 @@ PlayResult play_level(const PlayOpts *o)
                     said_persp = true;
                 }
                 if (g->fx & FX_NO_ROOM) {
-                    snprintf(toast, sizeof toast, "No room to set it down - it would stand on your feet. Look further out.");
+                    snprintf(toast, sizeof toast, "No room to set it down - somebody stands in it. Look somewhere else.");
                     toast_t = 120;
                 }
                 if (g->fx & FX_LIGHT) {
