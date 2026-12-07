@@ -284,6 +284,10 @@ static const char *HELP_LINES[] = {
     "narrower, or its font bigger - the halves of the bridge slide together.",
     "Eye plate (white, with an eye): from its middle the paint scattered over the",
     "walls is one picture. Look at it - the bridge stays closed while you do.",
+    "Perspective cube (white, frames in frames): look at it and press E, from any",
+    "distance. Carried, it keeps the size it has on your screen - so set it down",
+    "far away and it is huge, at your feet and it is small. The square button",
+    "needs a big one.",
 };
 
 void play_help(void)
@@ -565,7 +569,7 @@ PlayResult play_level(const PlayOpts *o)
      * partner's newest snapshot of that round, and what we already told the player */
     uint8_t round = coop ? *o->round : 0;
     CoopSnap peer_snap;
-    bool have_snap = false, said_wait = false, said_partner = false;
+    bool have_snap = false, said_wait = false, said_partner = false, said_persp = false;
     const bool squeezes = coop || o->mode == PM_TEST; /* not where a run is recorded: a replay knows nothing of windows */
     int widest = scr_w, on_plate = 0, on_eye = 0;
     uint64_t last_echo = 0;
@@ -1020,6 +1024,19 @@ PlayResult play_level(const PlayOpts *o)
                 if (g->fx & FX_CUBE_LOST) {
                     snprintf(toast, sizeof toast, "A cube dissolved - a new one is on its way.");
                     toast_t = 90;
+                }
+                if ((g->fx & FX_PICK) && g->held >= 0 && g->cube[g->held].persp && !said_persp) {
+                    snprintf(toast, sizeof toast, "It stays as big as it looks: set it down far away and it is huge, close by and small.");
+                    toast_t = 300;
+                    said_persp = true;
+                }
+                if (g->fx & FX_NO_ROOM) {
+                    snprintf(toast, sizeof toast, "No room to set it down - it would stand on your feet. Look further out.");
+                    toast_t = 120;
+                }
+                if (g->fx & FX_LIGHT) {
+                    snprintf(toast, sizeof toast, "Too small for the square button - that cube has to be bigger.");
+                    toast_t = 180;
                 }
                 if (g->won) {
                     if (coop) {

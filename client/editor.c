@@ -17,7 +17,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
-enum { B_PAD = 100, B_START, B_CUBE, B_START2 };
+enum { B_PAD = 100, B_START, B_CUBE, B_START2, B_PCUBE };
 
 typedef struct {
     int tile;
@@ -33,10 +33,12 @@ static const Brush BRUSHES[] = {
     { B_START2, "Start2" }, { T_BRIDGE, "Bridge" }, { T_CLAMP, "Clamp" }, { T_EYE, "Eye" },
     /* white floors and ceilings take rifts; the up pad's ceiling is white (keys = their map characters) */
     { T_FLOOR_W, "WhiteFloor" }, { T_CEIL_W, "WhiteCeil" }, { T_SHAFT, "Shaft" }, { T_PAD_UP, "UpPad" },
+    /* a cube that is as big as it is far away, and the button only a big one presses */
+    { B_PCUBE, "PerspCube" }, { T_HEAVY, "HeavyBtn" },
     { T_EMPTY, "Erase" }, /* stays last */
 };
 #define NBRUSH ((int)(sizeof BRUSHES / sizeof *BRUSHES))
-static const char BRUSH_KEYS[NBRUSH + 1] = "1234567890-cCyYTHWIouOA=";
+static const char BRUSH_KEYS[NBRUSH + 1] = "1234567890-cCyYTHWIouOAPk=";
 static const uint32_t ARROW_U[4] = { 0x2192, 0x2193, 0x2190, 0x2191 }; /* E S W N */
 static const char ARROW_A[4] = { '>', 'v', '<', '^' };
 static const int PAD_OF_FACE[4] = { T_PAD_E, T_PAD_S, T_PAD_W, T_PAD_N };
@@ -63,6 +65,7 @@ static void remove_cube(Level *lv, int i)
 {
     lv->cx[i] = lv->cx[lv->ncube - 1];
     lv->cy[i] = lv->cy[lv->ncube - 1];
+    lv->ckind[i] = lv->ckind[lv->ncube - 1];
     lv->ncube--;
 }
 
@@ -98,7 +101,11 @@ static bool paint(Level *lv, int x, int y, int brush, int pad_face)
         lv->ty = y;
         return true;
     }
-    if (tile == B_CUBE) {
+    if (tile == B_CUBE || tile == B_PCUBE) {
+        if (ci >= 0 && lv->ckind[ci] != (tile == B_PCUBE)) { /* the other kind of cube was here */
+            lv->ckind[ci] = tile == B_PCUBE;
+            return true;
+        }
         if (ci >= 0 || (x == lv->sx && y == lv->sy) || (lv->two && x == lv->tx && y == lv->ty) ||
             lv->ncube >= MAX_CUBES)
             return false;
@@ -106,6 +113,7 @@ static bool paint(Level *lv, int x, int y, int brush, int pad_face)
             lv->t[y][x] = T_EMPTY;
         lv->cx[lv->ncube] = x;
         lv->cy[lv->ncube] = y;
+        lv->ckind[lv->ncube] = tile == B_PCUBE;
         lv->ncube++;
         return true;
     }
@@ -212,6 +220,7 @@ static void draw_cell(const Level *lv, int x, int y, int sx, int sy)
     case T_BRIDGE: bg = 28; fg = 255; at = AT_BOLD; a = b = '='; break; /* deck over acid */
     case T_CLAMP: bg = 255; fg = 16; at = AT_BOLD; a = '>'; b = '<'; break;
     case T_EYE: bg = 255; fg = 161; at = AT_BOLD; a = '<'; b = '>'; break; /* an eye: looks at the bridges */
+    case T_HEAVY: bg = 52; fg = 196; at = AT_BOLD; a = '{'; b = '}'; break;
     case T_FLOOR_W: bg = 248; fg = 16; a = b = glyph(0x2581, 'o'); break; /* white below */
     case T_CEIL_W: fg = 252; a = b = glyph(0x2594, 'u'); break;          /* white above */
     case T_SHAFT: bg = 248; fg = 255; at = AT_BOLD; a = b = glyph(0x2195, 'O'); break;
@@ -226,10 +235,11 @@ static void draw_cell(const Level *lv, int x, int y, int sx, int sy)
     }
     }
     if (cube_at(lv, x, y) >= 0) {
+        bool persp = lv->ckind[cube_at(lv, x, y)] != 0; /* white with a frame in a frame: no size of its own */
         a = '[';
         b = ']';
         fg = 232;
-        bg = 179;
+        bg = persp ? 255 : 179;
         at = AT_BOLD;
     }
     if (x == lv->sx && y == lv->sy) {
