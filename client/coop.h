@@ -12,7 +12,7 @@
 #include "game.h"
 
 enum { CS_DEAD = 1, CS_AT_EXIT = 2 };
-enum { CC_ALIVE = 1, CC_HELD = 2, CC_SUNK = 4 }; /* SUNK: a perspective cube that fills a gap in the floor */
+enum { CC_ALIVE = 1, CC_HELD = 2 };
 
 typedef struct {
     uint8_t idx, flags;

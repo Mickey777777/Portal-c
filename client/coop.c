@@ -37,8 +37,7 @@ void coop_snap(const Game *g, CoopSnap *s)
         const Cube *c = &g->cube[i];
         if (c->remote)
             continue;
-        s->cube[s->ncube++] = (CoopCube){ (uint8_t)i, (uint8_t)((c->alive ? CC_ALIVE : 0) | (c->held ? CC_HELD : 0) |
-                                                                 (c->sunk ? CC_SUNK : 0)),
+        s->cube[s->ncube++] = (CoopCube){ (uint8_t)i, (uint8_t)((c->alive ? CC_ALIVE : 0) | (c->held ? CC_HELD : 0)),
                                           c->ver, c->x, c->y, c->z, c->size, c->rot };
     }
 }
@@ -141,7 +140,6 @@ bool coop_apply(Game *g, const CoopSnap *s, bool host, float ease)
         c->ver = cc->ver;
         c->alive = alive;
         c->held = alive && (cc->flags & CC_HELD) != 0;
-        c->sunk = alive && c->persp && !c->held && (cc->flags & CC_SUNK) != 0;
     }
     return closed;
 }

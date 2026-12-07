@@ -382,11 +382,6 @@ typedef struct {
     bool any_glow;
     int nflat, flat[MAX_PORTALS]; /* the rifts on floors and ceilings */
     int8_t box_rift[MAX_BOX][6];  /* the rift on that side of that box (a perspective cube), or -1 */
-    int npit;                     /* gaps in the floor with a carried cube over them: would it fit? */
-    struct {
-        int x, y;
-        bool fits;
-    } pit[MAX_CUBES];
 } Frame;
 
 
@@ -570,18 +565,6 @@ static uint32_t tex_floor(const Frame *F, float wx, float wy, float fpx, float f
     } else if (t == T_CLAMP) {
         return tex_clamp(g, cx, cy, fx, fy, fp);
     }
-    if (t == T_PIT) { /* a gap: a dark shaft inside warning stripes - green when the cube carried over it would fill
-                       * it, red when it would not */
-        float e = fminf(fminf(fx, 1.0f - fx), fminf(fy, 1.0f - fy));
-        if (e >= 0.10f)
-            return e < 0.22f ? 0x1C1C1Cu : 0x080808u;
-        for (int i = 0; i < F->npit; i++)
-            if (F->pit[i].x == cx && F->pit[i].y == cy)
-                return (F->pit[i].fits ? 0x00D75Fu : 0xD70000u) | EMIT;
-        return frac((fx + fy) * 4.0f) < 0.5f ? 0xD7AF00u : 0x262626u;
-    }
-    if (t == T_PLUG) /* ... and with the cube in it: the top of the cube, level with the floor */
-        return pcube_face(fx, fy);
     if (t == T_HEAVY) { /* a square plate in a dark frame, as wide as the cell: it wants a cube, and a big one */
         float e = fmaxf(fabsf(fx - 0.5f), fabsf(fy - 0.5f));
         uint32_t lit = (game_button_down(g, cx, cy) ? 0x00D75Fu : BTN_UP[0]) | EMIT;
@@ -696,10 +679,8 @@ static uint32_t tex_box(const Box *b, int face, float p, float q)
             return 0x444444u;
         return 0x949494u;
     }
-    case BX_PCUBE: { /* its light is green while it is carried over a gap it would fill, red over one it would not */
-        uint32_t c = pcube_face(p, q);
-        return (c & EMIT) && b->pal ? (b->pal == 1 ? 0x00D75Fu : 0xD70000u) | EMIT : c;
-    }
+    case BX_PCUBE:
+        return pcube_face(p, q);
     case BX_HEAD: /* helmet: a glowing visor that wraps round to the sides, a stripe over the top */
         if (lid)
             return fabsf(q - 0.5f) < 0.16f ? f->left : f->helmet;
@@ -1720,8 +1701,6 @@ static uint32_t map_color(const Game *g, int x, int y)
     case T_COIN: return 0xFFD700u;
     case T_BRIDGE: return game_bridge_deck(g, (float)x + 0.5f, (float)y + 0.5f) ? 0xBCBCBCu : 0x005F00u;
     case T_CLAMP: return 0xFFFFFFu;
-    case T_PIT: return 0x870000u;
-    case T_PLUG: return 0xFFFFFFu;
     case T_FLOOR_W: return 0x808080u;
     case T_CEIL_W: return 0x3A3A3Au;
     case T_SHAFT: return 0xBCBCBCu;
@@ -1751,7 +1730,7 @@ static void draw_minimap(const Game *g, int anim)
             MAPPX(g->p[p].x, g->p[p].y, portal_rgb(p));
     for (int i = 0; i < g->ncube; i++) {
         const Cube *c = &g->cube[i];
-        if (!c->alive || c->sunk)
+        if (!c->alive)
             continue;
         if (c->persp) { /* the map shows how big it really is - also to whoever carries it and cannot see that */
             float r = game_cube_r(c) * 1.4143f;
@@ -2044,15 +2023,8 @@ void view_render(const Game *g, int anim)
     }
     for (int i = 0; i < g->ncube; i++) {
         const Cube *c = &g->cube[i];
-        if (!c->alive || c->sunk || F.nbox >= MAX_BOX)
+        if (!c->alive || F.nbox >= MAX_BOX)
             continue;
-        int over = 0; /* carried over a gap in the floor: 1 = it would fill it, 2 = it would not */
-        if (c->persp && c->held && c->z < 0.35f && game_tile(g, (int)floorf(c->x), (int)floorf(c->y)) == T_PIT) {
-            over = game_cube_plugs(c) ? 1 : 2;
-            F.pit[F.npit].x = (int)floorf(c->x);
-            F.pit[F.npit].y = (int)floorf(c->y);
-            F.pit[F.npit++].fits = over == 1;
-        }
         if (c->persp) { /* where it is and as big as it is, carried or not: that it looks the same is the point */
             float r = game_cube_r(c);
             for (int k = 0; k < MAX_PORTALS; k++) { /* the rifts on its sides */
@@ -2061,7 +2033,7 @@ void view_render(const Game *g, int anim)
                     F.box_rift[F.nbox][p->nx > 0 ? FACE_FRONT : p->nx < 0 ? FACE_BACK : p->ny > 0 ? FACE_RIGHT : FACE_LEFT] = (int8_t)k;
             }
             F.box[F.nbox++] = (Box){ c->x, c->y, r, r, c->z, c->z + r * 2.0f, cosf(c->rot), sinf(c->rot),
-                                     lm_at(c->x, c->y), c->z > 0.7f ? 0.0f : r * 1.9f, BX_PCUBE, (uint8_t)over, false };
+                                     lm_at(c->x, c->y), c->z > 0.7f ? 0.0f : r * 1.9f, BX_PCUBE, 0, false };
             continue;
         }
         if (c->held && i != g->held) { /* your partner carries it, in front of its chest */

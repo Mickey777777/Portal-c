@@ -299,7 +299,7 @@ static bool circle_hits(const Game *g, float x, float y, float r, int self_cube,
         }
     for (int i = 0; i < g->ncube; i++) {
         const Cube *c = &g->cube[i];
-        if (i == self_cube || !c->alive || c->held || c->sunk)
+        if (i == self_cube || !c->alive || c->held)
             continue;
         if (c->persp && player) { /* one that hangs over your head or under your feet is not in your way; */
             if (c->z > g->pz + 0.95f || c->z + 2.0f * game_cube_r(c) < g->pz)
@@ -517,7 +517,7 @@ static void unstick(Game *g)
                                       { .7f, .7f }, { -.7f, .7f }, { .7f, -.7f }, { -.7f, -.7f } };
     bool wide = false; /* a perspective cube that came down on you can be much wider than a wall is thick */
     for (int i = 0; i < g->ncube; i++)
-        wide |= g->cube[i].persp && g->cube[i].alive && !g->cube[i].held && !g->cube[i].sunk;
+        wide |= g->cube[i].persp && g->cube[i].alive && !g->cube[i].held;
     for (float d = 0.05f; d < (wide ? 3.2f : 0.8f); d += 0.05f)
         for (int i = 0; i < 8; i++) {
             float x = g->px + dirs[i][0] * d, y = g->py + dirs[i][1] * d;
@@ -541,7 +541,7 @@ bool game_button_down(const Game *g, int x, int y)
         return true;
     for (int i = 0; i < g->ncube; i++) {
         const Cube *c = &g->cube[i];
-        if (!c->alive || c->held || c->sunk || c->z >= 0.05f)
+        if (!c->alive || c->held || c->z >= 0.05f)
             continue;
         if (c->persp ? game_cube_dist(c, (float)x + 0.5f, (float)y + 0.5f) <= 0.0f && (!heavy || c->size >= HEAVY_SIZE)
                      : !heavy && (int)floorf(c->x) == x && (int)floorf(c->y) == y)
@@ -580,7 +580,7 @@ static void update_doors(Game *g)
             if (g->peer.on && !g->peer.dead && overlaps_door(g, ch, g->peer.x, g->peer.y, PLAYER_R))
                 open = true;
             for (int i = 0; i < g->ncube && !open; i++)
-                if (g->cube[i].alive && !g->cube[i].held && !g->cube[i].sunk &&
+                if (g->cube[i].alive && !g->cube[i].held &&
                     overlaps_door(g, ch, g->cube[i].x, g->cube[i].y, game_cube_r(&g->cube[i])))
                     open = true;
         }
@@ -595,7 +595,7 @@ static void update_doors(Game *g)
             continue;
         for (int i = 0; i < g->ncube; i++) {
             const Cube *c = &g->cube[i];
-            light |= c->persp && c->alive && !c->held && !c->sunk && c->z < 0.05f && c->size < HEAVY_SIZE &&
+            light |= c->persp && c->alive && !c->held && c->z < 0.05f && c->size < HEAVY_SIZE &&
                      game_cube_dist(c, (float)g->btn_x[k] + 0.5f, (float)g->btn_y[k] + 0.5f) <= 0.0f;
         }
     }
@@ -687,7 +687,7 @@ bool game_bridge_deck(const Game *g, float x, float y)
 static bool deadly_floor(const Game *g, float x, float y)
 {
     int t = game_tile(g, (int)floorf(x), (int)floorf(y));
-    return t == T_ACID || t == T_PIT || (t == T_BRIDGE && game_bridge_depth(g, x, y, NULL) < 0.0f);
+    return t == T_ACID || (t == T_BRIDGE && game_bridge_depth(g, x, y, NULL) < 0.0f);
 }
 
 void game_held_pos(const Game *g, float *x, float *y)
@@ -750,7 +750,7 @@ static bool cube_fits(const Game *g, int i, float x, float y, float r, float rot
     Cube me = { .x = x, .y = y, .persp = true, .size = (r + HOLD_GAP) / CUBE_R, .rot = rot };
     for (int j = 0; j < g->ncube; j++) {
         const Cube *o = &g->cube[j];
-        if (j != i && o->alive && !o->held && !o->sunk && game_cube_dist(&me, o->x, o->y) < game_cube_r(o))
+        if (j != i && o->alive && !o->held && game_cube_dist(&me, o->x, o->y) < game_cube_r(o))
             return false;
     }
     return true;
@@ -844,19 +844,16 @@ static int persp_under_view(const Game *g)
         if (!c->persp || !c->alive || c->held)
             continue;
         float r = game_cube_r(c), co = cosf(c->rot), si = sinf(c->rot), rx = o[0] - c->x, ry = o[1] - c->y;
-        float h[3] = { r, r, r }; /* half sizes; one that fills a gap is the square of floor it has become */
-        if (c->sunk)
-            h[0] = h[1] = 0.5f, h[2] = 0.02f;
-        float l[3] = { rx * co + ry * si, -rx * si + ry * co, o[2] - (c->sunk ? -0.02f : c->z + r) };
+        float l[3] = { rx * co + ry * si, -rx * si + ry * co, o[2] - (c->z + r) };
         float ld[3] = { d[0] * co + d[1] * si, -d[0] * si + d[1] * co, d[2] };
         float tin = -1e30f, tout = 1e30f;
         bool miss = false;
         for (int k = 0; k < 3 && !miss; k++) {
             if (fabsf(ld[k]) < 1e-7f) {
-                miss = fabsf(l[k]) > h[k];
+                miss = fabsf(l[k]) > r;
                 continue;
             }
-            float t1 = (-h[k] - l[k]) / ld[k], t2 = (h[k] - l[k]) / ld[k];
+            float t1 = (-r - l[k]) / ld[k], t2 = (r - l[k]) / ld[k];
             tin = fmaxf(tin, fminf(t1, t2));
             tout = fminf(tout, fmaxf(t1, t2));
         }
@@ -903,7 +900,7 @@ static void use_action(Game *g)
     float fx = cosf(g->yaw), fy = sinf(g->yaw);
     for (int i = 0; i < g->ncube && (best < 0 || best_d < 1.15f); i++) {
         const Cube *c = &g->cube[i];
-        if (!c->alive || c->held || c->sunk) /* held: the partner has it; in a gap: only a look gets it out */
+        if (!c->alive || c->held) /* held: the partner has it */
             continue;
         float dx = c->x - g->px, dy = c->y - g->py, d = sqrtf(dx * dx + dy * dy);
         float reach = c->persp ? fmaxf(d - game_cube_r(c) + CUBE_R, 0.01f) : d; /* a wide one is at hand when its side is */
@@ -920,7 +917,6 @@ static void use_action(Game *g)
         }
         g->held = best;
         c->held = true;
-        c->sunk = false;   /* out of its gap, which is a gap again */
         c->remote = false; /* ours to move from now on */
         c->ver++;
         g->fx |= FX_PICK;
@@ -938,19 +934,6 @@ static void lose_cube(Game *g, int i)
     g->fx |= FX_CUBE_LOST;
 }
 
-/* has a wide cube floor under at least one of its sides or corners? */
-static bool cube_on_ground(const Game *g, const Cube *c)
-{
-    float r = game_cube_r(c), co = cosf(c->rot), si = sinf(c->rot);
-    for (int k = 0; k < 9; k++) {
-        float lx = (float)(k % 3 - 1) * r, ly = (float)(k / 3 - 1) * r;
-        float x = c->x + lx * co - ly * si, y = c->y + lx * si + ly * co;
-        if (!deadly_floor(g, x, y) && !game_solid(g, (int)floorf(x), (int)floorf(y)))
-            return true;
-    }
-    return false;
-}
-
 static void update_cubes(Game *g)
 {
     for (int i = 0; i < g->ncube; i++) {
@@ -965,7 +948,6 @@ static void update_cubes(Game *g)
                 c->vz = 0;
                 c->size = 1.0f; /* a new perspective cube is as big as the first one was */
                 c->rot = 0.0f;
-                c->sunk = false;
                 c->alive = true;
                 float dx = c->x - g->px, dy = c->y - g->py;
                 float qx = c->x - g->peer.x, qy = c->y - g->peer.y;
@@ -977,8 +959,6 @@ static void update_cubes(Game *g)
             }
             continue;
         }
-        if (c->sunk)
-            continue; /* it is the floor of that cell now */
         if (c->held && c->persp) {
             hold_persp(g, i);
             continue;
@@ -996,52 +976,19 @@ static void update_cubes(Game *g)
                 c->vz = 0.0f;
             }
         }
-        if (c->z <= 0.0f && c->persp && game_tile(g, (int)floorf(c->x), (int)floorf(c->y)) == T_PIT) {
-            /* Over a gap in the floor.  A cube that just fits drops in and fills it; a
-             * smaller one falls through; a bigger one stays on top, if it has ground
-             * under one of its sides. */
-            if (game_cube_plugs(c)) {
-                c->sunk = true;
-                c->x = floorf(c->x) + 0.5f;
-                c->y = floorf(c->y) + 0.5f;
-                c->rot = 0.0f;
-                g->fx |= FX_PLUG;
-            } else if (game_cube_r(c) < PLUG_MIN || !cube_on_ground(g, c)) {
-                lose_cube(g, i);
-                g->fx |= FX_FELL;
-            }
-            continue;
-        }
-        if (c->z <= 0.0f && deadly_floor(g, c->x, c->y)) {
-            if (game_tile(g, (int)floorf(c->x), (int)floorf(c->y)) == T_PIT)
-                g->fx |= FX_FELL;
+        if (c->z <= 0.0f && deadly_floor(g, c->x, c->y))
             lose_cube(g, i);
-        }
     }
 }
 
-/* The gaps that have a cube in them are floor - for both players, each of
- * whom works that out from the cubes (the partner's come with its snapshots).
- * A rift on such a floor closes when the cube is taken out again. */
-static void update_plugs(Game *g)
+/* A rift on a cube goes with the cube - and closes when the cube is lost or
+ * made too small for it. */
+static void update_rifts(Game *g)
 {
-    for (int y = 0; y < g->lv.h; y++)
-        for (int x = 0; x < g->lv.w; x++)
-            if (g->t[y][x] == T_PLUG)
-                g->t[y][x] = T_PIT;
-    for (int i = 0; i < g->ncube; i++) {
-        const Cube *c = &g->cube[i];
-        int x = (int)floorf(c->x), y = (int)floorf(c->y);
-        if (c->alive && c->sunk && !c->held && x >= 0 && y >= 0 && x < g->lv.w && y < g->lv.h && g->t[y][x] == T_PIT)
-            g->t[y][x] = T_PLUG;
-    }
     for (int k = 0; k < MAX_PORTALS; k++) {
         Portal *p = &g->p[k];
         const Cube *q = rift_cube(g, p);
-        if (p->on && p->nz > 0 && !tile_white_floor(game_tile(g, p->x, p->y)))
-            p->on = false;
-        /* a rift on a cube goes with the cube - and closes when the cube is lost or made too small for it */
-        if (p->on && p->cube && (!q || !q->alive || q->sunk || game_cube_r(q) < RIFT_CUBE_MIN - 0.01f))
+        if (p->on && p->cube && (!q || !q->alive || game_cube_r(q) < RIFT_CUBE_MIN - 0.01f))
             p->on = false;
     }
 }
@@ -1091,7 +1038,7 @@ static int cube_on_ray(const Game *g, const float o[3], const float d[3], float 
     int best = -1;
     for (int i = 0; i < g->ncube; i++) {
         const Cube *c = &g->cube[i];
-        if (!c->persp || !c->alive || c->sunk)
+        if (!c->persp || !c->alive)
             continue;
         float r = game_cube_r(c), co = cosf(c->rot), si = sinf(c->rot), rx = o[0] - c->x, ry = o[1] - c->y;
         float l[3] = { rx * co + ry * si, -rx * si + ry * co, o[2] - (c->z + r) };
@@ -1571,7 +1518,7 @@ static void update_floor(Game *g)
 static void update_world(Game *g)
 {
     update_cubes(g);
-    update_plugs(g);
+    update_rifts(g);
     update_doors(g);
     update_bridge(g);
 }

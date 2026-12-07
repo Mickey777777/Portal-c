@@ -272,8 +272,7 @@ static const char *HELP_LINES[] = {
     "Perspective cube (white, frames in frames): look at it and press E, from any",
     "distance. Carried, it keeps the size it has on your screen - so set it down",
     "far away and it is huge, at your feet and it is small. The square button",
-    "needs a big one. A gap in the floor wants one that just fits: carried over",
-    "it, the cube's light is green. It fills the gap - ground, and white for rifts.",
+    "needs a big one.",
     "Set down in the air, the cube stays there. A rift sticks to the side of a big",
     "one and goes where the cube goes - also while your partner carries it.",
 };
@@ -998,13 +997,8 @@ PlayResult play_level(const PlayOpts *o)
                     toast_t = 80;
                 }
                 if (g->fx & FX_CUBE_LOST) {
-                    snprintf(toast, sizeof toast, (g->fx & FX_FELL) ? "A cube fell down the gap - a new one is on its way."
-                                                                   : "A cube dissolved - a new one is on its way.");
+                    snprintf(toast, sizeof toast, "A cube dissolved - a new one is on its way.");
                     toast_t = 90;
-                }
-                if (g->fx & FX_PLUG) {
-                    snprintf(toast, sizeof toast, "The cube fills the gap: ground to walk on - and white, so a rift sticks to it.");
-                    toast_t = 240;
                 }
                 if ((g->fx & FX_PICK) && g->held >= 0 && g->cube[g->held].persp && !said_persp) {
                     snprintf(toast, sizeof toast, "It stays as big as it looks: set it down far away and it is huge, close by and small.");
