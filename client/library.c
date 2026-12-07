@@ -71,6 +71,8 @@ static uint32_t map_colour(MapTile cell, int x, int y, float u, float v, int fac
     }
     if (t == T_ACID)
         return (u + v < .32f) ? RGB(153, 210, 117) : RGB(77, 129, 110);
+    if (t == T_PIT)
+        return (u < .12f || v < .12f) ? AMBER : RGB(12, 16, 20);
     if (t == T_COIN || t == T_CLAMP || t == T_BRIDGE || t == T_EYE)
         return AMBER;
     if (tile_white_floor(t) || tile_white_ceil(t) || (t >= T_PAD_N && t <= T_PAD_W))
