@@ -11,6 +11,7 @@
  *            edge of a window, so it asks for that with a line "squeeze CHAMBER PCT"
  *            in the log, and whoever runs it resizes the terminal (tests/coop_e2e.py)
  *   b        wait until the halves of the bridge have met
+ *   v        wait until the partner has the picture of an eye plate in view
  * PORTAL_C_AUTOLOG names a file that gets a line per cleared chamber.
  */
 #include "autopilot.h"
@@ -122,6 +123,7 @@ void auto_step(Autopilot *ap, const Game *g, TickInput *in, bool *restart)
         case 'd': next = (game_door_mask(g) & (int)ap->a) == (int)ap->a; break;
         case 'p': next = game_linked(g, 2); break;
         case 'b': next = g->bridge >= 1.0f; break;
+        case 'v': next = g->peer.on && g->peer.sight; break;
         case 's':
             if (ap->fresh)
                 auto_log("squeeze %d %d\n", ap->chamber + 1, (int)ap->a);

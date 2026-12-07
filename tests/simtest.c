@@ -15,6 +15,9 @@
  *   8. rifts on floors and ceilings: a fall turns into a flight out of a wall,
  *      gets faster between a floor and a ceiling rift, an up pad reaches a
  *      ceiling rift - and the levels built on that cannot be cleared without
+ *   9. eye plates: a look from the middle of a plate at its picture closes the
+ *      bridge and looking away opens it; the paint lies where the plate's eye
+ *      sees it and nowhere else
  *
  * Script words:
  *   g X Y   walk to (X,Y)          t DEG    face DEG (0=east, 90=south)
@@ -90,6 +93,9 @@ static const Solution COOP_SOLUTIONS[] = {
                        "g 13.5 5.5 t -75.96 B g 16.5 5.5 @1 t 0 f 12 w 110 g 20.7 3.5 @2 g 20.7 3.5" },
     { "07_narrow_escape.lvl", "@1 g 6.5 7.5 g 12.5 7.5 s 100 w 60 @2 g 6.5 4.5 g 19.5 4.5 s 100 w 20 "
                               "@1 s 0 g 6.5 7.5 g 6.5 3.5 g 24.7 3.5 @2 s 0 g 24.7 4.5" },
+    /* the first player looks from the plate on the ledge while the second one crosses; then the other way round */
+    { "08_point_of_view.lvl", "@1 g 6.5 1.5 g 13.5 1.5 t 90 w 60 @2 g 6.5 7.5 g 20.5 7.5 g 23.5 4.5 g 23.5 1.5 g 22.5 1.5 "
+                              "t 148.57 w 60 @1 g 6.5 1.5 g 6.5 6.5 g 26.7 6.5 @2 g 23.5 1.5 g 26.7 7.5" },
 };
 
 static Game G;
@@ -430,6 +436,141 @@ static void test_squeeze_bridge(void)
           "the second lane of a wide bridge should move like the first");
     printf("a plate and a narrow window join the bridge, letting go drops it\n");
     COOP = false;
+}
+
+/* an eye plate north-west of eight bridge cells, a pillar in the acid south of them */
+static const char EYE_LVL[] = "name: eye\nface: E\nface2: W\nmap:\n"
+                              "XXXXXXXXXXXXXXXX\n"
+                              "X.I.~~~~~~~~...X\n"
+                              "X.S.HHHHHHHH.T.X\n"
+                              "X...~~~~X~~~...X\n"
+                              "X...~~~~~~~~...X\n"
+                              "XXXXXXXXXXXXXXXX\n";
+
+/* where the ray (u,w) of eye plate k is when its x (wall_x >= 0) or its y (wall_y >= 0) reaches that value */
+static void eye_spot(const Game *g, int k, float u, float w, float wall_x, float wall_y, float p[3])
+{
+    const Eye *e = &g->eye[k];
+    float ex = (float)e->x + 0.5f, ey = (float)e->y + 0.5f, rx = e->dx - u * e->dy, ry = e->dy + u * e->dx;
+    float depth = wall_x >= 0.0f ? (wall_x - ex) / rx : (wall_y - ey) / ry;
+    p[0] = ex + depth * rx;
+    p[1] = ey + depth * ry;
+    p[2] = EYE_H + depth * w;
+}
+
+static void test_eye_plate(void)
+{
+    printf("eye plate                ");
+    Level lv, back;
+    char err[96] = "", text[512];
+    CHECK(level_parse(EYE_LVL, sizeof EYE_LVL - 1, &lv, err, sizeof err) == 0, "eye level: %s", err);
+    CHECK(lv.t[1][2] == T_EYE, "'I' should be an eye plate");
+    size_t n = level_serialize(&lv, text, sizeof text);
+    CHECK(n > 0 && level_parse(text, n, &back, err, sizeof err) == 0 && memcmp(lv.t, back.t, sizeof lv.t) == 0,
+          "a level with an eye plate should survive saving and loading");
+
+    coop_begin(&lv, 3);
+    const Eye *e = &P[0].eye[0];
+    float look = atan2f(e->dy, e->dx), away = look + (float)M_PI;
+    CHECK(P[0].neye == 1 && P[1].neye == 1 && e->x == 2 && e->y == 1, "the plate should be found (%d)", P[0].neye);
+    CHECK(fabsf(e->dx - 0.9839f) < 0.001f && fabsf(e->dy - 0.1789f) < 0.001f,
+          "the plate should look at the middle of the bridge (%.3f %.3f)", e->dx, e->dy);
+
+    /* the right direction from beside the plate is nothing; neither is standing on it with your back to the picture */
+    P[0].yaw = look;
+    settle(60);
+    CHECK(!P[0].sight && P[0].bridge == 0.0f, "a look from beside the plate should not move the bridge");
+    P[0].px = 2.8f;
+    P[0].py = 1.3f;
+    P[0].yaw = away;
+    settle(60);
+    CHECK(fabsf(P[0].px - 2.5f) < 0.01f && fabsf(P[0].py - 1.5f) < 0.01f, "the plate should draw you to its middle (%.2f,%.2f)",
+          P[0].px, P[0].py);
+    CHECK(!P[0].sight && P[0].bridge == 0.0f && game_on_eye(&P[0]) == 1 && game_on_eye(&P[1]) == 2,
+          "standing on the plate with your back to the picture should not move the bridge");
+
+    /* from the middle, looking at it: the halves slide out and meet, on both players' side */
+    P[0].yaw = look;
+    settle(1);
+    CHECK(P[0].sight && P[0].bridge > 0.0f && P[0].bridge < 0.2f, "the halves should slide, not jump (%.2f after one tick)",
+          P[0].bridge);
+    settle(120);
+    CHECK(P[0].bridge == 1.0f && P[1].bridge == 1.0f, "a look at the picture should join the bridge (%.2f %.2f)", P[0].bridge,
+          P[1].bridge);
+    CHECK(game_eye_held(&P[0], 0) && game_eye_held(&P[1], 0), "both should see the plate held");
+    ACT = 1;
+    walk_to(3.5f, 2.5f);
+    CHECK(P[1].deaths == 0 && P[1].px < 4.0f, "the partner should cross the bridge (at %.2f, deaths %d)", P[1].px, P[1].deaths);
+
+    /* a little to the side still counts, far to the side or at your feet does not */
+    P[0].yaw = look + 0.15f;
+    settle(60);
+    CHECK(P[0].bridge == 1.0f, "the picture is still in view a little to the side (%.2f)", P[0].bridge);
+    P[0].yaw = look + 0.40f;
+    settle(60);
+    CHECK(P[0].bridge == 0.0f && P[1].bridge == 0.0f, "half the picture out of view should open the bridge (%.2f)", P[0].bridge);
+    P[0].yaw = look;
+    P[0].pitch = -0.4f;
+    settle(60);
+    CHECK(!P[0].sight && P[0].bridge == 0.0f, "looking at your feet should not hold the bridge");
+    P[0].pitch = 0.2f;
+    settle(60);
+    CHECK(P[0].bridge == 1.0f && P[1].bridge == 1.0f, "looking up at the picture again should join it");
+
+    /* a step off the middle while walking: no picture */
+    TickInput side = { IN_LEFT, false, 0.0f, 0.0f }, idle = { 0, false, 0.0f, 0.0f };
+    for (int i = 0; i < 6; i++) {
+        game_tick(&P[0], &side);
+        game_tick(&P[1], &idle);
+        coop_exchange();
+    }
+    CHECK(!P[0].sight && game_on_eye(&P[0]) == 1, "off the middle of the plate there should be no picture (%.2f,%.2f)", P[0].px,
+          P[0].py);
+    settle(120);
+    CHECK(P[0].sight && P[0].bridge == 1.0f, "standing still should bring you back to the middle and the bridge with you");
+
+    /* turning away drops whoever is on the bridge */
+    walk_to(8.0f, 2.5f);
+    CHECK(P[1].deaths == 0 && fabsf(P[1].px - 8.0f) < 0.2f, "the partner should stand in the middle of the bridge");
+    P[0].yaw = away;
+    settle(60);
+    CHECK(P[1].deaths == 1, "the bridge should come apart under the partner (deaths %d)", P[1].deaths);
+
+    /* the paint: the same piece of the picture on whatever the eye sees first along that ray */
+    const Game *g = &P[0];
+    float p[3];
+    CHECK(game_eye_figure(0.0f, 0.05f) && game_eye_figure(0.0f, 0.39f) && game_eye_figure(0.15f, 0.2f) &&
+          !game_eye_figure(0.0f, 0.2f) && !game_eye_figure(0.6f, 0.05f) && !game_eye_figure(0.0f, -0.05f),
+          "the picture should be a deck, an arch and hangers, all above eye level");
+    eye_spot(g, 0, -0.1f, 0.05f, 15.0f, -1.0f, p); /* the deck, left of the middle: nothing before the east wall */
+    CHECK(game_eye_paint(g, -1, p[0], p[1], p[2], -1.0f, 0.0f) == 0, "the far wall should carry the deck (%.2f,%.2f,%.2f)", p[0],
+          p[1], p[2]);
+    eye_spot(g, 0, -0.1f, -0.03f, 15.0f, -1.0f, p);
+    CHECK(game_eye_paint(g, -1, p[0], p[1], p[2], -1.0f, 0.0f) < 0, "below the picture the far wall should be bare");
+    eye_spot(g, 0, 0.2f, 0.05f, 8.0f, -1.0f, p); /* right of the middle the pillar is in the way ... */
+    CHECK(p[1] > 3.0f && p[1] < 4.0f && game_eye_paint(g, -1, p[0], p[1], p[2], -1.0f, 0.0f) == 0,
+          "the pillar should carry its piece of the deck (%.2f,%.2f,%.2f)", p[0], p[1], p[2]);
+    eye_spot(g, 0, 0.2f, 0.05f, -1.0f, 5.0f, p); /* ... so the wall behind it gets none of that piece */
+    CHECK(game_eye_paint(g, -1, p[0], p[1], p[2], 0.0f, -1.0f) < 0, "the wall in the pillar's shadow should be bare (%.2f,%.2f)",
+          p[0], p[1]);
+    P[0].t[3][8] = T_ACID;
+    CHECK(game_eye_paint(g, -1, p[0], p[1], p[2], 0.0f, -1.0f) == 0, "without the pillar the wall behind should carry the piece");
+    P[0].t[3][8] = T_METAL;
+    eye_spot(g, 0, 0.0f, 0.39f, 6.0f, -1.0f, p); /* the top of the arch: on the ceiling, a few cells out */
+    CHECK(fabsf(p[2] - WALL_H) < 0.02f && game_eye_paint(g, -1, p[0], p[1], WALL_H, 0.0f, 0.0f) == 0,
+          "the ceiling should carry the top of the arch (height %.2f)", p[2]);
+    COOP = false;
+
+    /* no partner and no window needed: the same level alone (so a replay can have a plate) */
+    game_init(&G, &lv);
+    G.px = 2.5f;
+    G.py = 1.5f;
+    for (int i = 0; i < 120; i++) {
+        TickInput in = { 0, true, look, 0.0f };
+        game_tick(&G, &in);
+    }
+    CHECK(G.sight && G.bridge == 1.0f, "a plate should work for a player alone (%.2f)", G.bridge);
+    printf("a look from the plate joins the bridge, looking away drops it\n");
 }
 
 static void test_level(const char *dir, const char *outdir, const Solution *s)
@@ -1027,6 +1168,7 @@ int main(int argc, char **argv)
         test_coop_level(dir, &COOP_SOLUTIONS[i]);
     test_coop_rules();
     test_squeeze_bridge();
+    test_eye_plate();
     test_physics();
     for (size_t i = 0; i < sizeof MUST_FAIL / sizeof *MUST_FAIL; i++)
         test_must_fail(dir, &MUST_FAIL[i]);
