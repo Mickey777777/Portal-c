@@ -142,26 +142,13 @@ static void adapt_picture(int fps, int bytes, uint64_t now, bool adapt)
 
 static int g_hud_fps;
 
-static void hud_hint(const Game *g, int room)
+/* The bottom line says nothing about the level: no hint, on any map.  All
+ * that is left on its left is the reminder of the stop key, where the
+ * terminal reports no key releases. */
+static void hud_stop(int room)
 {
-    const char *hint = g->lv.hint[0] ? g->lv.hint : "Find the green exit door.";
-    int len = utf8_len(hint);
-    int start = 1;
-    if (room < 4)
-        return;
-    if (input_key_release_status() == KEY_RELEASE_UNCONFIRMED && room >= 20) {
-        start += scr_text(start, scr_h - 1, "B stop | ", C_GOLD, C_PANEL, AT_BOLD);
-        room -= start - 1;
-    }
-    if (len <= room) {
-        scr_text(start, scr_h - 1, hint, C_DIM, C_PANEL, 0);
-    } else {
-        int span = len + 8, off = (int)((g->tick / 8) % (uint32_t)span);
-        for (int i = 0; i < room; i++) {
-            int k = (off + i) % span;
-            scr_put(start + i, scr_h - 1, k < len ? (uint32_t)(unsigned char)hint[k] : ' ', C_DIM, C_PANEL, 0);
-        }
-    }
+    if (room >= 20 && input_key_release_status() == KEY_RELEASE_UNCONFIRMED)
+        scr_text(1, scr_h - 1, "B stop", C_GOLD, C_PANEL, AT_BOLD);
 }
 
 static void draw_hud(const Game *g, const PlayOpts *o, const CoopHud *ch, int speed)
@@ -198,7 +185,7 @@ static void draw_hud(const Game *g, const PlayOpts *o, const CoopHud *ch, int sp
         snprintf(line, sizeof line, " REPLAY  %s  x%d   Space pause   +/- speed   R restart   Esc exit",
                  o->replay->hdr->player, speed);
         scr_text(0, scr_h - 1, line, C_GOLD, C_PANEL, AT_BOLD);
-    } else if (ch) { /* the hint on the left, your partner on the right */
+    } else if (ch) { /* your partner on the right */
         const char *what = ch->lost ? "connection lost" : !g->peer.on ? "connecting..." : g->peer.dead ? "dissolved"
                            : g->peer.at_exit ? "waiting at the exit" : "in the chamber";
         char ms[16] = "";
@@ -207,9 +194,9 @@ static void draw_hud(const Game *g, const PlayOpts *o, const CoopHud *ch, int sp
         snprintf(line, sizeof line, " %d/%d  with %s: %s%s ", o->index + 1, o->total, ch->name, what, ms);
         int w = utf8_len(line);
         scr_text(scr_w - w, scr_h - 1, line, ch->lost ? C_BAD : g->peer.at_exit ? C_GOOD : 177, C_PANEL, AT_BOLD);
-        hud_hint(g, scr_w - w - 2);
+        hud_stop(scr_w - w - 2);
     } else {
-        hud_hint(g, scr_w - 2);
+        hud_stop(scr_w - 2);
     }
 }
 
