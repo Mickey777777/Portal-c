@@ -482,8 +482,8 @@ static uint32_t tex_wall(int tile, float u, float z, float fu, float fz, int ani
     case T_EXIT: {
         if (u < 0.10f || u > 0.90f || z > WALL_H * 0.90f)
             return 0x005F00u;
-        /* chevrons climbing up: "this way out" */
-        float ph = frac(z * 1.5f - fabsf(u - 0.5f) - (float)(anim / 4) * 0.08f);
+        /* chevrons climbing up, their tips leading: "this way out" */
+        float ph = frac(z * 1.5f + fabsf(u - 0.5f) - (float)(anim / 4) * 0.08f);
         return (ph < 0.22f ? 0xAFFFAFu : fabsf(u - 0.5f) < 0.24f ? 0x00D75Fu : 0x00AF5Fu) | EMIT;
     }
     }
@@ -601,8 +601,9 @@ static uint32_t tex_floor(const Frame *F, float wx, float wy, float fpx, float f
             return 0xD7AF00u | EMIT;
         float dx = t == T_PAD_E ? 1.0f : t == T_PAD_W ? -1.0f : 0.0f;
         float dy = t == T_PAD_S ? 1.0f : t == T_PAD_N ? -1.0f : 0.0f;
+        /* chevrons running the way it throws you, their tips leading */
         float a = (fx - 0.5f) * dx + (fy - 0.5f) * dy, b = fabsf((fx - 0.5f) * -dy + (fy - 0.5f) * dx);
-        return (frac((a - b) * 2.0f - (float)(F->anim / 4) * 0.12f) < 0.45f ? 0xFFD700u : 0xAF8700u) | EMIT;
+        return (frac((a + b) * 2.0f - (float)(F->anim / 4) * 0.12f) < 0.45f ? 0xFFD700u : 0xAF8700u) | EMIT;
     }
     case T_PAD_UP: { /* rings that close in on the middle: up, through the ceiling */
         if (fx < 0.07f || fy < 0.07f || fx > 0.93f || fy > 0.93f)
