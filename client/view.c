@@ -373,7 +373,7 @@ static inline float lstep(float v)
 /* A cube is one box; a player is a small figure built from several: helmet,
  * torso, back pack, two arms (the right one bent forward, holding the rift
  * caster) and two legs that swing as it walks. */
-enum { BX_CRATE, BX_HEAD, BX_BODY, BX_PACK, BX_ARM_L, BX_ARM_R, BX_FOREARM, BX_TOOL, BX_LEG };
+enum { BX_CRATE, BX_HEAD, BX_BODY, BX_PACK, BX_ARM_L, BX_ARM_R, BX_FOREARM, BX_TOOL, BX_LEG, BX_PCUBE };
 
 typedef struct {
     float x, y, rx, ry, z0, z1, c, s; /* footprint centre, half sizes along / across its facing, height range, rotation */
@@ -598,6 +598,13 @@ static uint32_t tex_floor(const Frame *F, float wx, float wy, float fpx, float f
     } else if (t == T_EYE && game_eye_at(g, cx, cy) >= 0) {
         return tex_eye(F, game_eye_at(g, cx, cy), fx, fy, fp);
     }
+    if (t == T_HEAVY) { /* a square plate in a dark frame, as wide as the cell: it wants a cube, and a big one */
+        float e = fmaxf(fabsf(fx - 0.5f), fabsf(fy - 0.5f));
+        uint32_t lit = (game_button_down(g, cx, cy) ? 0x00D75Fu : BTN_UP[0]) | EMIT;
+        if (e > 0.45f || (e > 0.28f && e < 0.33f))
+            return 0x303030u;
+        return e > 0.33f || e < 0.10f ? lit : 0x9E9E9Eu;
+    }
     int btn = tile_button(t);
     if (btn >= 0) { /* the ring keeps the colour of its doors, the middle turns green under a weight */
         float d = hypotf(fx - 0.5f, fy - 0.5f);
@@ -704,6 +711,20 @@ static uint32_t tex_box(const Box *b, int face, float p, float q)
         if (d < 0.19f)
             return 0x444444u;
         return 0x949494u;
+    }
+    case BX_PCUBE: { /* a perspective cube: frames inside frames, like a corridor seen head-on, round a pale light */
+        float e = fminf(fminf(p, 1.0f - p), fminf(q, 1.0f - q));
+        if (e < 0.06f)
+            return 0x303030u;
+        if (e < 0.17f)
+            return 0xEEEEEEu;
+        if (e < 0.23f)
+            return 0x303030u;
+        if (e < 0.33f)
+            return 0xDADADAu;
+        if (e < 0.38f)
+            return 0x303030u;
+        return 0xAFFFFFu | EMIT;
     }
     case BX_HEAD: /* helmet: a glowing visor that wraps round to the sides, a stripe over the top */
         if (lid)
@@ -1719,9 +1740,21 @@ static void draw_minimap(const Game *g, int anim)
     for (int p = 0; p < MAX_PORTALS; p++)
         if (g->p[p].on)
             MAPPX(g->p[p].x, g->p[p].y, portal_rgb(p));
-    for (int i = 0; i < g->ncube; i++)
-        if (g->cube[i].alive)
-            MAPPX((int)g->cube[i].x, (int)g->cube[i].y, 0xD7AF87u);
+    for (int i = 0; i < g->ncube; i++) {
+        const Cube *c = &g->cube[i];
+        if (!c->alive)
+            continue;
+        if (c->persp) { /* the map shows how big it really is - also to whoever carries it and cannot see that */
+            float r = game_cube_r(c) * 1.4143f;
+            for (int y = (int)floorf(c->y - r); y <= (int)floorf(c->y + r); y++)
+                for (int x = (int)floorf(c->x - r); x <= (int)floorf(c->x + r); x++)
+                    if (x >= 0 && y >= 0 && x < g->lv.w && y < g->lv.h &&
+                        ((x == (int)floorf(c->x) && y == (int)floorf(c->y)) || game_cube_dist(c, (float)x + 0.5f, (float)y + 0.5f) <= 0.0f))
+                        MAPPX(x, y, 0xFFFFFFu);
+            continue;
+        }
+        MAPPX((int)c->x, (int)c->y, 0xD7AF87u);
+    }
     int px = (int)floorf(g->px), py = (int)floorf(g->py);
     int fx = (int)floorf(g->px + cosf(g->yaw) * 1.2f), fy = (int)floorf(g->py + sinf(g->yaw) * 1.2f);
     if ((fx != px || fy != py) && fx >= 0 && fy >= 0 && fx < g->lv.w && fy < g->lv.h)
@@ -2003,6 +2036,12 @@ void view_render(const Game *g, int anim)
         const Cube *c = &g->cube[i];
         if (!c->alive || F.nbox >= MAX_BOX)
             continue;
+        if (c->persp) { /* where it is and as big as it is, carried or not: that it looks the same is the point */
+            float r = game_cube_r(c);
+            F.box[F.nbox++] = (Box){ c->x, c->y, r, r, c->z, c->z + r * 2.0f, cosf(c->rot), sinf(c->rot),
+                                     lm_at(c->x, c->y), c->z > 0.7f ? 0.0f : r * 1.9f, BX_PCUBE, 0, false };
+            continue;
+        }
         if (c->held && i != g->held) { /* your partner carries it, in front of its chest */
             float r = CUBE_R * 0.75f;
             F.box[F.nbox++] = (Box){ c->x, c->y, r, r, g->peer.z + 0.22f, g->peer.z + 0.22f + r * 2.0f, cosf(g->peer.yaw),
