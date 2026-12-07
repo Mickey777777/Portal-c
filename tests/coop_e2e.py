@@ -16,6 +16,8 @@ program then really resizes that game's pseudo terminal (TIOCSWINSZ, which
 makes the kernel send it SIGWINCH) - the way a player drags the window edge.
 Chamber 8 needs only eyes: each script in turn stands on an eye plate, looks
 at its picture and waits until the other one has done the same ("v").
+In chamber 9 the host carries a perspective cube across the acid with a look,
+and the guest waits until it lies there ("c") before it takes it over.
 
 usage: coop_e2e.py [GAME_BINARY] [SERVER_BINARY]        (make e2e)
 """
@@ -34,6 +36,7 @@ P1 = [
     "t 0 A g 4.5 5.5 g 11.5 5.5 t -104.04 B g 4.5 5.5 g 4.5 3.5 p t 0 f 12 w 110 g 20.7 3.5",
     "g 6.5 7.5 g 12.5 7.5 s 100 b n 19.5 4.5 w 40 s 0 b g 6.5 7.5 g 6.5 3.5 g 24.7 3.5",
     "g 6.5 1.5 g 13.5 1.5 t 90 b v w 20 g 6.5 1.5 g 6.5 6.5 g 26.7 6.5",
+    "n 14.5 9 a 0 -10.76 e a 0 0 g 7.6 5.5 w 20 e d 1 g 7.5 1.5 g 12.5 1.5 g 16.5 9.0 g 19.0 9.0 g 24.7 5.5",
 ]
 P2 = [
     "d 1 g 6.5 2.5 g 8.5 2.5 g 10.5 3.5 n 8.5 4.5 w 20 g 14.7 3.5",
@@ -44,6 +47,7 @@ P2 = [
     "g 17.5 3.5 t 180 A g 15.5 5.5 g 13.5 5.5 t -75.96 B g 16.5 5.5 g 20.7 3.5",
     "b g 6.5 4.5 g 19.5 4.5 s 100 b x s 0 g 24.7 4.5",
     "b g 6.5 7.5 g 20.5 7.5 g 23.5 4.5 g 23.5 1.5 g 22.5 1.5 t 148.57 b x g 23.5 1.5 g 26.7 7.5",
+    "g 14.5 9.0 c 13.2 5.5 a -110.5 0 e g 20.0 9.0 g 21.5 7.3 a -90 0 w 10 e x g 24.7 6.5",
 ]
 COLS, ROWS = 200, 50
 NARROW_COLS = 170  # a full squeeze must fit inside the playable window range
@@ -99,7 +103,7 @@ server, address = start_server()
 procs = [spawn("host", ["--server", address, "--host"], P1)]
 procs.append(spawn("guest", ["--server", address, "--join"], P2))  # waits until the host's room is there
 
-deadline = time.time() + 240
+deadline = time.time() + 280
 while any(p["alive"] for p in procs) and time.time() < deadline:
     live = [p for p in procs if p["alive"]]
     ready, _, _ = select.select([p["fd"] for p in live], [], [], 0.2)

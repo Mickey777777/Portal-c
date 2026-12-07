@@ -18,6 +18,10 @@
  *   9. eye plates: a look from the middle of a plate at its picture closes the
  *      bridge and looking away opens it; the paint lies where the plate's eye
  *      sees it and nowhere else
+ *  10. perspective cubes: carried, a cube keeps the size it has in its
+ *      carrier's view - small when set down close by, big far away - stops at
+ *      walls, grates, the ceiling and the partner, and presses the heavy
+ *      button only when it is big
  *
  * Script words:
  *   g X Y   walk to (X,Y)          t DEG    face DEG (0=east, 90=south)
@@ -96,6 +100,11 @@ static const Solution COOP_SOLUTIONS[] = {
     /* the first player looks from the plate on the ledge while the second one crosses; then the other way round */
     { "08_point_of_view.lvl", "@1 g 6.5 1.5 g 13.5 1.5 t 90 w 60 @2 g 6.5 7.5 g 20.5 7.5 g 23.5 4.5 g 23.5 1.5 g 22.5 1.5 "
                               "t 148.57 w 60 @1 g 6.5 1.5 g 6.5 6.5 g 26.7 6.5 @2 g 23.5 1.5 g 26.7 7.5" },
+    /* the first player picks the cube up from two steps back and carries it to the acid: to its eyes nothing changes,
+     * but the cube is on the far bank, and big.  The second one takes it from afar and sets it on the heavy button. */
+    { "09_sense_of_scale.lvl", "@2 g 14.5 9.0 @1 a 0 -10.76 e a 0 0 g 7.6 5.5 w 5 e w 40 @2 a -110.5 0 e g 20.0 9.0 "
+                               "g 21.5 7.3 a -90 0 w 5 e w 30 @1 g 7.5 1.5 g 12.5 1.5 g 16.5 9.0 g 19.0 9.0 g 24.7 5.5 "
+                               "@2 g 24.7 6.5" },
 };
 
 static Game G;
@@ -571,6 +580,191 @@ static void test_eye_plate(void)
     }
     CHECK(G.sight && G.bridge == 1.0f, "a plate should work for a player alone (%.2f)", G.bridge);
     printf("a look from the plate joins the bridge, looking away drops it\n");
+}
+
+/* a perspective cube five cells east of the first start; a grate, a heavy button and two cyan buttons side by side */
+static const char SCALE_LVL[] = "name: scale\nface: E\nface2: E\nmap:\n"
+                                "XXXXXXXXXXXXXXXXXX\n"
+                                "X..............~.X\n"
+                                "X.S....P.........X\n"
+                                "X................X\n"
+                                "X.T.:.....k..cc..X\n"
+                                "X................X\n"
+                                "XXXXXXXXXXXXXXXXXX\n";
+
+/* one tick of G: look that way (radians), with those buttons */
+static void look_tick1(float yaw, float pitch, uint16_t btn)
+{
+    TickInput in = { btn, true, yaw, pitch };
+    game_tick(&G, &in);
+}
+
+/* how big cube 0 looks to a player: half its width per unit of depth along the view */
+static float looks(const Game *g)
+{
+    const Cube *c = &g->cube[0];
+    return game_cube_r(c) / ((c->x - g->px) * cosf(g->yaw) + (c->y - g->py) * sinf(g->yaw));
+}
+
+static void test_persp_cube(void)
+{
+    printf("perspective cube         ");
+    Level lv, back;
+    char err[96] = "", text[512];
+    CHECK(level_parse(SCALE_LVL, sizeof SCALE_LVL - 1, &lv, err, sizeof err) == 0, "scale level: %s", err);
+    CHECK(lv.ncube == 1 && lv.ckind[0] == 1 && lv.t[4][10] == T_HEAVY, "'P' should be a perspective cube and 'k' a heavy button");
+    size_t n = level_serialize(&lv, text, sizeof text);
+    CHECK(n > 0 && level_parse(text, n, &back, err, sizeof err) == 0 && memcmp(lv.t, back.t, sizeof lv.t) == 0 &&
+          back.ncube == 1 && back.ckind[0] == 1, "a level with a perspective cube should survive saving and loading");
+
+    game_init(&G, &lv);
+    Cube *c = &G.cube[0];
+    float at = atan2f(CUBE_R - EYE_H, 5.0f); /* the way down to the middle of the cube, five cells away */
+    CHECK(c->persp && c->size == 1.0f, "the cube should start at its first size");
+
+    /* picked up from afar by a look: it stays where it is, and from then on it looks the same wherever you turn */
+    look_tick1(0.0f, at, 0);
+    look_tick1(0.0f, at, IN_USE);
+    CHECK(G.held == 0 && fabsf(c->x - 7.5f) < 0.05f && fabsf(c->size - 1.0f) < 0.03f,
+          "a look and E should pick it up from five cells away, and leave it there (%d, %.2f, size %.2f)", G.held, c->x, c->size);
+    float seen = c->look;
+    CHECK(fabsf(seen - CUBE_R / 5.0f) < 0.002f, "it should look as big as it did (%.4f)", seen);
+    static const float VIEWS[4][2] = { { 0.3f, 0.05f }, { -0.5f, 0.2f }, { 2.5f, -0.1f }, { 1.2f, 0.4f } };
+    for (int k = 0; k < 4; k++) {
+        look_tick1(VIEWS[k][0], VIEWS[k][1], 0);
+        float side = (c->x - G.px) * -sinf(G.yaw) + (c->y - G.py) * cosf(G.yaw);
+        CHECK(fabsf(looks(&G) - seen) < 0.001f && fabsf(side) < 0.001f,
+              "turning should not change how big it looks, nor move it out of the middle (view %d: %.4f, %.3f off)", k, looks(&G), side);
+        CHECK(c->z > -0.001f && c->z + 2.0f * game_cube_r(c) < WALL_H + 0.001f, "it should stay between floor and ceiling (view %d)", k);
+    }
+
+    /* straight ahead it goes out until it stands on the floor: as tall as twice your eye height, far away */
+    look_tick1(0.0f, 0.0f, 0);
+    CHECK(fabsf(game_cube_r(c) - EYE_H) < 0.02f && c->z < 0.02f && c->x > 15.0f,
+          "looking level, it should come to rest far out, on the floor (x %.2f, half-width %.2f, z %.2f)", c->x, game_cube_r(c), c->z);
+    /* at your feet it is as small as it gets */
+    look_tick1(0.0f, -0.8f, 0);
+    CHECK(c->size == CUBE_SIZE_MIN && c->x < 3.2f, "at your feet it should be small (size %.2f at %.2f)", c->size, c->x);
+    look_tick1(0.0f, -0.8f, IN_USE);
+    CHECK(G.held == -1 && c->alive && c->size == CUBE_SIZE_MIN, "set down, it should stay that small (%.2f)", c->size);
+
+    /* picked up close by it looks big - and is big once it is across the room */
+    float d = c->x - G.px;
+    look_tick1(0.0f, atan2f(game_cube_r(c) - EYE_H, d), IN_USE);
+    CHECK(G.held == 0, "it should be picked up again");
+    look_tick1(0.0f, 0.0f, 0);
+    CHECK(c->size > HEAVY_SIZE && c->x > 6.0f, "close up and then far away should make it big (size %.2f at %.2f)", c->size, c->x);
+
+    /* walls, the ceiling and a grate stop it; it never goes through */
+    look_tick1(-(float)M_PI_2, 0.0f, 0);
+    CHECK(c->y - game_cube_r(c) > 0.999f && c->y - game_cube_r(c) < 1.06f, "it should stop at the wall (%.3f from it)",
+          c->y - game_cube_r(c) - 1.0f);
+    look_tick1(0.0f, 0.7f, 0);
+    CHECK(c->z + 2.0f * game_cube_r(c) > WALL_H - 0.02f && c->z + 2.0f * game_cube_r(c) < WALL_H + 0.001f,
+          "looking up, it should hang under the ceiling (top at %.3f)", c->z + 2.0f * game_cube_r(c));
+    G.px = 2.5f;
+    G.py = 4.5f;
+    look_tick1(0.0f, 0.0f, 0);
+    CHECK(c->x + game_cube_r(c) < 4.0f, "a grate should stop it (reaches to %.2f)", c->x + game_cube_r(c));
+    look_tick1((float)M_PI_2 * 0.3f, 0.0f, IN_USE); /* set it down beside the grate */
+    CHECK(G.held == -1, "it should be set down");
+    c->x = 7.5f; /* ... and then it lies behind the grate: no picking it up through that */
+    c->y = 4.5f;
+    c->z = 0.0f;
+    c->size = 3.0f;
+    look_tick1(0.0f, atan2f(3.0f * CUBE_R - EYE_H, 5.0f), IN_USE);
+    CHECK(G.held == -1, "a cube behind a grate should not be picked up through it");
+
+    /* big in your face, and you look at your feet: no room to set it down */
+    G.px = 6.5f;
+    look_tick1(0.0f, 0.0f, IN_USE);
+    CHECK(G.held == 0 && c->look > 0.55f, "close up it should fill the view (%.2f)", c->look);
+    look_tick1(0.0f, -1.0f, 0);
+    look_tick1(0.0f, -1.0f, IN_USE);
+    CHECK(G.held == 0 && (G.fx & FX_NO_ROOM), "it should not be set down on your own feet");
+    look_tick1(0.0f, 0.0f, 0); /* it is set down where you saw it last: look first */
+    look_tick1(0.0f, 0.0f, IN_USE);
+    CHECK(G.held == -1, "further out there is room");
+
+    /* buttons: whatever has its middle under the cube - but the heavy one only under a big cube, and under nothing else */
+    c->x = 14.0f;
+    c->y = 4.5f;
+    c->z = 0.0f;
+    c->rot = 0.0f;
+    c->size = 1.0f;
+    look_tick1(0.0f, 0.0f, 0);
+    CHECK(!G.open[1], "a small cube between two buttons should press neither");
+    c->size = 3.0f;
+    look_tick1(0.0f, 0.0f, 0);
+    CHECK(G.open[1] && game_button_down(&G, 13, 4) && game_button_down(&G, 14, 4), "a wide cube should press both buttons under it");
+    c->x = 10.5f;
+    c->size = 1.0f;
+    look_tick1(0.0f, 0.0f, 0);
+    CHECK(!G.open[0] && (G.fx & FX_LIGHT), "a small cube should be too light for the heavy button, and say so");
+    look_tick1(0.0f, 0.0f, 0);
+    CHECK(!(G.fx & FX_LIGHT), "... once");
+    c->size = HEAVY_SIZE;
+    look_tick1(0.0f, 0.0f, 0);
+    CHECK(G.open[0], "a big cube should press the heavy button");
+    c->persp = false;
+    look_tick1(0.0f, 0.0f, 0);
+    CHECK(!G.open[0], "a crate should not press the heavy button");
+    c->persp = true;
+    c->x = 7.5f;
+    G.px = 10.5f;
+    G.py = 4.5f;
+    look_tick1(0.0f, 0.0f, 0);
+    CHECK(!G.open[0], "a player should not press the heavy button");
+
+    /* lost in the acid, it comes back as big as it first was */
+    c->x = 15.5f;
+    c->y = 1.5f;
+    c->size = 1.5f;
+    look_tick1(0.0f, 0.0f, 0);
+    CHECK(!c->alive, "it should dissolve in the acid");
+    for (int i = 0; i < 80; i++)
+        look_tick1(0.0f, 0.0f, 0);
+    CHECK(c->alive && c->size == 1.0f && fabsf(c->x - 7.5f) < 0.01f, "the new one should have the first size (%.2f)", c->size);
+
+    /* two players: the partner sees it where it really is, as big as it really is, and is in its way */
+    coop_begin(&lv, 0);
+    P[0].yaw = 0.0f;
+    P[0].pitch = at;
+    TickInput use = { IN_USE, false, 0.0f, 0.0f }, idle = { 0, false, 0.0f, 0.0f };
+    game_tick(&P[0], &use);
+    game_tick(&P[1], &idle);
+    coop_exchange();
+    P[0].pitch = 0.0f;
+    settle(10);
+    const Cube *mine = &P[0].cube[0], *seen2 = &P[1].cube[0];
+    CHECK(P[0].held == 0 && seen2->remote && seen2->held && fabsf(seen2->x - mine->x) < 0.01f &&
+          fabsf(seen2->size - mine->size) < 0.01f && mine->size > 2.0f,
+          "the partner should see the carried cube far out and big (%.2f %.2f, size %.2f %.2f)", mine->x, seen2->x, mine->size,
+          seen2->size);
+    P[1].px = 6.0f; /* the partner steps into the line of sight */
+    P[1].py = 2.5f;
+    settle(10);
+    CHECK(mine->x + game_cube_r(mine) < 6.0f - PLAYER_R + 0.02f && game_cube_dist(mine, P[1].px, P[1].py) > PLAYER_R - 0.02f,
+          "the cube should stop in front of the partner (reaches to %.2f)", mine->x + game_cube_r(mine));
+    P[1].py = 4.5f;
+    settle(10);
+    game_tick(&P[0], &use); /* set down far out; the partner takes it with a look from where it stands */
+    game_tick(&P[1], &idle);
+    coop_exchange();
+    settle(10);
+    P[1].px = 3.5f;
+    P[1].py = 2.5f;
+    P[1].yaw = 0.0f;
+    P[1].pitch = 0.0f;
+    settle(2);
+    game_tick(&P[0], &idle);
+    game_tick(&P[1], &use);
+    coop_exchange();
+    settle(10);
+    CHECK(P[1].held == 0 && P[0].cube[0].remote && P[0].cube[0].held && fabsf(P[0].cube[0].size - P[1].cube[0].size) < 0.01f,
+          "the partner should take it over, size and all (%d, %.2f %.2f)", P[1].held, P[0].cube[0].size, P[1].cube[0].size);
+    COOP = false;
+    printf("as big as it is far away; walls, grates and partners stop it; the heavy button wants it big\n");
 }
 
 static void test_level(const char *dir, const char *outdir, const Solution *s)
@@ -1169,6 +1363,7 @@ int main(int argc, char **argv)
     test_coop_rules();
     test_squeeze_bridge();
     test_eye_plate();
+    test_persp_cube();
     test_physics();
     for (size_t i = 0; i < sizeof MUST_FAIL / sizeof *MUST_FAIL; i++)
         test_must_fail(dir, &MUST_FAIL[i]);
