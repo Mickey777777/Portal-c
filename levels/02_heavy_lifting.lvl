@@ -1,5 +1,6 @@
 name: Heavy Lifting
 hint: E grabs and drops a cube. Put it on the red button to open the door.
+pad_hint: Y grabs and drops a cube. Put it on the red button to open the door.
 par: 25
 face: E
 map:

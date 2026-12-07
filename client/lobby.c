@@ -30,8 +30,11 @@ static char g_server[80]; /* HOST[:PORT]: from --server, else the one typed last
 static void lobby_frame(const char *title, const char *const *lines, int n)
 {
     const char *footer = NULL;
+    char pad_footer[64];
     if (n && !strncmp(lines[n - 1], "Esc", 3)) {
         footer = lines[--n];
+        snprintf(pad_footer, sizeof pad_footer, "Start%s", footer + 3);
+        footer = ui_hint(footer, pad_footer);
         while (n && !*lines[n - 1]) n--;
     }
     ui_notice(title, lines, n, footer);
@@ -343,7 +346,7 @@ static void coop_chamber_card(LibraryCard *card, int i, const UiList *list, void
     card->label[1] = "BEST TIME";
     snprintf(card->value[1], sizeof card->value[1], "%s", list->items[i].detail);
     if (library_load_level(card, ch->path))
-        snprintf(card->note, sizeof card->note, "%s", card->level.hint);
+        snprintf(card->note, sizeof card->note, "%s", level_hint(&card->level, input_using_gamepad()));
 }
 
 static int pick_chamber(const Chamber *ch, int total)
@@ -361,7 +364,8 @@ static int pick_chamber(const Chamber *ch, int total)
         }
     }
     UiList L = { .title = "OPEN A CO-OP ROOM", .subtitle = "Starting chamber",
-                 .items = items, .n = total, .footer = "Enter choose   Esc back" };
+                 .items = items, .n = total, .footer = "Enter choose   Esc back",
+                 .pad_footer = "D-pad move   A choose   Start back" };
     LibraryPage page = { .kind = LIB_COOP, .heading = "CHAMBERS", .column = "BEST TIME",
                          .inspect = coop_chamber_card, .data = (void *)ch };
     int first = items ? library_select(&L, &page) : -1;
@@ -456,6 +460,7 @@ static int rooms_screen(Match *m, uint16_t *room)
     snprintf(v->sub, sizeof v->sub, "Finding rooms...");
     UiList L = { .title = TITLE, .subtitle = v->sub, .items = v->items, .n = 1,
                  .footer = "Enter choose   Esc back",
+                 .pad_footer = "D-pad move   A choose   Start back",
                  .tick = rooms_tick, .tick_arg = v };
     LibraryPage page = { .kind = LIB_COOP, .heading = "ROOMS", .inspect = room_card, .data = v };
     int s = library_select(&L, &page), res = ROOMS_BACK;

@@ -1,5 +1,6 @@
 name: First Rift
 hint: Z / left click fires BLUE, X / right click fires ORANGE. Shots fly through the grate. Walk into a rift to come out of the other.
+pad_hint: LB fires BLUE, RB fires ORANGE. Shots fly through the grate. Walk into a rift to come out of the other.
 par: 20
 face: E
 map:

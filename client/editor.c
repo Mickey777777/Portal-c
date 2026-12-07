@@ -272,7 +272,7 @@ void editor_run(const char *path_in)
 
     int cx = lv->sx, cy = lv->sy, brush = 0, anim = 0, pad_face = 0;
     bool dirty = false, mouse_paint = false, mouse_erase = false;
-    char status[200] = "Space/click paints, F rotates pads & start, T test-plays in 3D, Ctrl-S saves";
+    char status[200] = "";
     input_flush();
 
     for (;;) {
@@ -329,7 +329,10 @@ void editor_run(const char *path_in)
             uint32_t bg = i == brush ? ICE : SLATE, fg = i == brush ? INK : PAPER;
             px += scr_text(px, scr_h - 2, labs[i], fg, bg, i == brush ? AT_BOLD : 0) + 1;
         }
-        scr_text(1, scr_h - 1, status, MUTED, SLATE, 0);
+        scr_text(1, scr_h - 1, status[0] ? status :
+                 ui_hint("Space/click paints, F rotates pads & start, T test-plays in 3D, Ctrl-S saves",
+                         "Right stick moves, A paints, B erases, Start exits. Keyboard: F rotate, T test, Ctrl-S save."),
+                 MUTED, SLATE, 0);
         scr_flush();
 
         Event ev;

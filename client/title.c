@@ -376,13 +376,15 @@ UiRows ui_draw_title(const UiList *L, int first, void *launch_time)
         scr_text(x, menu_y + rows * stride + 1, L->items[L->sel].detail, MUTED, INK, 0);
     if (header)
         menu_rule(x, footer_y - 1, w);
-    if (warning_row && input_key_release_status() == KEY_RELEASE_UNCONFIRMED) {
+    if (warning_row && !input_using_gamepad() && input_key_release_status() == KEY_RELEASE_UNCONFIRMED) {
         int y = footer_y - 2;
         int label = scr_text(x, y, " KEYBOARD WARNING ", INK, AMBER, AT_BOLD);
         scr_text(x + label + 2, y, "Key releases not detected. Press B or Backspace to stop moving.", PAPER, INK, 0);
     }
     int key_end;
-    if (w >= 32) {
+    if (input_using_gamepad()) {
+        key_end = scr_text(x, footer_y, "D-pad  Move    A  Select", PAPER, INK, AT_BOLD);
+    } else if (w >= 32) {
         scr_text(x, footer_y, (!g_ascii && w >= 48) ? " ↑/↓ " : " W/S ", PAPER, RULE, AT_BOLD);
         scr_text(x + 6, footer_y, "Move", MUTED, INK, 0);
         scr_text(x + 13, footer_y, " Enter ", PAPER, RULE, AT_BOLD);
@@ -391,13 +393,13 @@ UiRows ui_draw_title(const UiList *L, int first, void *launch_time)
     } else {
         key_end = scr_text(x, footer_y, "W/S move  Enter", MUTED, INK, 0);
     }
-    if (w >= 95) {
+    if (w >= 95 && !input_using_gamepad()) {
         const char *extra = g_mouse ? "Click to select   Ctrl-Z suspend   Ctrl-C quit" : "Ctrl-Z suspend   Ctrl-C quit";
         key_end += 4 + scr_text(x + key_end + 4, footer_y, extra, MUTED, INK, 0);
     }
     char status[128];
     const char *pad = input_joystick();
-    snprintf(status, sizeof status, "%s%s[C] %s", pad ? pad : "", pad ? "   " : "",
+    snprintf(status, sizeof status, "%s%s[%s] %s", pad ? pad : "", pad ? "   " : "", ui_hint("C", "R3"),
              g_truecolor ? "24-bit" : "256");
     int len = utf8_len(status);
     if (w >= key_end + len + 3)

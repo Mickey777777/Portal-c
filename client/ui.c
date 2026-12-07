@@ -274,7 +274,7 @@ void ui_check_keyboard(void)
     };
     while (!acknowledged) {
         KeyReleaseStatus status = input_key_release_status();
-        if (status == KEY_RELEASE_DETECTED)
+        if (status == KEY_RELEASE_DETECTED || input_using_gamepad())
             return;
         bool warn = status == KEY_RELEASE_UNCONFIRMED;
         if (warn)
@@ -299,7 +299,8 @@ bool ui_prompt(const char *title, const char *label, char *buf, size_t cap)
     bool accepted;
     for (;;) {
         int rows = document_rows(&label, 1, (DialogBody){ .w = dialog_width() - 4 }, 0, false, false);
-        DialogBody b = dialog(title, scr_w >= 30 ? "Enter confirm   Esc cancel" : "Enter OK  Esc back", rows + 2);
+        const char *footer = ui_hint("Enter confirm   Esc cancel", "Type with keyboard   Enter confirm   Start cancel");
+        DialogBody b = dialog(title, footer, rows + 2);
         int input_y = b.y + b.h - 1;
         menu_wrap(b.x, b.y, b.w, b.h - 1, label, MUTED, SLATE);
         scr_fill(b.x, input_y, b.w, 1, ' ', INK, ICE);
@@ -328,7 +329,7 @@ bool ui_prompt(const char *title, const char *label, char *buf, size_t cap)
 bool ui_confirm(const char *title, const char *msg)
 {
     for (;;) {
-        ui_notice(title, &msg, 1, "Y yes   N no   Esc cancel");
+        ui_notice(title, &msg, 1, ui_hint("Y yes   N no   Esc cancel", "Keyboard Y to confirm   Start cancel"));
         scr_flush();
         Event ev;
         if (!ui_get(&ev, 60) || ev.type != EV_KEY) continue;
@@ -337,16 +338,19 @@ bool ui_confirm(const char *title, const char *msg)
     }
 }
 
-static void read_notice(const char *title, const char *const *lines, int n, bool guide)
+static void read_notice(const char *title, const char *const *lines, int n, UiGuideLines guide)
 {
     int offset = 0;
     input_flush();
     for (;;) {
-        int last = notice(title, lines, n, "Press any key to return", offset, guide);
+        if (guide)
+            lines = guide(&n);
+        int last = notice(title, lines, n, ui_hint("Press any key to return", "Press a button to return"),
+                          offset, guide != NULL);
         if (last) {
             int fy = scr_h - 1 - (scr_h >= 24);
             scr_fill(0, fy, scr_w, 1, ' ', MUTED, INK);
-            menu_text(1, fy, scr_w - 2, "Up/Down scroll   Esc back", MUTED, INK, 0);
+            menu_text(1, fy, scr_w - 2, ui_hint("Up/Down scroll   Esc back", "Right stick up/down scroll   Start back"), MUTED, INK, 0);
         }
         if (offset > last) offset = last;
         scr_flush();
@@ -362,7 +366,7 @@ static void read_notice(const char *title, const char *const *lines, int n, bool
 
 void ui_message(const char *title, const char *const *lines, int n)
 {
-    read_notice(title, lines, n, false);
+    read_notice(title, lines, n, NULL);
 }
 
 void ui_message_one(const char *title, const char *line)
@@ -370,7 +374,7 @@ void ui_message_one(const char *title, const char *line)
     ui_message(title, &line, 1);
 }
 
-void ui_guide(const char *title, const char *const *lines, int n)
+void ui_guide(const char *title, UiGuideLines lines)
 {
-    read_notice(title, lines, n, true);
+    read_notice(title, NULL, 0, lines);
 }

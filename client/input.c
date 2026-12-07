@@ -122,6 +122,14 @@ static void push_key(int k)
     push_key_act(k, 0);
 }
 
+/* Updated as the UI consumes input, in the same order it handles each action. */
+static bool using_gamepad;
+
+bool input_using_gamepad(void)
+{
+    return using_gamepad;
+}
+
 bool input_get(Event *ev, int timeout_ms)
 {
     pthread_mutex_lock(&g_mu);
@@ -146,6 +154,11 @@ bool input_get(Event *ev, int timeout_ms)
     bool ok = false;
     if (g_qh != g_qt) {
         *ev = g_q[g_qh];
+        if (ev->type == EV_KEY && (ev->act == 0 || ev->act == 1) &&
+            ev->key != K_FOCUS_IN && ev->key != K_FOCUS_OUT)
+            using_gamepad = ev->gamepad;
+        else if (ev->type == EV_MOUSE && (ev->down || ev->motion))
+            using_gamepad = false;
         g_qh = (g_qh + 1) % QCAP;
         ok = true;
     }

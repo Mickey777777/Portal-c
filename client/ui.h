@@ -39,7 +39,7 @@ typedef struct UiList {
     const char *subtitle;
     const UiItem *items;
     int n, sel;
-    const char *footer;
+    const char *footer, *pad_footer;
     const char *keys;     /* extra accepted keys, returned in .key */
     int key;              /* out: K_ENTER or one of .keys */
     /* for a list that changes while it is shown: called before every frame, may
@@ -56,8 +56,14 @@ bool ui_wait_for_size(void);   /* true when the caller should redraw */
 void ui_check_keyboard(void);  /* explain fallback controls once, before interactive play */
 bool ui_get(Event *ev, int timeout_ms);     /* key releases filtered out */
 bool ui_get_raw(Event *ev, int timeout_ms); /* everything, incl. releases */
+static inline const char *ui_hint(const char *keyboard, const char *gamepad)
+{
+    return input_using_gamepad() ? gamepad : keyboard;
+}
+
 void ui_notice(const char *title, const char *const *lines, int n, const char *footer);
-void ui_guide(const char *title, const char *const *lines, int n);
+typedef const char *const *(*UiGuideLines)(int *n);
+void ui_guide(const char *title, UiGuideLines lines);
 int  ui_list(UiList *L);
 
 int    ui_first_row(const UiList *L, int first, int rows);
