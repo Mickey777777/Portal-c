@@ -35,7 +35,7 @@ P1 = [
     "g 3.5 2.5 t 90 A g 17.5 2.5 t 90 B d 1 g 19.5 2.5 g 19.5 4.5 g 19.7 6.5",
     "p g 14.5 7.5 t 90 f 14 g 3.5 6.6 t -90 e g 3.5 7.5 t 90 f 14 g 13.1 5.5 t 180 e w 20 g 16.5 5.5 g 18.5 5.5 q x g 20.7 6.5",
     "t 0 A g 4.5 5.5 g 11.5 5.5 t -104.04 B g 4.5 5.5 g 4.5 3.5 p t 0 f 12 w 110 g 20.7 3.5",
-    "g 6.5 7.5 g 12.5 7.5 s 100 b n 19.5 4.5 w 40 s 0 b g 6.5 7.5 g 6.5 3.5 g 24.7 3.5",
+    "g 6.5 7.5 g 12.5 7.5 s 50 s 100 b n 19.5 4.5 w 40 s 0 b g 6.5 7.5 g 6.5 3.5 g 24.7 3.5",
     "n 14.5 9 a 0 -10.76 e a 0 0 g 7.6 5.5 w 20 e d 1 g 7.5 1.5 g 12.5 1.5 g 16.5 9.0 g 19.0 9.0 g 24.7 5.5",
     "a -14.04 -5.27 e g 7.6 2.5 a 0 1.5 w 10 e d 1 g 3.5 4.3 g 3.5 6.5 g 2.5 7.5 G 0.6 7.5 w 20 g 14.5 1.3",
 ]
@@ -46,12 +46,13 @@ P2 = [
     "p g 3.5 7.5 t 90 f 30 g 17.5 5.5 n 19.5 4.5 w 20 g 19.7 6.5",
     "g 3.5 2.5 t 90 A g 14.5 2.5 t 90 B d 2 g 19.5 2.5 g 19.5 4.5 g 20.7 6.5",
     "g 17.5 3.5 t 180 A g 15.5 5.5 g 13.5 5.5 t -75.96 B g 16.5 5.5 g 20.7 3.5",
-    "b g 6.5 4.5 g 19.5 4.5 s 100 b x s 0 g 24.7 4.5",
+    "b g 6.5 4.5 g 19.5 4.5 s 50 s 100 b x s 0 g 24.7 4.5",
     "g 14.5 9.0 c 13.2 5.5 a -110.5 0 e g 20.0 9.0 g 21.5 7.3 a -90 0 w 10 e x g 24.7 6.5",
     "c 19.4 2.5 w 20 g 7.5 6.5 a -18.6 1.4 A g 2.5 7.5 a 180 0 B G 0.6 7.5 w 20 g 17.5 7.5 x g 15.5 1.3",
 ]
-COLS, ROWS = 200, 50
-NARROW_COLS = 170  # a full squeeze must fit inside the playable window range
+# Shrink both dimensions as a font zoom would, starting at the normal minimum.
+# A 20% width reduction gives half travel; the clamp minimum gives full travel.
+WINDOW_SIZES = {0: (170, 50), 50: (136, 40), 100: (80, 24)}
 
 
 work = tempfile.mkdtemp(prefix="portal-c-e2e-")
@@ -67,8 +68,9 @@ def spawn(name, args, script):
                    PORTAL_C_AUTOLOG=log, PORTAL_C_LOG=os.path.join(home, "perf.log"),
                    PORTAL_C_JOYSTICK=os.path.join(home, "no-joystick"))
         os.execve(game, [game, "--name", name] + args, env)
-    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
-    return {"name": name, "pid": pid, "fd": fd, "log": log, "alive": True, "asked": 0, "widths": [],
+    cols, rows = WINDOW_SIZES[0]
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+    return {"name": name, "pid": pid, "fd": fd, "log": log, "alive": True, "asked": 0, "sizes": [],
             "query_tail": b""}
 
 
@@ -78,9 +80,9 @@ def hand_on_the_window(p):
         return
     asks = [l.split() for l in open(p["log"]).read().splitlines() if l.startswith("squeeze ")]
     for ask in asks[p["asked"]:]:
-        cols = COLS - round((COLS - NARROW_COLS) * int(ask[2]) / 100)
-        fcntl.ioctl(p["fd"], termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, cols, 0, 0))
-        p["widths"].append(cols)
+        cols, rows = WINDOW_SIZES[int(ask[2])]
+        fcntl.ioctl(p["fd"], termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        p["sizes"].append((cols, rows))
     p["asked"] = len(asks)
 
 
@@ -137,8 +139,9 @@ for p in procs:
         failures.append("%s cleared %s, expected 1..%d" % (p["name"], cleared or "nothing", len(P1)))
     if not any(l.startswith("restart 1 ") for l in lines):
         failures.append(p["name"] + " did not restart chamber 1 with its partner")
-    if p["widths"] != [NARROW_COLS, COLS]:
-        failures.append("%s's window went through the widths %s, expected %s" % (p["name"], p["widths"], [NARROW_COLS, COLS]))
+    expected_sizes = [WINDOW_SIZES[pct] for pct in (50, 100, 0)]
+    if p["sizes"] != expected_sizes:
+        failures.append("%s's window went through %s, expected %s" % (p["name"], p["sizes"], expected_sizes))
     print("%-5s %s" % (p["name"], "; ".join(lines) if lines else "(no log)"))
 server.send_signal(signal.SIGTERM)
 server.wait()

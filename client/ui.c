@@ -25,11 +25,11 @@ bool ui_get_raw(Event *ev, int timeout_ms)
     return true;
 }
 
-static void resize_notice(void)
+static void resize_notice(int min_cols, int min_rows)
 {
     char current[48], required[48];
     if (scr_w < 54 || scr_h < 14) {
-        snprintf(required, sizeof required, "%dx%d minimum", TERM_MIN_COLS, TERM_MIN_ROWS);
+        snprintf(required, sizeof required, "%dx%d minimum", min_cols, min_rows);
         snprintf(current, sizeof current, "%dx%d current", term_cols, term_rows);
         scr_clear(INK);
         int y = scr_h > 3 ? (scr_h - 3) / 2 : 0;
@@ -41,7 +41,7 @@ static void resize_notice(void)
         MenuFrame frame = menu_frame("DISPLAY", NULL, "Ctrl-C  Quit");
         int w = 50, x = (scr_w - w) / 2, y = (frame.top + frame.bottom - 6) / 2;
         snprintf(current, sizeof current, "Current    %d columns x %d rows", term_cols, term_rows);
-        snprintf(required, sizeof required, "Minimum    %d columns x %d rows", TERM_MIN_COLS, TERM_MIN_ROWS);
+        snprintf(required, sizeof required, "Minimum    %d columns x %d rows", min_cols, min_rows);
         scr_fill(x, y, w, 1, ' ', INK, PAPER);
         scr_put(x, y, ' ', INK, AMBER, 0);
         scr_text(x + 2, y, "RESIZE TERMINAL", INK, PAPER, AT_BOLD);
@@ -53,13 +53,13 @@ static void resize_notice(void)
     scr_flush();
 }
 
-UiSize ui_check_size(void)
+UiSize ui_check_size(int min_cols, int min_rows)
 {
     static bool showing_notice;
     bool changed = term_check_resize();
-    if (term_cols < TERM_MIN_COLS || term_rows < TERM_MIN_ROWS) {
+    if (term_cols < min_cols || term_rows < min_rows) {
         if (!showing_notice || changed)
-            resize_notice();
+            resize_notice(min_cols, min_rows);
         showing_notice = true;
         return UI_SIZE_SMALL;
     }
@@ -69,13 +69,13 @@ UiSize ui_check_size(void)
 
 bool ui_wait_for_size(void)
 {
-    UiSize size = ui_check_size();
+    UiSize size = ui_check_size(TERM_MIN_COLS, TERM_MIN_ROWS);
     if (size != UI_SIZE_SMALL)
         return size == UI_SIZE_CHANGED;
     Event ignored;
     do {
         ui_get_raw(&ignored, 50); /* keep Ctrl-C and Ctrl-Z available */
-    } while (ui_check_size() == UI_SIZE_SMALL);
+    } while (ui_check_size(TERM_MIN_COLS, TERM_MIN_ROWS) == UI_SIZE_SMALL);
     input_flush();
     return true;
 }

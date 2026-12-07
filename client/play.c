@@ -328,12 +328,21 @@ static void draw_menu(const char *title, const char *const *items, int n, int se
  * terminal reports its size.
  */
 #define SQUEEZE_SPAN 0.40f /* a window this much narrower than at its widest joins the bridge */
+enum { CLAMP_MIN_COLS = 80, CLAMP_MIN_ROWS = 24 };
+
+static bool has_clamp_plate(const Level *lv)
+{
+    for (int y = 0; y < lv->h; y++)
+        if (memchr(lv->t[y], T_CLAMP, lv->w))
+            return true;
+    return false;
+}
 
 static float squeeze_of(int cols, int widest)
 {
-    if (cols <= TERM_MIN_COLS)
+    if (cols <= CLAMP_MIN_COLS)
         return 1.0f; /* the clamp can fully close at the smallest playable width */
-    float span = (float)widest * SQUEEZE_SPAN, room = (float)(widest - TERM_MIN_COLS);
+    float span = (float)widest * SQUEEZE_SPAN, room = (float)(widest - CLAMP_MIN_COLS);
     if (span > room)
         span = room; /* a small window cannot give up more than it has */
     float s = (float)(widest - cols) / span;
@@ -578,8 +587,10 @@ PlayResult play_level(const PlayOpts *o)
     uint8_t round = coop ? *o->round : 0;
     CoopSnap peer_snap;
     bool have_snap = false, said_wait = false, said_partner = false, said_persp = false;
-    const bool squeezes = coop || o->mode == PM_TEST; /* not where a run is recorded: a replay knows nothing of windows */
-    int widest = scr_w, on_plate = 0;
+    const bool squeezes = (coop || o->mode == PM_TEST) && has_clamp_plate(o->lv);
+    const int min_cols = squeezes ? CLAMP_MIN_COLS : TERM_MIN_COLS;
+    const int min_rows = squeezes ? CLAMP_MIN_ROWS : TERM_MIN_ROWS;
+    int widest = term_cols, on_plate = 0;
     uint64_t last_echo = 0;
     bool waiting_for_size = false;
     bool pending_restart = false;
@@ -636,7 +647,7 @@ PlayResult play_level(const PlayOpts *o)
             net_send_echo(o->net);
             last_echo = poll_time;
         }
-        UiSize size = ui_check_size();
+        UiSize size = ui_check_size(min_cols, min_rows);
         if (size == UI_SIZE_SMALL) {
             Event ignored;
             while (ui_get_raw(&ignored, 0)) {}
@@ -882,7 +893,7 @@ PlayResult play_level(const PlayOpts *o)
             clear_controls(&keys, &pend);
             st = ST_PLAY;
             have_snap = said_wait = said_partner = false;
-            widest = scr_w;
+            widest = term_cols;
             on_plate = 0;
             memset(&wi, 0, sizeof wi);
             if (ap.active) {
@@ -907,9 +918,9 @@ PlayResult play_level(const PlayOpts *o)
             clear_controls(&keys, &pend);
         }
         if (squeezes) { /* the window itself is an input: it goes on counting behind a menu, too */
-            if (scr_w > widest)
-                widest = scr_w;
-            g->squeeze = squeeze_of(scr_w, widest);
+            if (term_cols > widest)
+                widest = term_cols;
+            g->squeeze = squeeze_of(term_cols, widest);
         }
         uint64_t key_now = mono_ms();
         int nt = exp > 5 ? 5 : (int)exp;
