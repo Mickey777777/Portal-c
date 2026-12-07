@@ -103,17 +103,14 @@ static const Solution COOP_SOLUTIONS[] = {
                        "g 13.5 5.5 t -75.96 B g 16.5 5.5 @1 t 0 f 12 w 110 g 20.7 3.5 @2 g 20.7 3.5" },
     { "07_narrow_escape.lvl", "@1 g 6.5 7.5 g 12.5 7.5 s 100 w 60 @2 g 6.5 4.5 g 19.5 4.5 s 100 w 20 "
                               "@1 s 0 g 6.5 7.5 g 6.5 3.5 g 24.7 3.5 @2 s 0 g 24.7 4.5" },
-    /* the first player looks from the plate on the ledge while the second one crosses; then the other way round */
-    { "08_point_of_view.lvl", "@1 g 6.5 1.5 g 13.5 1.5 t 90 w 60 @2 g 6.5 7.5 g 20.5 7.5 g 23.5 4.5 g 23.5 1.5 g 22.5 1.5 "
-                              "t 148.57 w 60 @1 g 6.5 1.5 g 6.5 6.5 g 26.7 6.5 @2 g 23.5 1.5 g 26.7 7.5" },
     /* the first player picks the cube up from two steps back and carries it to the acid: to its eyes nothing changes,
      * but the cube is on the far bank, and big.  The second one takes it from afar and sets it on the heavy button. */
-    { "09_sense_of_scale.lvl", "@2 g 14.5 9.0 @1 a 0 -10.76 e a 0 0 g 7.6 5.5 w 5 e w 40 @2 a -110.5 0 e g 20.0 9.0 "
+    { "08_sense_of_scale.lvl", "@2 g 14.5 9.0 @1 a 0 -10.76 e a 0 0 g 7.6 5.5 w 5 e w 40 @2 a -110.5 0 e g 20.0 9.0 "
                                "g 21.5 7.3 a -90 0 w 5 e w 30 @1 g 7.5 1.5 g 12.5 1.5 g 16.5 9.0 g 19.0 9.0 g 24.7 5.5 "
                                "@2 g 24.7 6.5" },
     /* the first player hangs the cube on the far wall, over the acid; the second one opens a rift on its side and one on
      * the white wall, walks through, and stands on the button that lets the first one follow */
-    { "10_thin_air.lvl", "@1 a -14.04 -5.27 e g 7.6 2.5 a 0 1.5 w 5 e w 30 @2 g 7.5 6.5 a -18.6 1.4 A g 2.5 7.5 a 180 0 B "
+    { "09_thin_air.lvl", "@1 a -14.04 -5.27 e g 7.6 2.5 a 0 1.5 w 5 e w 30 @2 g 7.5 6.5 a -18.6 1.4 A g 2.5 7.5 a 180 0 B "
                          "G 0.6 7.5 w 20 g 17.5 7.5 @1 g 3.5 4.3 g 3.5 6.5 g 2.5 7.5 G 0.6 7.5 w 20 g 14.5 1.3 @2 g 15.5 1.3" },
 };
 

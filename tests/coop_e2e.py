@@ -14,11 +14,9 @@ Chamber 7 needs a hand on the window: a script that wants its terminal
 narrower or wider says so in its log ("squeeze CHAMBER PERCENT"), and this
 program then really resizes that game's pseudo terminal (TIOCSWINSZ, which
 makes the kernel send it SIGWINCH) - the way a player drags the window edge.
-Chamber 8 needs only eyes: each script in turn stands on an eye plate, looks
-at its picture and waits until the other one has done the same ("v").
-In chamber 9 the host carries a perspective cube across the acid with a look,
+In chamber 8 the host carries a perspective cube across the acid with a look,
 and the guest waits until it lies there ("c") before it takes it over.
-In chamber 10 the host hangs the cube on the far wall, in the air; the guest
+In chamber 9 the host hangs the cube on the far wall, in the air; the guest
 opens a rift on its side and one on a wall, walks through, and holds the door
 open from over there until the host has followed.
 
@@ -38,7 +36,6 @@ P1 = [
     "p g 14.5 7.5 t 90 f 14 g 3.5 6.6 t -90 e g 3.5 7.5 t 90 f 14 g 13.1 5.5 t 180 e w 20 g 16.5 5.5 g 18.5 5.5 q x g 20.7 6.5",
     "t 0 A g 4.5 5.5 g 11.5 5.5 t -104.04 B g 4.5 5.5 g 4.5 3.5 p t 0 f 12 w 110 g 20.7 3.5",
     "g 6.5 7.5 g 12.5 7.5 s 100 b n 19.5 4.5 w 40 s 0 b g 6.5 7.5 g 6.5 3.5 g 24.7 3.5",
-    "g 6.5 1.5 g 13.5 1.5 t 90 b v w 20 g 6.5 1.5 g 6.5 6.5 g 26.7 6.5",
     "n 14.5 9 a 0 -10.76 e a 0 0 g 7.6 5.5 w 20 e d 1 g 7.5 1.5 g 12.5 1.5 g 16.5 9.0 g 19.0 9.0 g 24.7 5.5",
     "a -14.04 -5.27 e g 7.6 2.5 a 0 1.5 w 10 e d 1 g 3.5 4.3 g 3.5 6.5 g 2.5 7.5 G 0.6 7.5 w 20 g 14.5 1.3",
 ]
@@ -50,7 +47,6 @@ P2 = [
     "g 3.5 2.5 t 90 A g 14.5 2.5 t 90 B d 2 g 19.5 2.5 g 19.5 4.5 g 20.7 6.5",
     "g 17.5 3.5 t 180 A g 15.5 5.5 g 13.5 5.5 t -75.96 B g 16.5 5.5 g 20.7 3.5",
     "b g 6.5 4.5 g 19.5 4.5 s 100 b x s 0 g 24.7 4.5",
-    "b g 6.5 7.5 g 20.5 7.5 g 23.5 4.5 g 23.5 1.5 g 22.5 1.5 t 148.57 b x g 23.5 1.5 g 26.7 7.5",
     "g 14.5 9.0 c 13.2 5.5 a -110.5 0 e g 20.0 9.0 g 21.5 7.3 a -90 0 w 10 e x g 24.7 6.5",
     "c 19.4 2.5 w 20 g 7.5 6.5 a -18.6 1.4 A g 2.5 7.5 a 180 0 B G 0.6 7.5 w 20 g 17.5 7.5 x g 15.5 1.3",
 ]
@@ -108,7 +104,7 @@ server, address = start_server()
 procs = [spawn("host", ["--server", address, "--host"], P1)]
 procs.append(spawn("guest", ["--server", address, "--join"], P2))  # waits until the host's room is there
 
-deadline = time.time() + 330
+deadline = time.time() + 300
 while any(p["alive"] for p in procs) and time.time() < deadline:
     live = [p for p in procs if p["alive"]]
     ready, _, _ = select.select([p["fd"] for p in live], [], [], 0.2)
