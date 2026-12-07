@@ -142,28 +142,13 @@ static void adapt_picture(int fps, int bytes, uint64_t now, bool adapt)
 
 static int g_hud_fps;
 
-static void hud_hint(const Game *g, int room)
+/* The bottom line says nothing about the level: no hint, on any map.  All
+ * that is left on its left is the reminder of the stop key, where the
+ * terminal reports no key releases. */
+static void hud_stop(int room)
 {
-    const char *hint = level_hint(&g->lv, input_using_gamepad());
-    if (!*hint)
-        hint = "Find the green exit door.";
-    int len = utf8_len(hint);
-    int start = 1;
-    if (room < 4)
-        return;
-    if (!input_using_gamepad() && input_key_release_status() == KEY_RELEASE_UNCONFIRMED && room >= 20) {
-        start += scr_text(start, scr_h - 1, "B stop | ", C_GOLD, C_PANEL, AT_BOLD);
-        room -= start - 1;
-    }
-    if (len <= room) {
-        scr_text(start, scr_h - 1, hint, C_DIM, C_PANEL, 0);
-    } else {
-        int span = len + 8, off = (int)((g->tick / 8) % (uint32_t)span);
-        for (int i = 0; i < room; i++) {
-            int k = (off + i) % span;
-            scr_put(start + i, scr_h - 1, k < len ? (uint32_t)(unsigned char)hint[k] : ' ', C_DIM, C_PANEL, 0);
-        }
-    }
+    if (!input_using_gamepad() && room >= 20 && input_key_release_status() == KEY_RELEASE_UNCONFIRMED)
+        scr_text(1, scr_h - 1, "B stop", C_GOLD, C_PANEL, AT_BOLD);
 }
 
 static void draw_hud(const Game *g, const PlayOpts *o, const CoopHud *ch, int speed)
@@ -200,7 +185,7 @@ static void draw_hud(const Game *g, const PlayOpts *o, const CoopHud *ch, int sp
         snprintf(line, sizeof line, " REPLAY  %s  x%d   %s", o->replay->hdr->player, speed,
                  ui_hint("Space pause   +/- speed   R restart   Esc exit", "A pause   Back restart   Start exit"));
         scr_text(0, scr_h - 1, line, C_GOLD, C_PANEL, AT_BOLD);
-    } else if (ch) { /* the hint on the left, your partner on the right */
+    } else if (ch) { /* your partner on the right */
         const char *what = ch->lost ? "connection lost" : !g->peer.on ? "connecting..." : g->peer.dead ? "dissolved"
                            : g->peer.at_exit ? "waiting at the exit" : "in the chamber";
         char ms[16] = "";
@@ -209,9 +194,9 @@ static void draw_hud(const Game *g, const PlayOpts *o, const CoopHud *ch, int sp
         snprintf(line, sizeof line, " %d/%d  with %s: %s%s ", o->index + 1, o->total, ch->name, what, ms);
         int w = utf8_len(line);
         scr_text(scr_w - w, scr_h - 1, line, ch->lost ? C_BAD : g->peer.at_exit ? C_GOOD : 177, C_PANEL, AT_BOLD);
-        hud_hint(g, scr_w - w - 2);
+        hud_stop(scr_w - w - 2);
     } else {
-        hud_hint(g, scr_w - 2);
+        hud_stop(scr_w - 2);
     }
 }
 
@@ -294,6 +279,12 @@ static const char *const CHAMBER_HELP[] = {
     "them like your own. You leave together: both at the green exit.",
     "Clamp plate (white, co-op): stand on it and make your terminal window",
     "narrower, or its font bigger - the halves of the bridge slide together.",
+    "Perspective cube (white, frames in frames): look at it and press E, from any",
+    "distance. Carried, it keeps the size it has on your screen - so set it down",
+    "far away and it is huge, at your feet and it is small. The square button",
+    "needs a big one.",
+    "Set down in the air, the cube stays there. A rift sticks to the side of a big",
+    "one and goes where the cube goes - also while your partner carries it.",
 };
 
 static const char *const *help_lines(int *n)
@@ -586,7 +577,7 @@ PlayResult play_level(const PlayOpts *o)
      * partner's newest snapshot of that round, and what we already told the player */
     uint8_t round = coop ? *o->round : 0;
     CoopSnap peer_snap;
-    bool have_snap = false, said_wait = false, said_partner = false;
+    bool have_snap = false, said_wait = false, said_partner = false, said_persp = false;
     const bool squeezes = coop || o->mode == PM_TEST; /* not where a run is recorded: a replay knows nothing of windows */
     int widest = scr_w, on_plate = 0;
     uint64_t last_echo = 0;
@@ -1039,6 +1030,19 @@ PlayResult play_level(const PlayOpts *o)
                 if (g->fx & FX_CUBE_LOST) {
                     snprintf(toast, sizeof toast, "A cube dissolved - a new one is on its way.");
                     toast_t = 90;
+                }
+                if ((g->fx & FX_PICK) && g->held >= 0 && g->cube[g->held].persp && !said_persp) {
+                    snprintf(toast, sizeof toast, "It stays as big as it looks: set it down far away and it is huge, close by and small.");
+                    toast_t = 300;
+                    said_persp = true;
+                }
+                if (g->fx & FX_NO_ROOM) {
+                    snprintf(toast, sizeof toast, "No room to set it down - somebody stands in it. Look somewhere else.");
+                    toast_t = 120;
+                }
+                if (g->fx & FX_LIGHT) {
+                    snprintf(toast, sizeof toast, "Too small for the square button - that cube has to be bigger.");
+                    toast_t = 180;
                 }
                 if (g->won) {
                     if (coop) {

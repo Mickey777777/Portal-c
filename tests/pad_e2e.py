@@ -344,14 +344,15 @@ def test_campaign_clear(directory):
         for name, action in (("First chamber", "next level"), ("Second chamber", "menu")):
             expect(name)
             expect(" LB  RB ")
-            expect("Controller test hint")
+            assert not any("Controller test hint" in "".join(cell[0] for cell in row) for row in t.screen.cells), \
+                "level hints belong in the chamber list"
             if name == "First chamber":
                 pad.report(t, js(JS_BUTTON, 7, 1) + js(JS_BUTTON, 7, 0))
                 expect("Start resume")
                 t.send(b"i")
                 expect("Esc resume")
                 pad.report(t, js(JS_BUTTON, 7, 1) + js(JS_BUTTON, 7, 0))
-                expect("Controller test hint")
+                expect(" LB  RB ")
             pad.report(t, js(JS_AXIS, 1, -FULL))
             expect("CHAMBER CLEAR")
             expect("[A] " + action)

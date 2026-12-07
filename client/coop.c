@@ -6,7 +6,8 @@
  *   - a cube belongs to whoever grabbed it last (the first player to begin
  *     with).  Every grab raises the cube's version; a snapshot with a higher
  *     version takes the cube over, and when both grab in the same instant the
- *     first player keeps it;
+ *     first player keeps it.  A perspective cube comes with its size: how big
+ *     it is depends on where its carrier stands and looks;
  *   - buttons, doors and bridges are not sent at all: both sides work them
  *     out from the same bodies and cubes, and from how far each player says
  *     its window is squeezed.
@@ -37,7 +38,7 @@ void coop_snap(const Game *g, CoopSnap *s)
         if (c->remote)
             continue;
         s->cube[s->ncube++] = (CoopCube){ (uint8_t)i, (uint8_t)((c->alive ? CC_ALIVE : 0) | (c->held ? CC_HELD : 0)),
-                                          c->ver, c->x, c->y, c->z };
+                                          c->ver, c->x, c->y, c->z, c->size, c->rot };
     }
 }
 
@@ -49,7 +50,7 @@ static bool sane(const Game *g, float x, float y, float z)
 
 static bool same_face(const Portal *a, const Portal *b)
 {
-    return a->x == b->x && a->y == b->y && a->nx == b->nx && a->ny == b->ny && a->nz == b->nz;
+    return a->x == b->x && a->y == b->y && a->nx == b->nx && a->ny == b->ny && a->nz == b->nz && a->cube == b->cube;
 }
 
 bool coop_apply(Game *g, const CoopSnap *s, bool host, float ease)
@@ -91,8 +92,11 @@ bool coop_apply(Game *g, const CoopSnap *s, bool host, float ease)
         bool unit = (r.nx == 0) != (r.ny == 0) && r.nx >= -1 && r.nx <= 1 && r.ny >= -1 && r.ny <= 1 && r.nz == 0;
         bool flat = r.nx == 0 && r.ny == 0 && (r.nz == 1 || r.nz == -1) && (r.ux == 0) != (r.uy == 0) &&
                     r.ux >= -1 && r.ux <= 1 && r.uy >= -1 && r.uy <= 1; /* on a floor or a ceiling */
-        if (r.on && ((!unit && !flat) || r.x < 0 || r.y < 0 || r.x >= g->lv.w || r.y >= g->lv.h))
+        bool cubic = unit && r.cube > 0 && r.cube <= g->ncube && g->cube[r.cube - 1].persp; /* on a side of a cube */
+        if (r.on && (r.cube ? !cubic : (!unit && !flat) || r.x < 0 || r.y < 0 || r.x >= g->lv.w || r.y >= g->lv.h))
             r.on = false;
+        if (r.cube)
+            r.x = r.y = RIFT_NO_CELL;
         for (int j = 0; r.on && j < 2; j++) {
             if (!g->p[j].on || !same_face(&g->p[j], &r))
                 continue;
@@ -126,6 +130,10 @@ bool coop_apply(Game *g, const CoopSnap *s, bool host, float ease)
             c->x = cc->x;
             c->y = cc->y;
             c->z = cc->z;
+        }
+        if (c->persp && isfinite(cc->size) && isfinite(cc->rot)) { /* only its carrier knows how big it looks */
+            c->size = fminf(fmaxf(cc->size, CUBE_SIZE_MIN), CUBE_SIZE_MAX);
+            c->rot = cc->rot;
         }
         c->vz = 0.0f;
         c->remote = true;

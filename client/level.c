@@ -17,6 +17,8 @@
  * bridge over acid, W = a clamp plate (the squeezed window, see game.c).
  * o / u / O = a white floor / ceiling / both, which take rifts; A = a pad
  * that throws you straight up (its ceiling is white).
+ * P = a perspective cube, which is as big as it is far away, and k = a heavy
+ * button, which only a big one presses (game.c).
  *
  * System calls: opendir, readdir, closedir, stat (+ open/read/write/fsync/
  *               rename through util.c)
@@ -36,6 +38,7 @@ static const char TILE_CHARS[T_COUNT] = {
     [T_PAD_S] = 'v', [T_PAD_W] = '<',  [T_COIN] = '*', [T_BUTTON2] = 'c', [T_DOOR2] = 'C',
     [T_BUTTON3] = 'y', [T_DOOR3] = 'Y', [T_BRIDGE] = 'H', [T_CLAMP] = 'W',
     [T_FLOOR_W] = 'o', [T_CEIL_W] = 'u', [T_SHAFT] = 'O', [T_PAD_UP] = 'A',
+    [T_HEAVY] = 'k',
 };
 static const char FACE_CHARS[4] = { 'E', 'S', 'W', 'N' };
 
@@ -156,10 +159,11 @@ int level_parse(const char *text, size_t len, Level *lv, char *err, size_t errca
                     lv->two = true;
                     lv->tx = (int)x;
                     lv->ty = row;
-                } else if (c == 'B') {
+                } else if (c == 'B' || c == 'P') {
                     if (lv->ncube < MAX_CUBES) {
                         lv->cx[lv->ncube] = (int)x;
                         lv->cy[lv->ncube] = row;
+                        lv->ckind[lv->ncube] = c == 'P';
                         lv->ncube++;
                     }
                 } else {
@@ -229,7 +233,7 @@ size_t level_serialize(const Level *lv, char *buf, size_t cap)
                 c = 'S';
             for (int b = 0; b < lv->ncube; b++)
                 if (lv->cx[b] == x && lv->cy[b] == y)
-                    c = 'B';
+                    c = lv->ckind[b] ? 'P' : 'B';
             buf[n++] = c;
         }
         buf[n++] = '\n';

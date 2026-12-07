@@ -354,7 +354,7 @@ static inline float lstep(float v)
 /* A cube is one box; a player is a small figure built from several: helmet,
  * torso, back pack, two arms (the right one bent forward, holding the rift
  * caster) and two legs that swing as it walks. */
-enum { BX_CRATE, BX_HEAD, BX_BODY, BX_PACK, BX_ARM_L, BX_ARM_R, BX_FOREARM, BX_TOOL, BX_LEG };
+enum { BX_CRATE, BX_HEAD, BX_BODY, BX_PACK, BX_ARM_L, BX_ARM_R, BX_FOREARM, BX_TOOL, BX_LEG, BX_PCUBE };
 
 typedef struct {
     float x, y, rx, ry, z0, z1, c, s; /* footprint centre, half sizes along / across its facing, height range, rotation */
@@ -381,7 +381,9 @@ typedef struct {
     Glow glow[MAX_PORTALS];
     bool any_glow;
     int nflat, flat[MAX_PORTALS]; /* the rifts on floors and ceilings */
+    int8_t box_rift[MAX_BOX][6];  /* the rift on that side of that box (a perspective cube), or -1 */
 } Frame;
+
 
 /* coloured light around a rift, added to a lit surface colour */
 static inline uint32_t add_glow(const Frame *F, uint32_t c, float wx, float wy, float wz, float bright)
@@ -416,6 +418,23 @@ static inline uint32_t add_glow(const Frame *F, uint32_t c, float wx, float wy, 
 static inline float line_k(float fp, float nominal)
 {
     return clamp01(1.9f - fp / (nominal * 2.6f * DT.lod));
+}
+
+/* a face of a perspective cube: frames inside frames, like a corridor seen head-on, round a pale light */
+static uint32_t pcube_face(float p, float q)
+{
+    float e = fminf(fminf(p, 1.0f - p), fminf(q, 1.0f - q));
+    if (e < 0.06f)
+        return 0x303030u;
+    if (e < 0.17f)
+        return 0xEEEEEEu;
+    if (e < 0.23f)
+        return 0x303030u;
+    if (e < 0.33f)
+        return 0xDADADAu;
+    if (e < 0.38f)
+        return 0x303030u;
+    return 0xAFFFFFu | EMIT;
 }
 
 static uint32_t tex_wall(int tile, float u, float z, float fu, float fz, int anim)
@@ -546,6 +565,13 @@ static uint32_t tex_floor(const Frame *F, float wx, float wy, float fpx, float f
     } else if (t == T_CLAMP) {
         return tex_clamp(g, cx, cy, fx, fy, fp);
     }
+    if (t == T_HEAVY) { /* a square plate in a dark frame, as wide as the cell: it wants a cube, and a big one */
+        float e = fmaxf(fabsf(fx - 0.5f), fabsf(fy - 0.5f));
+        uint32_t lit = (game_button_down(g, cx, cy) ? 0x00D75Fu : BTN_UP[0]) | EMIT;
+        if (e > 0.45f || (e > 0.28f && e < 0.33f))
+            return 0x303030u;
+        return e > 0.33f || e < 0.10f ? lit : 0x9E9E9Eu;
+    }
     int btn = tile_button(t);
     if (btn >= 0) { /* the ring keeps the colour of its doors, the middle turns green under a weight */
         float d = hypotf(fx - 0.5f, fy - 0.5f);
@@ -653,6 +679,8 @@ static uint32_t tex_box(const Box *b, int face, float p, float q)
             return 0x444444u;
         return 0x949494u;
     }
+    case BX_PCUBE:
+        return pcube_face(p, q);
     case BX_HEAD: /* helmet: a glowing visor that wraps round to the sides, a stripe over the top */
         if (lid)
             return fabsf(q - 0.5f) < 0.16f ? f->left : f->helmet;
@@ -807,13 +835,36 @@ static uint32_t box3_colour(const Box *b, const float o[3], const float d[3], fl
 
 static uint32_t trace3(const Frame *F, float o[3], float d[3], float dist, int depth);
 
+/* (p,q) on a side of a cube, both 0..1: where that is in the rift there, as for rift_rim
+ * ((distance from the middle / radius) squared) */
+static inline float cube_rift_e(float p, float q)
+{
+    float eu = (p - 0.5f) * (2.0f / RIFT_CUBE_A), ez = (q - 0.5f) * (2.0f / RIFT_CUBE_ZR);
+    return eu * eu + ez * ez;
+}
+
+/* which side of a box a ray entered (see box3), and where on it */
+static int box3_face(const Box *b, const float o[3], const float d[3], float t, int axis, float *p, float *q)
+{
+    float rx = o[0] + d[0] * t - b->x, ry = o[1] + d[1] * t - b->y, z = o[2] + d[2] * t;
+    float lx = b->c * rx + b->s * ry, ly = -b->s * rx + b->c * ry;
+    float ldx = b->c * d[0] + b->s * d[1], ldy = -b->s * d[0] + b->c * d[1];
+    *q = (b->z1 - z) / (b->z1 - b->z0);
+    if (axis == 0) {
+        *p = (ly + b->ry) * (0.5f / b->ry);
+        return ldx < 0.0f ? FACE_FRONT : FACE_BACK;
+    }
+    *p = (lx + b->rx) * (0.5f / b->rx);
+    return axis == 1 ? (ldy < 0.0f ? FACE_RIGHT : FACE_LEFT) : (d[2] < 0.0f ? FACE_TOP : FACE_BOTTOM);
+}
+
 /* A sample that went into rift k at o (along d, dist so far): what it sees
  * out of the other end.  o and d are used up. */
 static uint32_t rift_view(const Frame *F, int k, float o[3], float d[3], float dist, int depth)
 {
     float c[3], n[3], up[3], r[3];
     game_portal_xform3(F->g, k, o, d);
-    game_rift_frame(&F->g->p[k ^ 1], c, n, up, r);
+    game_rift_frame(F->g, &F->g->p[k ^ 1], c, n, up, r);
     for (int i = 0; i < 3; i++)
         o[i] += n[i] * 1e-3f;
     return trace3(F, o, d, dist, depth + 1);
@@ -889,8 +940,18 @@ static uint32_t trace3(const Frame *F, float o[3], float d[3], float dist, int d
                 break;
             }
         }
-        if (!hit && tb < tz)
+        if (!hit && tb < tz) {
+            float fp, fq;
+            int rk = F->box[bi].kind == BX_PCUBE ? F->box_rift[bi][box3_face(&F->box[bi], o, d, tb, bax, &fp, &fq)] : -1;
+            float e = rk >= 0 ? cube_rift_e(fp, fq) : 2.0f;
+            if (e < 1.0f && F->link[rk]) { /* a rift on that side of the cube: look through */
+                float p[3] = { o[0] + d[0] * tb, o[1] + d[1] * tb, o[2] + d[2] * tb };
+                return rift_view(F, rk, p, d, dist + tb, depth);
+            }
+            if (e < 1.38f)
+                return fog(rift_rim(F, rk, e) & 0xFFFFFFu, dist + tb);
             return fog(box3_colour(&F->box[bi], o, d, tb, bax), dist + tb);
+        }
         if (!hit && t > 1e29f)
             break;
         float hx = o[0] + d[0] * t, hy = o[1] + d[1] * t, hz = o[2] + d[2] * t, fp = (dist + t) / FOCAL;
@@ -1121,8 +1182,20 @@ static void render_column(const Frame *F, int x)
                 float T;
                 float zin = eye + k * Tin;
                 if (Tin > 0.03f && zin >= b->z0 && zin <= b->z1) {
+                    float q = (b->z1 - zin) / (b->z1 - b->z0);
+                    int rk = b->kind == BX_PCUBE ? F->box_rift[L->idx][face] : -1;
+                    float e = rk >= 0 ? cube_rift_e(su, q) : 2.0f;
                     T = Tin;
-                    c = tex_box(b, face, su, (b->z1 - zin) / (b->z1 - b->z0));
+                    if (e < 1.0f && F->link[rk]) { /* a rift on that side of the cube: what it sees out of its other end */
+                        float p[3] = { ox + dx * L->t, oy + dy * L->t, zin }, v[3] = { dx, dy, k };
+                        B[y * BW + x] = rift_view(F, rk, p, v, Tin * len, depth);
+                        open[y] = 0;
+                        nopen--;
+                        if (depth == 0)
+                            DZ[y * BW + x] = T;
+                        continue;
+                    }
+                    c = e < 1.38f ? rift_rim(F, rk, e) : tex_box(b, face, su, q);
                     c = (c & EMIT) ? (c & 0xFFFFFFu) : shade(c, b->light * face_l);
                 } else {
                     float zp = k < 0.0f ? b->z1 : b->z0; /* top when looking down on it, else the underside */
@@ -1247,7 +1320,7 @@ static void render_column(const Frame *F, int x)
                 if (pk >= 0) {
                     float eu = (u - 0.5f) / PORTAL_A, ez = (z - PORTAL_ZC) / PORTAL_ZR;
                     float e = eu * eu + ez * ez;
-                    if (e < 1.0f && F->link[pk] && g->p[pk ^ 1].nz) { /* comes out of a floor or a ceiling */
+                    if (e < 1.0f && F->link[pk] && rift_free(&g->p[pk ^ 1])) { /* comes out of a floor, a ceiling or a cube */
                         float p[3] = { hx, hy, z }, v[3] = { dx, dy, RK[y] };
                         c = rift_view(F, pk, p, v, wdist, depth);
                         goto put;
@@ -1653,11 +1726,26 @@ static void draw_minimap(const Game *g, int anim)
         for (int x = 0; x < g->lv.w; x++)
             MAPPX(x, y, map_color(g, x, y));
     for (int p = 0; p < MAX_PORTALS; p++)
-        if (g->p[p].on)
+        if (g->p[p].on && !g->p[p].cube)
             MAPPX(g->p[p].x, g->p[p].y, portal_rgb(p));
-    for (int i = 0; i < g->ncube; i++)
-        if (g->cube[i].alive)
-            MAPPX((int)g->cube[i].x, (int)g->cube[i].y, 0xD7AF87u);
+    for (int i = 0; i < g->ncube; i++) {
+        const Cube *c = &g->cube[i];
+        if (!c->alive)
+            continue;
+        if (c->persp) { /* the map shows how big it really is - also to whoever carries it and cannot see that */
+            float r = game_cube_r(c) * 1.4143f;
+            for (int y = (int)floorf(c->y - r); y <= (int)floorf(c->y + r); y++)
+                for (int x = (int)floorf(c->x - r); x <= (int)floorf(c->x + r); x++)
+                    if (x >= 0 && y >= 0 && x < g->lv.w && y < g->lv.h &&
+                        ((x == (int)floorf(c->x) && y == (int)floorf(c->y)) || game_cube_dist(c, (float)x + 0.5f, (float)y + 0.5f) <= 0.0f))
+                        MAPPX(x, y, 0xFFFFFFu);
+            for (int p = 0; p < MAX_PORTALS; p++) /* a rift on it: the middle of the cube in that rift's colour */
+                if (g->p[p].on && g->p[p].cube == i + 1 && c->x >= 0.0f && c->y >= 0.0f && c->x < (float)g->lv.w && c->y < (float)g->lv.h)
+                    MAPPX((int)c->x, (int)c->y, portal_rgb(p));
+            continue;
+        }
+        MAPPX((int)c->x, (int)c->y, 0xD7AF87u);
+    }
     int px = (int)floorf(g->px), py = (int)floorf(g->py);
     int fx = (int)floorf(g->px + cosf(g->yaw) * 1.2f), fy = (int)floorf(g->py + sinf(g->yaw) * 1.2f);
     if ((fx != px || fy != py) && fx >= 0 && fy >= 0 && fx < g->lv.w && fy < g->lv.h)
@@ -1919,6 +2007,7 @@ void view_render(const Game *g, int anim)
 
     Frame F;
     memset(&F, 0, sizeof F);
+    memset(F.box_rift, -1, sizeof F.box_rift);
     F.g = g;
     F.anim = anim;
     F.dirx = cosf(g->yaw);
@@ -1936,6 +2025,17 @@ void view_render(const Game *g, int anim)
         const Cube *c = &g->cube[i];
         if (!c->alive || F.nbox >= MAX_BOX)
             continue;
+        if (c->persp) { /* where it is and as big as it is, carried or not: that it looks the same is the point */
+            float r = game_cube_r(c);
+            for (int k = 0; k < MAX_PORTALS; k++) { /* the rifts on its sides */
+                const Portal *p = &g->p[k];
+                if (p->on && p->cube == i + 1)
+                    F.box_rift[F.nbox][p->nx > 0 ? FACE_FRONT : p->nx < 0 ? FACE_BACK : p->ny > 0 ? FACE_RIGHT : FACE_LEFT] = (int8_t)k;
+            }
+            F.box[F.nbox++] = (Box){ c->x, c->y, r, r, c->z, c->z + r * 2.0f, cosf(c->rot), sinf(c->rot),
+                                     lm_at(c->x, c->y), c->z > 0.7f ? 0.0f : r * 1.9f, BX_PCUBE, 0, false };
+            continue;
+        }
         if (c->held && i != g->held) { /* your partner carries it, in front of its chest */
             float r = CUBE_R * 0.75f;
             F.box[F.nbox++] = (Box){ c->x, c->y, r, r, g->peer.z + 0.22f, g->peer.z + 0.22f + r * 2.0f, cosf(g->peer.yaw),
@@ -1961,7 +2061,7 @@ void view_render(const Game *g, int anim)
             F.flat[F.nflat++] = k;
         if (p->on && DT.glow) {
             float c[3], n[3], up[3], r[3];
-            game_rift_frame(p, c, n, up, r);
+            game_rift_frame(g, p, c, n, up, r);
             uint32_t pc = portal_rgb(k);
             F.glow[k] = (Glow){ true, c[0] + n[0] * 0.25f, c[1] + n[1] * 0.25f, c[2] + n[2] * 0.12f, n[0], n[1], n[2],
                                 (int)((pc >> 16) & 255), (int)((pc >> 8) & 255), (int)(pc & 255) };
