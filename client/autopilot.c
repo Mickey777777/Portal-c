@@ -12,7 +12,7 @@
  *            in the log, and whoever runs it resizes the terminal (tests/coop_e2e.py)
  *   b        wait until the halves of the bridge have met
  *   v        wait until the partner has the picture of an eye plate in view
- *   c X Y    wait until a cube lies near (X,Y), carried by nobody
+ *   c X Y    wait until a cube is near (X,Y), on the floor or in the air, carried by nobody
  * PORTAL_C_AUTOLOG names a file that gets a line per cleared chamber.
  */
 #include "autopilot.h"
@@ -128,7 +128,7 @@ void auto_step(Autopilot *ap, const Game *g, TickInput *in, bool *restart)
         case 'c':
             for (int i = 0; i < g->ncube; i++) {
                 const Cube *c = &g->cube[i];
-                next |= c->alive && !c->held && c->z < 0.05f && hypotf(c->x - ap->a, c->y - ap->b) < 1.0f;
+                next |= c->alive && !c->held && hypotf(c->x - ap->a, c->y - ap->b) < 1.0f;
             }
             break;
         case 's':
