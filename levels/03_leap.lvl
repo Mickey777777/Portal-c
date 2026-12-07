@@ -1,5 +1,6 @@
 name: Leap
 hint: Space jumps one acid tile. Yellow launch pads throw you much further.
+pad_hint: A jumps one acid tile. Yellow launch pads throw you much further.
 par: 15
 face: E
 map:

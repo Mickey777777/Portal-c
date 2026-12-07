@@ -10,6 +10,7 @@
 typedef struct {
     const LibraryPage *page;
     LibraryCard card;
+    bool gamepad;
     int loaded, map_w, map_h;
     uint32_t *pixels;
 } Library;
@@ -234,9 +235,10 @@ static UiRows draw_library(const UiList *list, int first, void *arg)
     Library *view = arg;
     const LibraryPage *page = view->page;
     int index = list->n ? list->sel : -1;
-    if (view->loaded != index || list->tick) {
+    if (view->loaded != index || list->tick || view->gamepad != input_using_gamepad()) {
         view->card = (LibraryCard){0};
         view->loaded = index;
+        view->gamepad = input_using_gamepad();
         view->map_w = 0;
         if (index >= 0) {
             snprintf(view->card.title, sizeof view->card.title, "%s", list->items[index].label);
@@ -250,9 +252,10 @@ static UiRows draw_library(const UiList *list, int first, void *arg)
     }
     const UiItem *item = index >= 0 ? &list->items[index] : NULL;
     char notice[88];
-    const char *footer = item ? list->footer : "Esc  Back";
+    const char *footer = item ? ui_hint(list->footer, list->pad_footer) : ui_hint("Esc  Back", "Start  Back");
     if (item && item->locked) {
-        snprintf(notice, sizeof notice, scr_w >= 46 ? "Clear chamber %02d to unlock    Esc  Back" : "Locked / clear %02d", index);
+        snprintf(notice, sizeof notice, scr_w >= 46 ? "Clear chamber %02d to unlock    %s" : "Locked / clear %02d",
+                 index, ui_hint("Esc  Back", "Start  Back"));
         footer = notice;
     }
     MenuFrame f = menu_frame(list->title, list->subtitle, footer);

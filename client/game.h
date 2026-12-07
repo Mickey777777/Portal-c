@@ -94,7 +94,7 @@ static inline int tile_door(int t)
 
 typedef struct {
     char name[64];
-    char hint[192];
+    char hint[192], pad_hint[192];
     int par;   /* seconds */
     int w, h;
     uint8_t t[LV_MAX_H][LV_MAX_W];

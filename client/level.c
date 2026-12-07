@@ -3,6 +3,7 @@
  *
  *   name: First Rift
  *   hint: one line of help shown in the HUD
+ *   pad_hint: optional wording for that hint when playing with a controller
  *   par: 20
  *   face: E            which way the player looks at the start (E S W N)
  *   face2: W           the same for the second player of a co-op chamber
@@ -126,6 +127,8 @@ int level_parse(const char *text, size_t len, Level *lv, char *err, size_t errca
                 copy_trim(lv->name, sizeof lv->name, p + 5, ll - 5);
             else if (key_is(p, ll, "hint:"))
                 copy_trim(lv->hint, sizeof lv->hint, p + 5, ll - 5);
+            else if (key_is(p, ll, "pad_hint:"))
+                copy_trim(lv->pad_hint, sizeof lv->pad_hint, p + 9, ll - 9);
             else if (key_is(p, ll, "par:")) {
                 char tmp[16];
                 copy_trim(tmp, sizeof tmp, p + 4, ll - 4);
@@ -203,6 +206,12 @@ size_t level_serialize(const Level *lv, char *buf, size_t cap)
     if (k < 0 || (size_t)k >= cap)
         return 0;
     n = (size_t)k;
+    if (lv->pad_hint[0]) {
+        k = snprintf(buf + n, cap - n, "pad_hint: %s\n", lv->pad_hint);
+        if (k < 0 || (size_t)k >= cap - n)
+            return 0;
+        n += (size_t)k;
+    }
     if (lv->two) {
         k = snprintf(buf + n, cap - n, "face2: %c\n", FACE_CHARS[lv->tface & 3]);
         if (k < 0 || (size_t)k >= cap - n)

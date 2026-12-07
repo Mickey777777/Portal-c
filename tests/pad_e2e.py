@@ -309,9 +309,9 @@ def test_campaign_clear(directory):
     levels.mkdir()
     for index, name in enumerate(("First chamber", "Second chamber"), 1):
         (levels / ("%02d.lvl" % index)).write_text(
-            "name: %s\nface: E\nmap:\n######\n#S..E#\n######\n" % name)
+            "name: %s\nhint: Keyboard test hint\npad_hint: Controller test hint\nface: E\nmap:\n######\n#S..E#\n######\n" % name)
     pad = Device(directory, "js-pad")
-    t = Terminal(directory, args=["--levels", str(levels)], extra={"PORTAL_C_JOYSTICK": pad.path})
+    t = Terminal(directory, mouse=True, args=["--levels", str(levels)], extra={"PORTAL_C_JOYSTICK": pad.path})
 
     def expect(text):
         t.until(lambda: any(text in "".join(cell[0] for cell in row) for row in t.screen.cells),
@@ -322,15 +322,45 @@ def test_campaign_clear(directory):
 
     try:
         t.screen = Model("all")
-        expect("Campaign")
+        expect("W/S")
+        pad.report(t, js(JS_BUTTON, 4, 1))
+        expect("A  Select")
+        t.send(b"\x1b[I\x1b[105;1:3u")  # terminal focus and a keyboard release
+        t.delay(0.15)
+        expect("A  Select")
+        t.send(b"i")  # no menu action; change only the active controls
+        expect("W/S")
+        pad.report(t, js(JS_BUTTON, 4, 0))
+        t.delay(0.15)
+        expect("W/S")
         press_a()
         expect("CHAMBERS")
+        expect("A  Play")
+        expect("Controller test hint")
+        t.send(b"\x1b[<35;2;2M")  # mouse motion switches the unchanged selection's hints
+        expect("Enter  Play")
+        expect("Keyboard test hint")
         press_a()
-        for name, action in (("First chamber", "next level"), ("Second chamber", "watch replay")):
+        for name, action in (("First chamber", "next level"), ("Second chamber", "menu")):
             expect(name)
+            expect(" LB  RB ")
+            assert not any("Controller test hint" in "".join(cell[0] for cell in row) for row in t.screen.cells), \
+                "level hints belong in the chamber list"
+            if name == "First chamber":
+                pad.report(t, js(JS_BUTTON, 7, 1) + js(JS_BUTTON, 7, 0))
+                expect("Start resume")
+                t.send(b"i")
+                expect("Esc resume")
+                pad.report(t, js(JS_BUTTON, 7, 1) + js(JS_BUTTON, 7, 0))
+                expect(" LB  RB ")
             pad.report(t, js(JS_AXIS, 1, -FULL))
             expect("CHAMBER CLEAR")
-            expect(action)
+            expect("[A] " + action)
+            t.send(b"i")  # an inactive action on the result screen
+            expect("[Enter] " + action)
+            expect("[V] watch replay")
+            pad.report(t, js(JS_BUTTON, 4, 1) + js(JS_BUTTON, 4, 0))
+            expect("[A] " + action)
             pad.report(t, js(JS_AXIS, 1, 0))
             press_a()
         expect("CHAMBERS")

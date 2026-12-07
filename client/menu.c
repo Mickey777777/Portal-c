@@ -146,7 +146,8 @@ static void custom_menu(void)
         snprintf(sub, sizeof sub, "%d saved", n);
         UiList L = { .title = "CUSTOM LEVELS & EDITOR", .subtitle = sub, .items = items,
                      .n = total, .sel = sel, .keys = "ed",
-                     .footer = "Enter open   E edit   D delete   Esc back" };
+                     .footer = "Enter open   E edit   D delete   Esc back",
+                     .pad_footer = "D-pad move   A open   Y edit   Start back" };
         LibraryPage page = { .kind = LIB_CUSTOM, .heading = "LEVELS", .column = "MODE",
                              .inspect = custom_card, .data = ents };
         int s = library_select(&L, &page);
@@ -222,7 +223,8 @@ static void replay_card(LibraryCard *card, int i, const UiList *list, void *arg)
     Replay rp;
     if (rp_open(file->path, &rp) < 0) {
         snprintf(card->status, sizeof card->status, "Damaged recording");
-        snprintf(card->note, sizeof card->note, "Press D to delete this replay.");
+        snprintf(card->note, sizeof card->note, "%s",
+                 ui_hint("Press D to delete this replay.", "Use the keyboard to delete this replay (D)."));
         card->caption = "Playback unavailable";
         return;
     }
@@ -236,8 +238,8 @@ static void replay_card(LibraryCard *card, int i, const UiList *list, void *arg)
     card->label[1] = "PLAYER";
     snprintf(card->value[1], sizeof card->value[1], "%.24s", rp.hdr->player);
     if (card->has_map)
-        snprintf(card->note, sizeof card->note, "%u shots   %u deaths   %u coins   |   Space pause   +/- speed",
-                 rp.hdr->shots, rp.hdr->deaths, rp.hdr->coins);
+        snprintf(card->note, sizeof card->note, "%u shots   %u deaths   %u coins   |   %s",
+                 rp.hdr->shots, rp.hdr->deaths, rp.hdr->coins, ui_hint("Space pause   +/- speed", "A pause   Back restart"));
     else {
         card->caption = "Map unavailable";
         snprintf(card->note, sizeof card->note, "%s", err);
@@ -294,7 +296,8 @@ static void replays_menu(void)
         char sub[64];
         snprintf(sub, sizeof sub, "%d recording%s", n, n == 1 ? "" : "s");
         UiList L = { .title = "REPLAYS", .subtitle = sub, .items = items, .n = n, .sel = sel,
-                     .keys = "d", .footer = "Enter watch   D delete   Esc back" };
+                     .keys = "d", .footer = "Enter watch   D delete   Esc back",
+                     .pad_footer = "D-pad move   A watch   Start back" };
         LibraryPage page = { .kind = LIB_REPLAYS, .heading = "RECORDINGS", .column = "RUN",
                              .empty = "No replays yet", .empty_note = "Clear a solo chamber to save your run.",
                              .inspect = replay_card, .data = files };
@@ -385,7 +388,8 @@ static void records_menu(void)
     }
     char sub[64];
     snprintf(sub, sizeof sub, "%d chamber%s", n, n == 1 ? "" : "s");
-    UiList L = { .title = "RECORDS", .subtitle = sub, .items = items, .n = n, .footer = "W/S move   Esc back" };
+    UiList L = { .title = "RECORDS", .subtitle = sub, .items = items, .n = n, .footer = "W/S move   Esc back",
+                 .pad_footer = "D-pad move   Start back" };
     LibraryPage page = { .kind = LIB_RECORDS, .heading = "CHAMBERS", .column = "BEST TIME",
                          .empty = "No records yet", .empty_note = "Play a chamber to log your first attempt.",
                          .inspect = record_card, .data = recs };

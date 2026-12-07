@@ -147,7 +147,7 @@ static int g_hud_fps;
  * terminal reports no key releases. */
 static void hud_stop(int room)
 {
-    if (room >= 20 && input_key_release_status() == KEY_RELEASE_UNCONFIRMED)
+    if (!input_using_gamepad() && room >= 20 && input_key_release_status() == KEY_RELEASE_UNCONFIRMED)
         scr_text(1, scr_h - 1, "B stop", C_GOLD, C_PANEL, AT_BOLD);
 }
 
@@ -177,13 +177,13 @@ static void draw_hud(const Game *g, const PlayOpts *o, const CoopHud *ch, int sp
         snprintf(line, sizeof line, "%s", tbuf);
     if (utf8_len(line) <= room)
         scr_text(scr_w - utf8_len(line) - 9, 0, line, C_TEXT, C_PANEL, 0);
-    scr_text(scr_w - 8, 0, " Z ", 231, g->p[0].on ? C_BLUE : 240, AT_BOLD);
-    scr_text(scr_w - 4, 0, " X ", 231, g->p[1].on ? C_ORANGE : 240, AT_BOLD);
+    scr_text(scr_w - 8, 0, ui_hint(" Z ", " LB "), 231, g->p[0].on ? C_BLUE : 240, AT_BOLD);
+    scr_text(scr_w - 4, 0, ui_hint(" X ", " RB "), 231, g->p[1].on ? C_ORANGE : 240, AT_BOLD);
 
     scr_fill(0, scr_h - 1, scr_w, 1, ' ', C_DIM, C_PANEL);
     if (o->mode == PM_REPLAY) {
-        snprintf(line, sizeof line, " REPLAY  %s  x%d   Space pause   +/- speed   R restart   Esc exit",
-                 o->replay->hdr->player, speed);
+        snprintf(line, sizeof line, " REPLAY  %s  x%d   %s", o->replay->hdr->player, speed,
+                 ui_hint("Space pause   +/- speed   R restart   Esc exit", "A pause   Back restart   Start exit"));
         scr_text(0, scr_h - 1, line, C_GOLD, C_PANEL, AT_BOLD);
     } else if (ch) { /* your partner on the right */
         const char *what = ch->lost ? "connection lost" : !g->peer.on ? "connecting..." : g->peer.dead ? "dissolved"
@@ -244,7 +244,7 @@ static void overlay_lines(const char *title, const char *const *lines, int n, ui
     }
 }
 
-static const char *HELP_LINES[] = {
+static const char *const KEYBOARD_HELP[] = {
     "!Move           W A S D",
     "~No key releases: combine WASD; B / Backspace stops immediately.",
     "!Look           arrow keys  or  J L (turn) I K (up/down)",
@@ -255,8 +255,17 @@ static const char *HELP_LINES[] = {
     "!Grab / drop    E  (or F, middle click)  Clear rifts   C",
     "!Restart        R      Minimap  M      Pause  Esc",
     "!Co-op          Q marks the spot you look at for your partner",
-    "~Gamepad: left stick walk/strafe, right stick turn, R3 clear rifts, Y grab.",
-    "~         LB/X fire blue, RB/B fire orange. A jumps or confirms a clear.",
+};
+
+static const char *const PAD_HELP[] = {
+    "!Move           left stick or D-pad       Look   right stick",
+    "!Jump           A                         Grab / drop   Y",
+    "!Fire blue      LB or X                   Fire orange   RB or B",
+    "!Clear rifts    right stick click (R3)    Pause   Start",
+    "!Retry          Back                      Continue after a clear   A",
+};
+
+static const char *const CHAMBER_HELP[] = {
     "",
     "Rifts stick to WHITE panels only - dark metal makes them fizzle.",
     "Look through a rift to see where it leads. Walk in to go there.",
@@ -278,14 +287,28 @@ static const char *HELP_LINES[] = {
     "one and goes where the cube goes - also while your partner carries it.",
 };
 
+static const char *const *help_lines(int *n)
+{
+    static const char *lines[(sizeof KEYBOARD_HELP + sizeof PAD_HELP + sizeof CHAMBER_HELP) / sizeof *CHAMBER_HELP];
+    bool pad = input_using_gamepad();
+    size_t controls = pad ? sizeof PAD_HELP : sizeof KEYBOARD_HELP;
+    memcpy(lines, pad ? PAD_HELP : KEYBOARD_HELP, controls);
+    memcpy(lines + controls / sizeof *lines, CHAMBER_HELP, sizeof CHAMBER_HELP);
+    *n = (int)((controls + sizeof CHAMBER_HELP) / sizeof *lines);
+    return lines;
+}
+
 void play_help(void)
 {
-    ui_guide("HOW TO PLAY", HELP_LINES, (int)(sizeof HELP_LINES / sizeof *HELP_LINES));
+    ui_guide("HOW TO PLAY", help_lines);
 }
 
 static void draw_menu(const char *title, const char *const *items, int n, int sel)
 {
-    int w = utf8_len(title) + 8 > 30 ? utf8_len(title) + 8 : 30, h = n + 4;
+    const char *footer = ui_hint("W/S move   Enter select   Esc resume", "D-pad move   A select   Start resume");
+    int w = utf8_len(footer) + 4, h = n + 5;
+    if (w < utf8_len(title) + 4)
+        w = utf8_len(title) + 4;
     int x = (scr_w - w) / 2, y = (scr_h - h) / 2;
     ui_panel(x, y, w, h, title, C_ORANGE2);
     for (int i = 0; i < n; i++) {
@@ -295,6 +318,7 @@ static void draw_menu(const char *title, const char *const *items, int n, int se
             scr_put(x + 2, y + 2 + i, glyph(0x25B6, '>'), INK, bg, AT_BOLD);
         scr_text(x + 4, y + 2 + i, items[i], i == sel ? INK : PAPER, bg, i == sel ? AT_BOLD : 0);
     }
+    scr_text(x + 2, y + h - 2, footer, MUTED, SLATE, 0);
 }
 
 /* ---- the squeezed window ------------------------------------------------------------
@@ -434,16 +458,19 @@ static void draw_win(const PlayOpts *o, const Game *g, const WinInfo *wi, bool r
         }
     }
     snprintf(l[n++], 96, " ");
+    const char *confirm = ui_hint("Enter", "A"), *retry = ui_hint("R", "Back"), *leave = ui_hint("Esc", "Start");
     if (ch && ch->lost)
-        snprintf(l[n++], 96, "~%.20s has left.   [Enter / Pad A] back to the menu", ch->name);
+        snprintf(l[n++], 96, "~%.20s has left.   [%s] back to the menu", ch->name, confirm);
     else if (ch && ch->host)
-        snprintf(l[n++], 96, "~[Enter / Pad A] %s   [R] play it again   [Esc] leave", o->has_next ? "next chamber" : "finish");
+        snprintf(l[n++], 96, "~[%s] %s   [%s] play it again   [%s] leave", confirm,
+                 o->has_next ? "next chamber" : "finish", retry, leave);
     else if (ch)
-        snprintf(l[n++], 96, "~%.20s decides what comes next ...   [R] play it again   [Esc] leave", ch->name);
+        snprintf(l[n++], 96, "~%.20s decides what comes next ...   [%s] play it again   [%s] leave", ch->name, retry, leave);
     else if (o->mode == PM_NORMAL)
-        snprintf(l[n++], 96, "~[Enter / Pad A] %s  [R] retry  [V] watch replay  [Esc] menu", o->has_next ? "next level" : "menu");
+        snprintf(l[n++], 96, "~[%s] %s  [%s] retry%s  [%s] menu", confirm, o->has_next ? "next level" : "menu",
+                 retry, ui_hint("  [V] watch replay", ""), leave);
     else
-        snprintf(l[n++], 96, "~[Enter / Pad A] continue   [R] %s", o->mode == PM_REPLAY ? "watch again" : "play again");
+        snprintf(l[n++], 96, "~[%s] continue   [%s] %s", confirm, retry, o->mode == PM_REPLAY ? "watch again" : "play again");
     for (int i = 0; i < n; i++)
         lines[i] = l[i];
     overlay_lines(o->mode == PM_REPLAY ? "REPLAY" : ch && !o->has_next ? "YOU ESCAPED TOGETHER" : "CHAMBER CLEAR", lines, n,
@@ -1076,19 +1103,22 @@ PlayResult play_level(const PlayOpts *o)
             draw_big(4, scr_w / 2 + 1, scr_h / 2 - 3, C_GOOD);
         }
         if (o->mode == PM_REPLAY && paused)
-            scr_textc(scr_h / 2, "  PAUSED - Space to resume  ", 231, C_SEL, AT_BOLD);
+            scr_textc(scr_h / 2, ui_hint("  PAUSED - Space to resume  ", "  PAUSED - A to resume  "), 231, C_SEL, AT_BOLD);
         if (st == ST_WON)
             draw_win(o, g, &wi, replay_ended, coop ? &ch : NULL);
         if (ch.lost && st != ST_WON) {
             char who[96];
             snprintf(who, sizeof who, "!%s is gone - the connection ended.", ch.name);
-            const char *gone[] = { who, "Nobody escapes alone.", " ", "~[Enter / Pad A] back to the menu" };
+            const char *gone[] = { who, "Nobody escapes alone.", " ", ui_hint("~[Enter] back to the menu", "~[A] back to the menu") };
             overlay_lines("PARTNER LOST", gone, 4, C_BAD);
         }
         if (paused && o->mode != PM_REPLAY && !help)
             draw_menu(coop ? "MENU (the chamber keeps running)" : "PAUSED", menu, menu_len, psel);
-        if (help)
-            overlay_lines("HOW TO PLAY", HELP_LINES, (int)(sizeof HELP_LINES / sizeof *HELP_LINES), C_BLUE2);
+        if (help) {
+            int n;
+            const char *const *lines = help_lines(&n);
+            overlay_lines("HOW TO PLAY", lines, n, C_BLUE2);
+        }
         scr_flush();
         bytes_sec += term_frame_bytes();
     }
