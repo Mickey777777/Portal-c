@@ -11,6 +11,7 @@
  *            edge of a window, so it asks for that with a line "squeeze CHAMBER PCT"
  *            in the log, and whoever runs it resizes the terminal (tests/coop_e2e.py)
  *   b        wait until the halves of the bridge have met
+ *   c X Y    wait until a cube is near (X,Y), on the floor or in the air, carried by nobody
  * PORTAL_C_AUTOLOG names a file that gets a line per cleared chamber.
  */
 #include "autopilot.h"
@@ -69,7 +70,7 @@ void auto_step(Autopilot *ap, const Game *g, TickInput *in, bool *restart)
                 return;
             }
             ap->op = w[0];
-            if (strchr("gGJna", ap->op)) {
+            if (strchr("gGJnac", ap->op)) {
                 x = strtok_r(NULL, " ", &ap->save);
                 y = strtok_r(NULL, " ", &ap->save);
             } else if (strchr("tfwds", ap->op)) {
@@ -122,6 +123,12 @@ void auto_step(Autopilot *ap, const Game *g, TickInput *in, bool *restart)
         case 'd': next = (game_door_mask(g) & (int)ap->a) == (int)ap->a; break;
         case 'p': next = game_linked(g, 2); break;
         case 'b': next = g->bridge >= 1.0f; break;
+        case 'c':
+            for (int i = 0; i < g->ncube; i++) {
+                const Cube *c = &g->cube[i];
+                next |= c->alive && !c->held && hypotf(c->x - ap->a, c->y - ap->b) < 1.0f;
+            }
+            break;
         case 's':
             if (ap->fresh)
                 auto_log("squeeze %d %d\n", ap->chamber + 1, (int)ap->a);

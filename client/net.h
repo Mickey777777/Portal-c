@@ -8,7 +8,7 @@
 #include "proto.h"
 #include <pthread.h>
 
-#define NET_VERSION      5 /* v5: rifts on floors and ceilings */
+#define NET_VERSION      11 /* v11: perspective cubes (a cube in a snapshot has a size) and rifts on their sides */
 #define NET_MAX_EVENTS   32
 
 /* things that happen once (snapshots are sent over and over instead) */

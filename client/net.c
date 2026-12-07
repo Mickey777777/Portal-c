@@ -12,7 +12,7 @@
  *   LEVEL   round:1 index:1 total:1 idlen:1 id text    host -> guest
  *   READY                                     guest -> host once the level is parsed
  *   GO                                        host -> guest, both start the countdown
- *   SNAP    round:1 + body, rifts, squeeze, cubes   ~30 times a second (see pack_snap)
+ *   SNAP    round:1 + body, rifts, squeeze, cubes (with their sizes)   ~30 times a second (see pack_snap)
  *   COIN    round:1 x:1 y:1                   a coin was picked up
  *   PING    round:1 x:4 y:4 z:4               "look here"
  *   RESTART round:1                           start this chamber again, as round N
@@ -54,7 +54,7 @@
 enum { M_HELLO = 1, M_LEVEL, M_READY, M_GO, M_SNAP, M_COIN, M_PING, M_RESTART, M_FINISH, M_ECHO, M_ECHO_R, M_BYE };
 
 #define SNAP_HEAD   30    /* bytes before the cubes */
-#define SNAP_CUBE   16
+#define SNAP_CUBE   20
 #define SNAP_MAX    (SNAP_HEAD + MAX_CUBES * SNAP_CUBE)
 #define QUEUE_LIMIT 32768 /* unsent bytes above which snapshots are skipped */
 
@@ -130,7 +130,7 @@ static size_t pack_snap(uint8_t *b, uint8_t round, const CoopSnap *s)
     putf(b + 10, s->y);
     putf(b + 14, s->z);
     put32(b + 18, (uint32_t)(int32_t)lroundf(s->yaw * 10000.0f));
-    for (int k = 0; k < 2; k++) { /* on:1 top:2 face:3 (0..3 a wall's normal, 4 floor, 5 ceiling), x, y */
+    for (int k = 0; k < 2; k++) { /* on:1 top:2 face:3 (0..3 a wall's normal, 4 floor, 5 ceiling, 6 on a cube), x, y */
         const Portal *p = &s->p[k];
         uint8_t *q = b + 22 + k * 3;
         int face = p->nz > 0 ? 4 : p->nz < 0 ? 5 : 0, top = 0;
@@ -140,9 +140,9 @@ static size_t pack_snap(uint8_t *b, uint8_t round, const CoopSnap *s)
             if (DIRS[d][0] == p->ux && DIRS[d][1] == p->uy)
                 top = d;
         }
-        q[0] = (uint8_t)((p->on ? 0x80 : 0) | top << 3 | face);
-        q[1] = (uint8_t)p->x;
-        q[2] = (uint8_t)p->y;
+        q[0] = (uint8_t)((p->on ? 0x80 : 0) | top << 3 | (p->cube ? 6 : face));
+        q[1] = (uint8_t)(p->cube ? p->cube - 1 : p->x); /* on a cube: the cube, and the side (as a wall's normal) */
+        q[2] = (uint8_t)(p->cube ? face : p->y);
     }
     int nc = s->ncube < MAX_CUBES ? s->ncube : MAX_CUBES;
     b[28] = (uint8_t)nc;
@@ -156,6 +156,8 @@ static size_t pack_snap(uint8_t *b, uint8_t round, const CoopSnap *s)
         putf(q + 4, c->x);
         putf(q + 8, c->y);
         putf(q + 12, c->z);
+        put16(q + 16, (uint16_t)lroundf(fminf(fmaxf(c->size, 0.0f), 60.0f) * 1000.0f)); /* a perspective cube's size ... */
+        put16(q + 18, (uint16_t)(int16_t)lroundf(atan2f(sinf(c->rot), cosf(c->rot)) * 10000.0f)); /* ... and turn */
     }
     return SNAP_HEAD + (size_t)nc * SNAP_CUBE;
 }
@@ -177,16 +179,20 @@ static bool unpack_snap(const uint8_t *b, size_t len, uint8_t *round, CoopSnap *
         const uint8_t *q = b + 22 + k * 3;
         int face = q[0] & 7, top = (q[0] >> 3) & 3;
         if (face < 4)
-            s->p[k] = (Portal){ (q[0] & 0x80) != 0, q[1], q[2], DIRS[face][0], DIRS[face][1], 0, 0, 0 };
-        else /* face 6 and 7 are not faces: coop_apply turns such a rift off */
+            s->p[k] = (Portal){ (q[0] & 0x80) != 0, q[1], q[2], DIRS[face][0], DIRS[face][1], 0, 0, 0, 0 };
+        else if (face == 6) /* on a perspective cube: which cube, and which of its four sides */
+            s->p[k] = (Portal){ (q[0] & 0x80) != 0, RIFT_NO_CELL, RIFT_NO_CELL, DIRS[q[2] & 3][0], DIRS[q[2] & 3][1], 0, 0, 0,
+                                q[1] + 1 };
+        else /* face 7 is not a face: coop_apply turns such a rift off */
             s->p[k] = (Portal){ (q[0] & 0x80) != 0, q[1], q[2], 0, 0, face == 4 ? 1 : face == 5 ? -1 : 0,
-                                DIRS[top][0], DIRS[top][1] };
+                                DIRS[top][0], DIRS[top][1], 0 };
     }
     s->ncube = b[28];
     s->squeeze = (float)b[29] / 255.0f;
     for (int i = 0; i < s->ncube; i++) {
         const uint8_t *q = b + SNAP_HEAD + i * SNAP_CUBE;
-        s->cube[i] = (CoopCube){ q[0], q[1], get16(q + 2), getf(q + 4), getf(q + 8), getf(q + 12) };
+        s->cube[i] = (CoopCube){ q[0], q[1], get16(q + 2), getf(q + 4), getf(q + 8), getf(q + 12),
+                                 (float)get16(q + 16) / 1000.0f, (float)(int16_t)get16(q + 18) / 10000.0f };
     }
     return true;
 }

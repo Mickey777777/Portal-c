@@ -89,10 +89,16 @@ int game_portal_face(const Game *g, int x, int y, int nx, int ny)
 {
     for (int k = 0; k < MAX_PORTALS; k++) {
         const Portal *p = &g->p[k];
-        if (p->on && p->x == x && p->y == y && p->nx == nx && p->ny == ny)
+        if (p->on && !p->cube && p->x == x && p->y == y && p->nx == nx && p->ny == ny)
             return k;
     }
     return -1;
+}
+
+/* the perspective cube a rift is on, or NULL */
+static const Cube *rift_cube(const Game *g, const Portal *p)
+{
+    return p->cube > 0 && p->cube <= g->ncube ? &g->cube[p->cube - 1] : NULL;
 }
 
 void game_face_center(const Portal *p, float *cx, float *cy)
@@ -142,9 +148,19 @@ void game_portal_xform(const Game *g, int from, float *x, float *y, float *dx, f
     }
 }
 
-void game_rift_frame(const Portal *p, float c[3], float n[3], float up[3], float right[3])
+void game_rift_frame(const Game *g, const Portal *p, float c[3], float n[3], float up[3], float right[3])
 {
-    if (p->nz) { /* lies on the floor (nz = 1) or the ceiling (nz = -1) of its cell */
+    const Cube *q = rift_cube(g, p);
+    if (q) { /* on a side of a cube: in the middle of that side, wherever the cube is right now */
+        float r = game_cube_r(q), co = cosf(q->rot), si = sinf(q->rot);
+        n[0] = (float)p->nx * co - (float)p->ny * si;
+        n[1] = (float)p->nx * si + (float)p->ny * co;
+        n[2] = 0.0f;
+        c[0] = q->x + n[0] * r;
+        c[1] = q->y + n[1] * r;
+        c[2] = q->z + r;
+        up[0] = up[1] = 0.0f;
+    } else if (p->nz) { /* lies on the floor (nz = 1) or the ceiling (nz = -1) of its cell */
         c[0] = (float)p->x + 0.5f;
         c[1] = (float)p->y + 0.5f;
         c[2] = p->nz > 0 ? 0.0f : WALL_H;
@@ -182,8 +198,8 @@ static void rift_map(const float na[3], const float ua[3], const float ra[3], co
 void game_portal_xform3(const Game *g, int from, float p[3], float d[3])
 {
     float ca[3], na[3], ua[3], ra[3], cb[3], nb[3], ub[3], rb[3];
-    game_rift_frame(&g->p[from], ca, na, ua, ra);
-    game_rift_frame(&g->p[from ^ 1], cb, nb, ub, rb);
+    game_rift_frame(g, &g->p[from], ca, na, ua, ra);
+    game_rift_frame(g, &g->p[from ^ 1], cb, nb, ub, rb);
     if (p) {
         float q[3] = { p[0] - ca[0], p[1] - ca[1], p[2] - ca[2] };
         rift_map(na, ua, ra, nb, ub, rb, q);
@@ -228,6 +244,41 @@ static int flat_rift(const Game *g, float x, float y, int nz)
 
 /* ---- collision ---------------------------------------------------------- */
 
+/* A crate is a circle to everything that bumps into it.  A perspective cube
+ * can be as wide as a room, so it is the square it looks like: how far (x,y)
+ * is from that square, 0 = under it. */
+float game_cube_dist(const Cube *c, float x, float y)
+{
+    float r = game_cube_r(c), co = cosf(c->rot), si = sinf(c->rot), dx = x - c->x, dy = y - c->y;
+    float lx = fabsf(dx * co + dy * si) - r, ly = fabsf(-dx * si + dy * co) - r;
+    if (lx < 0.0f)
+        lx = 0.0f;
+    if (ly < 0.0f)
+        ly = 0.0f;
+    return sqrtf(lx * lx + ly * ly);
+}
+
+/* The linked rift on a side of a cube that a player at (x,y), feet at z, stands
+ * in front of (inside: has just stepped through), or -1.  The player has to
+ * be between the two edges of that side and level with the rift. */
+static int cube_rift_at(const Game *g, float x, float y, float z, bool inside)
+{
+    for (int k = 0; k < MAX_PORTALS; k++) {
+        const Portal *p = &g->p[k];
+        const Cube *q = rift_cube(g, p);
+        if (!q || !game_linked(g, k) || !q->alive)
+            continue;
+        float c[3], n[3], up[3], r[3], half = game_cube_r(q);
+        game_rift_frame(g, p, c, n, up, r);
+        float s = (x - c[0]) * n[0] + (y - c[1]) * n[1], u = (x - c[0]) * r[0] + (y - c[1]) * r[1];
+        if (fabsf(u) > half - PLAYER_R + 0.02f || fabsf(z + EYE_H - c[2]) > RIFT_CUBE_ZR * half + 0.25f)
+            continue;
+        if (inside ? s < 0.0f && s > -fminf(half, 0.45f) : s > -0.05f && s < PLAYER_R + 0.05f)
+            return k;
+    }
+    return -1;
+}
+
 /* Does a circle at (x,y) overlap something solid?  *bx,*by = blocking cell
  * (or -1 when a cube blocks).  Rifts are only passable for the player. */
 static bool circle_hits(const Game *g, float x, float y, float r, int self_cube, bool player, int *bx, int *by)
@@ -250,8 +301,15 @@ static bool circle_hits(const Game *g, float x, float y, float r, int self_cube,
         const Cube *c = &g->cube[i];
         if (i == self_cube || !c->alive || c->held)
             continue;
+        if (c->persp && player) { /* one that hangs over your head or under your feet is not in your way; */
+            if (c->z > g->pz + 0.95f || c->z + 2.0f * game_cube_r(c) < g->pz)
+                continue;
+            int k = cube_rift_at(g, x, y, g->pz, false); /* nor is the side with a rift you are walking into */
+            if (k >= 0 && g->p[k].cube == i + 1)
+                continue;
+        }
         float dx = c->x - x, dy = c->y - y, rr = r + CUBE_R;
-        if (dx * dx + dy * dy < rr * rr) {
+        if (c->persp ? game_cube_dist(c, x, y) < r : dx * dx + dy * dy < rr * rr) {
             if (bx)
                 *bx = *by = -1;
             return true;
@@ -281,7 +339,8 @@ static void teleport3(Game *g, int from)
     game_portal_xform3(g, from, NULL, f);
     game_portal_xform3(g, from, NULL, u);
     float c[3], n[3], up[3], r[3];
-    game_rift_frame(b, c, n, up, r);
+    game_rift_frame(g, b, c, n, up, r);
+    bool fell = g->p[from].nz != 0; /* in through a floor or a ceiling */
     if (b->nz) { /* out of a floor or a ceiling: just clear of it, inside its rim */
         float ox = e[0] - c[0], oy = e[1] - c[1], o = sqrtf(ox * ox + oy * oy), lim = RIFT_R - PLAYER_R;
         if (o > lim) {
@@ -295,20 +354,25 @@ static void teleport3(Game *g, int from)
         if (hx * hx + hy * hy > 1e-6f)
             g->yaw = atan2f(hy, hx);
         g->pitch = fminf(fmaxf(asinf(fminf(fmaxf(f[2], -1.0f), 1.0f)), -PITCH_MAX), PITCH_MAX);
-    } else { /* out of a wall (so in through a floor or a ceiling): upright, facing the way you fly */
-        float w = (e[0] - c[0]) * r[0] + (e[1] - c[1]) * r[1], lim = 0.5f - PLAYER_R - 0.03f;
+    } else { /* out of a wall, or out of a side of a cube - which may hang in the air */
+        const Cube *q = rift_cube(g, b);
+        float w = (e[0] - c[0]) * r[0] + (e[1] - c[1]) * r[1], lim = fmaxf((q ? game_cube_r(q) : 0.5f) - PLAYER_R - 0.03f, 0.0f);
         w = fminf(fmaxf(w, -lim), lim);
         e[0] = c[0] + n[0] * 0.01f + r[0] * w;
         e[1] = c[1] + n[1] * 0.01f + r[1] * w;
         e[2] = fminf(fmaxf(e[2], EYE_H), Z_MAX + EYE_H);
         float out = v[0] * n[0] + v[1] * n[1];
-        if (out > 0.0f) { /* LIFT */
+        if (fell && out > 0.0f) { /* LIFT */
             for (int i = 0; i < 2; i++)
                 v[i] += (LIFT_C - 1.0f) * out * n[i];
             v[2] += LIFT_S * out;
         }
-        g->yaw = atan2f(n[1], n[0]);
-        g->pitch = 0.0f;
+        if (fell) { /* upright again, facing the way you fly */
+            g->yaw = atan2f(n[1], n[0]);
+            g->pitch = 0.0f;
+        } else if (f[0] * f[0] + f[1] * f[1] > 1e-6f) { /* walked in, walk out: the view turned with you, round the vertical */
+            g->yaw = atan2f(f[1], f[0]);
+        }
     }
     g->px = e[0];
     g->py = e[1];
@@ -325,6 +389,11 @@ static void teleport3(Game *g, int from)
  * 0 = no rift here, 1 = turned round the vertical, 2 = in three dimensions. */
 static int try_teleport(Game *g)
 {
+    int in = cube_rift_at(g, g->px, g->py, g->pz, true);
+    if (in >= 0) { /* stepped through a rift on a cube */
+        teleport3(g, in);
+        return 2;
+    }
     int cx = (int)floorf(g->px), cy = (int)floorf(g->py);
     if (!game_solid(g, cx, cy))
         return 0;
@@ -343,7 +412,7 @@ static int try_teleport(Game *g)
     }
     if (best < 0)
         return 0;
-    if (g->p[best ^ 1].nz) {
+    if (rift_free(&g->p[best ^ 1])) {
         teleport3(g, best);
         return 2;
     }
@@ -446,7 +515,10 @@ static void unstick(Game *g)
         return;
     static const float dirs[8][2] = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 },
                                       { .7f, .7f }, { -.7f, .7f }, { .7f, -.7f }, { -.7f, -.7f } };
-    for (float d = 0.05f; d < 0.8f; d += 0.05f)
+    bool wide = false; /* a perspective cube that came down on you can be much wider than a wall is thick */
+    for (int i = 0; i < g->ncube; i++)
+        wide |= g->cube[i].persp && g->cube[i].alive && !g->cube[i].held;
+    for (float d = 0.05f; d < (wide ? 3.2f : 0.8f); d += 0.05f)
         for (int i = 0; i < 8; i++) {
             float x = g->px + dirs[i][0] * d, y = g->py + dirs[i][1] * d;
             if (!circle_hits(g, x, y, PLAYER_R, -1, true, NULL, NULL)) {
@@ -461,15 +533,19 @@ static void unstick(Game *g)
 
 bool game_button_down(const Game *g, int x, int y)
 {
-    if (!g->dead && g->pz < 0.05f && (int)floorf(g->px) == x && (int)floorf(g->py) == y)
+    bool heavy = game_tile(g, x, y) == T_HEAVY; /* nobody is heavy enough for that one, and no crate */
+    if (!heavy && !g->dead && g->pz < 0.05f && (int)floorf(g->px) == x && (int)floorf(g->py) == y)
         return true;
     const Peer *q = &g->peer;
-    if (q->on && !q->dead && q->z < 0.05f && (int)floorf(q->x) == x && (int)floorf(q->y) == y)
+    if (!heavy && q->on && !q->dead && q->z < 0.05f && (int)floorf(q->x) == x && (int)floorf(q->y) == y)
         return true;
     for (int i = 0; i < g->ncube; i++) {
         const Cube *c = &g->cube[i];
-        if (c->alive && !c->held && c->z < 0.05f && (int)floorf(c->x) == x && (int)floorf(c->y) == y)
-            return true;
+        if (!c->alive || c->held || c->z >= 0.05f)
+            continue;
+        if (c->persp ? game_cube_dist(c, (float)x + 0.5f, (float)y + 0.5f) <= 0.0f && (!heavy || c->size >= HEAVY_SIZE)
+                     : !heavy && (int)floorf(c->x) == x && (int)floorf(c->y) == y)
+            return true; /* a perspective cube presses whatever button has its middle under it */
     }
     return false;
 }
@@ -504,7 +580,8 @@ static void update_doors(Game *g)
             if (g->peer.on && !g->peer.dead && overlaps_door(g, ch, g->peer.x, g->peer.y, PLAYER_R))
                 open = true;
             for (int i = 0; i < g->ncube && !open; i++)
-                if (g->cube[i].alive && !g->cube[i].held && overlaps_door(g, ch, g->cube[i].x, g->cube[i].y, CUBE_R))
+                if (g->cube[i].alive && !g->cube[i].held &&
+                    overlaps_door(g, ch, g->cube[i].x, g->cube[i].y, game_cube_r(&g->cube[i])))
                     open = true;
         }
         if (open != g->open[ch]) {
@@ -512,6 +589,19 @@ static void update_doors(Game *g)
             g->fx |= FX_DOOR;
         }
     }
+    bool light = false; /* a cube on a heavy button that it is too small for: worth a word, once */
+    for (int k = 0; k < g->nbtn && !light; k++) {
+        if (game_tile(g, g->btn_x[k], g->btn_y[k]) != T_HEAVY)
+            continue;
+        for (int i = 0; i < g->ncube; i++) {
+            const Cube *c = &g->cube[i];
+            light |= c->persp && c->alive && !c->held && c->z < 0.05f && c->size < HEAVY_SIZE &&
+                     game_cube_dist(c, (float)g->btn_x[k] + 0.5f, (float)g->btn_y[k] + 0.5f) <= 0.0f;
+        }
+    }
+    if (light && !g->light)
+        g->fx |= FX_LIGHT;
+    g->light = light;
 }
 
 /* ---- the squeezed window: clamp plates and bridges ----------------------------
@@ -611,8 +701,186 @@ void game_held_pos(const Game *g, float *x, float *y)
     *y = hy;
 }
 
+/* ---- perspective cubes ------------------------------------------------------------
+ * A perspective cube is carried by the eye, not by the hands.  The moment it
+ * is picked up, the size it has on the screen is noted (look = its half-width
+ * per unit of depth), and from then on it keeps that size on the screen: it
+ * sits on the line of sight, as far out as it can go before it touches a
+ * wall, the floor or the ceiling, and is as big as that distance makes it.
+ * To its carrier nothing ever changes - the cube is always in the middle of
+ * the view and always looks the same.  Everybody else sees it race across
+ * the room and swell or shrink.
+ *
+ * So: pick it up from afar (it looks small) and set it down at your feet, and
+ * it is small.  Pick it up close by (it looks big) and set it down across the
+ * room, and it is huge.  It can be picked up from any distance, by looking at
+ * it - but not through a grate, which no cube passes.
+ *
+ * The view is the sheared one the picture is drawn with (view.c): depth is
+ * measured along the floor, and looking up or down slants the line of sight
+ * by tan(pitch) per unit of depth.
+ */
+#define LOOK_MIN  0.02f
+#define LOOK_MAX  0.60f /* bigger than that and it would be all you see */
+#define HOLD_NEAR 0.30f /* a carried cube keeps this depth at least ... */
+#define HOLD_FAR  40.0f /* ... and this at most                           */
+#define HOLD_STEP 0.04f
+#define HOLD_GAP  0.012f /* it stops this far from what it would touch */
+
+/* does a square (half-width r, turned by co / si) at (x,y) reach into cell (cx,cy)? */
+static bool square_in_cell(float x, float y, float r, float co, float si, int cx, int cy)
+{
+    float dx = (float)cx + 0.5f - x, dy = (float)cy + 0.5f - y, k = fabsf(co) + fabsf(si);
+    if (fabsf(dx) >= 0.5f + r * k || fabsf(dy) >= 0.5f + r * k)
+        return false;
+    return fabsf(dx * co + dy * si) < r + 0.5f * k && fabsf(-dx * si + dy * co) < r + 0.5f * k;
+}
+
+/* Is there room for cube i with half-width r at (x,y)?  Walls, grates, closed
+ * doors and the other cubes are in its way.  Players are not: one who has
+ * just come out of a rift on the cube stands right in front of it, and must
+ * not push it away - it only cannot be set down on anybody (use_action). */
+static bool cube_fits(const Game *g, int i, float x, float y, float r, float rot)
+{
+    float co = cosf(rot), si = sinf(rot), reach = (r + HOLD_GAP) * 1.4143f;
+    for (int cy = (int)floorf(y - reach); cy <= (int)floorf(y + reach); cy++)
+        for (int cx = (int)floorf(x - reach); cx <= (int)floorf(x + reach); cx++)
+            if (game_solid(g, cx, cy) && square_in_cell(x, y, r + HOLD_GAP, co, si, cx, cy))
+                return false;
+    Cube me = { .x = x, .y = y, .persp = true, .size = (r + HOLD_GAP) / CUBE_R, .rot = rot };
+    for (int j = 0; j < g->ncube; j++) {
+        const Cube *o = &g->cube[j];
+        if (j != i && o->alive && !o->held && game_cube_dist(&me, o->x, o->y) < game_cube_r(o))
+            return false;
+    }
+    return true;
+}
+
+/* would the cube, set down where it is, stand on somebody whose feet are at z? */
+static bool cube_on_body(const Cube *c, float x, float y, float z)
+{
+    return game_cube_dist(c, x, y) < PLAYER_R + 0.02f && c->z < z + 0.95f && c->z + 2.0f * game_cube_r(c) > z;
+}
+
+/* The cube you carry: out along your line of sight until something stops it. */
+static void hold_persp(Game *g, int i)
+{
+    Cube *c = &g->cube[i];
+    float cy = cosf(g->yaw), sy = sinf(g->yaw), m = tanf(g->pitch), ez = g->pz + EYE_H, a = c->look;
+    float far = fminf(HOLD_FAR, CUBE_R * CUBE_SIZE_MAX / a), near = HOLD_NEAR;
+    if (a - m > 1e-4f) /* its underside comes down on the floor */
+        far = fminf(far, ez / (a - m));
+    if (a + m > 1e-4f) /* its top meets the ceiling */
+        far = fminf(far, (WALL_H - ez) / (a + m));
+    float t = fminf(near, far);
+    if (cube_fits(g, i, g->px + cy * t, g->py + sy * t, a * t, g->yaw)) {
+        while (t + HOLD_STEP <= far && cube_fits(g, i, g->px + cy * (t + HOLD_STEP), g->py + sy * (t + HOLD_STEP),
+                                                 a * (t + HOLD_STEP), g->yaw))
+            t += HOLD_STEP;
+        float lo = t, hi = fminf(t + HOLD_STEP, far); /* and the last bit of the way */
+        for (int n = 0; n < 6; n++) {
+            float mid = 0.5f * (lo + hi);
+            if (cube_fits(g, i, g->px + cy * mid, g->py + sy * mid, a * mid, g->yaw))
+                lo = mid;
+            else
+                hi = mid;
+        }
+        t = lo;
+    } else { /* you stand right in front of something: it comes closer, and gets smaller with it */
+        while (t > 0.06f && !cube_fits(g, i, g->px + cy * t, g->py + sy * t, a * t, g->yaw))
+            t -= HOLD_STEP;
+        if (t < 0.06f)
+            t = 0.06f;
+    }
+    float r = a * t;
+    if (r < CUBE_R * CUBE_SIZE_MIN) { /* as small as it gets: from here on this is how big it looks */
+        r = CUBE_R * CUBE_SIZE_MIN;
+        c->look = fminf(r / t, LOOK_MAX);
+    }
+    c->x = g->px + cy * t;
+    c->y = g->py + sy * t;
+    c->z = fminf(fmaxf(ez + m * t - r, 0.0f), WALL_H - 2.0f * r);
+    if (c->z < 0.03f)
+        c->z = 0.0f; /* as good as on the floor: on it (it does not fall any more, so nothing else would put it there) */
+    c->vz = 0.0f;
+    c->size = r / CUBE_R;
+    c->rot = g->yaw;
+}
+
+/* nothing solid for a cube between two points (the cell of the first one does not count) */
+static bool cube_way(const Game *g, float ax, float ay, float bx, float by)
+{
+    int cx = (int)floorf(ax), cy = (int)floorf(ay);
+    float dx = bx - ax, dy = by - ay;
+    int stx = dx > 0 ? 1 : -1, sty = dy > 0 ? 1 : -1;
+    float tdx = fabsf(dx) < 1e-6f ? 1e30f : fabsf(1.0f / dx), tdy = fabsf(dy) < 1e-6f ? 1e30f : fabsf(1.0f / dy);
+    float tmx = fabsf(dx) < 1e-6f ? 1e30f : (dx > 0 ? ((float)cx + 1.0f - ax) : (ax - (float)cx)) * tdx;
+    float tmy = fabsf(dy) < 1e-6f ? 1e30f : (dy > 0 ? ((float)cy + 1.0f - ay) : (ay - (float)cy)) * tdy;
+    for (int n = 0; n < LV_MAX_W + LV_MAX_H; n++) {
+        if (fminf(tmx, tmy) >= 1.0f)
+            return true;
+        if (tmx < tmy) {
+            cx += stx;
+            tmx += tdx;
+        } else {
+            cy += sty;
+            tmy += tdy;
+        }
+        if (game_solid(g, cx, cy))
+            return false;
+    }
+    return true;
+}
+
+/* The perspective cube your line of sight meets first, or -1.  Any distance
+ * will do, as long as nothing a cube cannot pass is in between. */
+static int persp_under_view(const Game *g)
+{
+    float o[3] = { g->px, g->py, g->pz + EYE_H }, d[3] = { cosf(g->yaw), sinf(g->yaw), tanf(g->pitch) };
+    int best = -1;
+    float best_t = HOLD_FAR;
+    for (int i = 0; i < g->ncube; i++) {
+        const Cube *c = &g->cube[i];
+        if (!c->persp || !c->alive || c->held)
+            continue;
+        float r = game_cube_r(c), co = cosf(c->rot), si = sinf(c->rot), rx = o[0] - c->x, ry = o[1] - c->y;
+        float l[3] = { rx * co + ry * si, -rx * si + ry * co, o[2] - (c->z + r) };
+        float ld[3] = { d[0] * co + d[1] * si, -d[0] * si + d[1] * co, d[2] };
+        float tin = -1e30f, tout = 1e30f;
+        bool miss = false;
+        for (int k = 0; k < 3 && !miss; k++) {
+            if (fabsf(ld[k]) < 1e-7f) {
+                miss = fabsf(l[k]) > r;
+                continue;
+            }
+            float t1 = (-r - l[k]) / ld[k], t2 = (r - l[k]) / ld[k];
+            tin = fmaxf(tin, fminf(t1, t2));
+            tout = fminf(tout, fmaxf(t1, t2));
+        }
+        if (miss || tout <= tin || tout <= 0.0f || tin >= best_t)
+            continue;
+        if (tin > 0.0f && !cube_way(g, o[0], o[1], o[0] + d[0] * tin, o[1] + d[1] * tin))
+            continue;
+        best = i;
+        best_t = tin;
+    }
+    return best;
+}
+
 static void use_action(Game *g)
 {
+    if (g->held >= 0 && g->cube[g->held].persp) { /* it stays where it is, as big as it is - and falls, if in the air */
+        Cube *c = &g->cube[g->held];
+        const Peer *q = &g->peer;
+        if (cube_on_body(c, g->px, g->py, g->pz) || (q->on && !q->dead && cube_on_body(c, q->x, q->y, q->z))) {
+            g->fx |= FX_NO_ROOM; /* it would stand on your feet, or on your partner's */
+            return;
+        }
+        c->held = false;
+        g->held = -1;
+        g->fx |= FX_DROP;
+        return;
+    }
     if (g->held >= 0) { /* drop in front of the player */
         Cube *c = &g->cube[g->held];
         float dx = g->px + cosf(g->yaw) * HOLD_DIST, dy = g->py + sinf(g->yaw) * HOLD_DIST;
@@ -627,24 +895,30 @@ static void use_action(Game *g)
         g->fx |= FX_DROP;
         return;
     }
-    int best = -1;
+    int best = persp_under_view(g); /* a perspective cube you look at, however far away - or else what is at hand */
     float best_d = 1.15f;
     float fx = cosf(g->yaw), fy = sinf(g->yaw);
-    for (int i = 0; i < g->ncube; i++) {
+    for (int i = 0; i < g->ncube && (best < 0 || best_d < 1.15f); i++) {
         const Cube *c = &g->cube[i];
         if (!c->alive || c->held) /* held: the partner has it */
             continue;
         float dx = c->x - g->px, dy = c->y - g->py, d = sqrtf(dx * dx + dy * dy);
-        if (d < best_d && (d < 0.5f || (dx * fx + dy * fy) / d > 0.55f)) {
+        float reach = c->persp ? fmaxf(d - game_cube_r(c) + CUBE_R, 0.01f) : d; /* a wide one is at hand when its side is */
+        if (reach < best_d && (reach < 0.5f || (dx * fx + dy * fy) / d > 0.55f)) {
             best = i;
-            best_d = d;
+            best_d = reach;
         }
     }
     if (best >= 0) {
+        Cube *c = &g->cube[best];
+        if (c->persp) { /* how big it looks right now is how big it will go on looking */
+            float depth = (c->x - g->px) * fx + (c->y - g->py) * fy;
+            c->look = fminf(fmaxf(game_cube_r(c) / fmaxf(depth, 0.25f), LOOK_MIN), LOOK_MAX);
+        }
         g->held = best;
-        g->cube[best].held = true;
-        g->cube[best].remote = false; /* ours to move from now on */
-        g->cube[best].ver++;
+        c->held = true;
+        c->remote = false; /* ours to move from now on */
+        c->ver++;
         g->fx |= FX_PICK;
     }
 }
@@ -670,8 +944,10 @@ static void update_cubes(Game *g)
             if (c->respawn > 0 && --c->respawn == 0) {
                 c->x = (float)c->sx + 0.5f;
                 c->y = (float)c->sy + 0.5f;
-                c->z = 0.6f;
+                c->z = c->persp ? 0.0f : 0.6f;
                 c->vz = 0;
+                c->size = 1.0f; /* a new perspective cube is as big as the first one was */
+                c->rot = 0.0f;
                 c->alive = true;
                 float dx = c->x - g->px, dy = c->y - g->py;
                 float qx = c->x - g->peer.x, qy = c->y - g->peer.y;
@@ -683,12 +959,16 @@ static void update_cubes(Game *g)
             }
             continue;
         }
+        if (c->held && c->persp) {
+            hold_persp(g, i);
+            continue;
+        }
         if (c->held) {
             game_held_pos(g, &c->x, &c->y);
             c->z = g->pz + 0.25f;
             continue;
         }
-        if (c->z > 0.0f || c->vz > 0.0f) {
+        if (!c->persp && (c->z > 0.0f || c->vz > 0.0f)) { /* a crate falls; a perspective cube stays where it was left */
             c->vz -= GRAV * DT;
             c->z += c->vz * DT;
             if (c->z <= 0.0f) {
@@ -698,6 +978,18 @@ static void update_cubes(Game *g)
         }
         if (c->z <= 0.0f && deadly_floor(g, c->x, c->y))
             lose_cube(g, i);
+    }
+}
+
+/* A rift on a cube goes with the cube - and closes when the cube is lost or
+ * made too small for it. */
+static void update_rifts(Game *g)
+{
+    for (int k = 0; k < MAX_PORTALS; k++) {
+        Portal *p = &g->p[k];
+        const Cube *q = rift_cube(g, p);
+        if (p->on && p->cube && (!q || !q->alive || game_cube_r(q) < RIFT_CUBE_MIN - 0.01f))
+            p->on = false;
     }
 }
 
@@ -721,7 +1013,7 @@ static void shot_through(const Game *g, int k, float px, float py, float pz, flo
 {
     float p[3] = { px, py, pz }, d[3] = { *dx, *dy, *slope }, c[3], n[3], up[3], r[3];
     game_portal_xform3(g, k, p, d);
-    game_rift_frame(&g->p[k ^ 1], c, n, up, r);
+    game_rift_frame(g, &g->p[k ^ 1], c, n, up, r);
     *ox = p[0] + n[0] * 0.001f;
     *oy = p[1] + n[1] * 0.001f;
     *oz = p[2] + n[2] * 0.001f;
@@ -737,9 +1029,49 @@ static void shot_through(const Game *g, int k, float px, float py, float pz, flo
     *slope = fminf(fmaxf(d[2] / hl, -1e4f), 1e4f);
 }
 
+/* The perspective cube a ray meets first within tmax, or -1.  The ray starts
+ * at o and runs along d (d[0], d[1]: a unit vector along the floor, d[2]: the
+ * slope); *t is how far along the floor it gets, face the normal of the side
+ * it meets in the cube's own frame - (0,0) for the top or the underside. */
+static int cube_on_ray(const Game *g, const float o[3], const float d[3], float tmax, float *t, int face[2])
+{
+    int best = -1;
+    for (int i = 0; i < g->ncube; i++) {
+        const Cube *c = &g->cube[i];
+        if (!c->persp || !c->alive)
+            continue;
+        float r = game_cube_r(c), co = cosf(c->rot), si = sinf(c->rot), rx = o[0] - c->x, ry = o[1] - c->y;
+        float l[3] = { rx * co + ry * si, -rx * si + ry * co, o[2] - (c->z + r) };
+        float ld[3] = { d[0] * co + d[1] * si, -d[0] * si + d[1] * co, d[2] };
+        float tin = -1e30f, tout = 1e30f;
+        int axis = 0;
+        bool miss = false;
+        for (int k = 0; k < 3 && !miss; k++) {
+            if (fabsf(ld[k]) < 1e-7f) {
+                miss = fabsf(l[k]) > r;
+                continue;
+            }
+            float t1 = (-r - l[k]) / ld[k], t2 = (r - l[k]) / ld[k];
+            if (fminf(t1, t2) > tin) {
+                tin = fminf(t1, t2);
+                axis = k;
+            }
+            tout = fminf(tout, fmaxf(t1, t2));
+        }
+        if (miss || tout <= tin || tin < 1e-4f || tin >= tmax)
+            continue;
+        tmax = *t = tin;
+        best = i;
+        face[0] = axis == 0 ? (ld[0] < 0.0f ? 1 : -1) : 0;
+        face[1] = axis == 1 ? (ld[1] < 0.0f ? 1 : -1) : 0;
+    }
+    return best;
+}
+
 /* Ray through the grid; it passes mesh and linked rifts.  The vertical
  * angle decides whether the shot reaches a wall or lands on the floor /
- * ceiling first; those only take a rift where they are white panels.
+ * ceiling first; those only take a rift where they are white panels.  A
+ * perspective cube in the way takes one on its side, if it is big enough.
  * Returns true if the hit face can take a rift. */
 bool game_trace_shot(const Game *g, float ox, float oy, float oz, float yaw, float pitch, ShotHit *h)
 {
@@ -781,6 +1113,33 @@ bool game_trace_shot(const Game *g, float ox, float oy, float oz, float yaw, flo
                 break;
             }
         }
+        float o[3] = { ox, oy, oz }, d[3] = { dx, dy, slope }, tc = 0.0f;
+        int side_of[2] = { 0, 0 }, ci = cube_on_ray(g, o, d, hit ? t : tv, &tc, side_of);
+        if (ci >= 0) { /* a perspective cube, before the wall or the floor */
+            float px = ox + dx * tc, py = oy + dy * tc, pz = oz + slope * tc;
+            h->ix = px;
+            h->iy = py;
+            h->iz = pz;
+            if (!side_of[0] && !side_of[1])
+                return false; /* its top or its underside: nothing sticks there */
+            int k = 0;
+            while (k < MAX_PORTALS && !(g->p[k].on && g->p[k].cube == ci + 1 && g->p[k].nx == side_of[0] && g->p[k].ny == side_of[1]))
+                k++;
+            if (k < MAX_PORTALS && game_linked(g, k)) { /* an open rift on that side: through it, if the shot is inside */
+                float c[3], n[3], up[3], r[3], half = game_cube_r(&g->cube[ci]);
+                game_rift_frame(g, &g->p[k], c, n, up, r);
+                float eu = ((px - c[0]) * r[0] + (py - c[1]) * r[1]) / (RIFT_CUBE_A * half), ez = (pz - c[2]) / (RIFT_CUBE_ZR * half);
+                if (eu * eu + ez * ez < 1.0f) {
+                    shot_through(g, k, px, py, pz, &ox, &oy, &oz, &dx, &dy, &slope);
+                    continue;
+                }
+            }
+            h->x = h->y = RIFT_NO_CELL;
+            h->nx = side_of[0];
+            h->ny = side_of[1];
+            h->cube = ci + 1;
+            return game_cube_r(&g->cube[ci]) >= RIFT_CUBE_MIN;
+        }
         if (!hit) { /* on the floor or the ceiling */
             float tt = tv < 200.0f ? tv : 0.0f;
             float px = ox + dx * tt, py = oy + dy * tt, pz = oz + slope * tt;
@@ -818,7 +1177,7 @@ bool game_trace_shot(const Game *g, float ox, float oy, float oz, float yaw, flo
         h->iy = py;
         h->iz = pz;
         int k = game_portal_face(g, cx, cy, fnx, fny);
-        if (k >= 0 && game_linked(g, k) && g->p[k ^ 1].nz) {
+        if (k >= 0 && game_linked(g, k) && rift_free(&g->p[k ^ 1])) {
             shot_through(g, k, px, py, pz, &ox, &oy, &oz, &dx, &dy, &slope);
             continue;
         }
@@ -842,7 +1201,8 @@ static void fire(Game *g, int which)
     bool ok = game_trace_shot(g, g->px, g->py, g->pz + EYE_H, g->yaw, g->pitch, &h);
     for (int k = 0; ok && k < MAX_PORTALS; k++) { /* one rift per face, whoever it belongs to */
         const Portal *o = &g->p[k];
-        if (k != which && o->on && o->x == h.x && o->y == h.y && o->nx == h.nx && o->ny == h.ny && o->nz == h.nz)
+        if (k != which && o->on && o->x == h.x && o->y == h.y && o->nx == h.nx && o->ny == h.ny && o->nz == h.nz &&
+            o->cube == h.cube)
             ok = false;
     }
     g->shots++;
@@ -858,7 +1218,7 @@ static void fire(Game *g, int which)
         h.uy = other->uy;
     }
     if (ok) {
-        g->p[which] = (Portal){ true, h.x, h.y, h.nx, h.ny, h.nz, h.ux, h.uy };
+        g->p[which] = (Portal){ true, h.x, h.y, h.nx, h.ny, h.nz, h.ux, h.uy, h.cube };
         g->fx |= FX_SHOT_OK;
     } else {
         g->fx |= FX_SHOT_FAIL;
@@ -920,6 +1280,8 @@ void game_init_coop(Game *g, const Level *lv, int who)
         c->y = (float)c->sy + 0.5f;
         c->alive = true;
         c->remote = g->who == 1;
+        c->persp = lv->ckind[i] == 1;
+        c->size = 1.0f;
     }
     for (int y = 0; y < lv->h; y++)
         for (int x = 0; x < lv->w; x++) {
@@ -1156,6 +1518,7 @@ static void update_floor(Game *g)
 static void update_world(Game *g)
 {
     update_cubes(g);
+    update_rifts(g);
     update_doors(g);
     update_bridge(g);
 }
