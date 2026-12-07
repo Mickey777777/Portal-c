@@ -65,7 +65,8 @@ static void test_buttons(void)
         const char *down, *up;
     } button[] = {
         { BTN_A, "+space", "-space" }, { BTN_B, "+x", "-x" }, { BTN_X, "+z", "-z" }, { BTN_Y, "+e", "-e" },
-        { BTN_TL, "+c", "-c" }, { BTN_TR, "+z", "-z" }, { BTN_SELECT, "+r", "-r" }, { BTN_START, "+esc", "-esc" },
+        { BTN_TL, "+z", "-z" }, { BTN_TR, "+x", "-x" }, { BTN_THUMBR, "+c", "-c" },
+        { BTN_SELECT, "+r", "-r" }, { BTN_START, "+esc", "-esc" },
         { BTN_MODE, "+enter", "-enter" },
     };
     for (size_t k = 0; k < sizeof button / sizeof *button; k++) {
@@ -308,8 +309,8 @@ static void test_windows(void)
     } step[] = {
         { "P 4096 0 0 0 0 0 0", "+space" },       { "P 0 0 0 0 0 0 0", "-space" },
         { "P 8192 0 0 0 0 0 0", "+x" },           { "P 16384 0 0 0 0 0 0", "-x +z" },
-        { "P 32768 0 0 0 0 0 0", "-z +e" },       { "P 256 0 0 0 0 0 0", "-e +c" },
-        { "P 512 0 0 0 0 0 0", "-c +z" },         { "P 32 0 0 0 0 0 0", "-z +r" },
+        { "P 32768 0 0 0 0 0 0", "-z +e" },       { "P 256 0 0 0 0 0 0", "-e +z" },
+        { "P 512 0 0 0 0 0 0", "-z +x" },         { "P 32 0 0 0 0 0 0", "-x +r" },
         { "P 16 0 0 0 0 0 0", "-r +esc" },        { "P 0 0 0 0 0 0 0", "-esc" },
         { "P 1 0 0 0 0 0 0", "+w" },              { "P 2 0 0 0 0 0 0", "-w +s" },
         { "P 4 0 0 0 0 0 0", "+strafeL -s" },     { "P 8 0 0 0 0 0 0", "-strafeL +strafeR" },

@@ -29,7 +29,7 @@ GAME = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / "portal-c").resolve()
 
 class Terminal:
     def __init__(self, directory, win32=False, mouse=False, pixels=None, cell=(8, 16), extra=None,
-                 size=(COLS, ROWS), kitty_flags=11):
+                 size=(COLS, ROWS), kitty_flags=11, args=None):
         self.home = Path(directory)
         self.knows_win32 = win32        # Windows Terminal: mode 9001 turns keys into press/release reports
         self.win32 = False              # ... and that mode is on
@@ -54,8 +54,10 @@ class Terminal:
                    PORTAL_C_JOYSTICK=str(Path(directory) / "no-joystick"))
         env.pop("PORTAL_C_AUTOPILOT", None)
         env.update(extra or {})         # e.g. a stand-in for a gamepad: see pad_e2e.py
+        if args is None:
+            args = ["--play", str(ROOT / "levels/01_first_rift.lvl")]
         self.proc = subprocess.Popen(
-            [str(GAME), "--play", str(ROOT / "levels/01_first_rift.lvl")] + ([] if mouse else ["--no-mouse"]) +
+            [str(GAME), *args] + ([] if mouse else ["--no-mouse"]) +
             ["--ascii"], stdin=slave, stdout=slave, stderr=slave,
             env=env, cwd=ROOT, start_new_session=True)
         os.close(slave)

@@ -61,8 +61,9 @@ static const struct {
     { BTN_B, 'x' },       /* orange rift */
     { BTN_X, 'z' },       /* blue rift */
     { BTN_Y, 'e' },       /* grab / drop */
-    { BTN_TL, 'c' },      /* LB: clear rifts */
-    { BTN_TR, 'z' },      /* RB: blue rift */
+    { BTN_TL, 'z' },      /* LB: blue rift (left click) */
+    { BTN_TR, 'x' },      /* RB: orange rift (right click) */
+    { BTN_THUMBR, 'c' },  /* right stick click: clear rifts */
     { BTN_SELECT, 'r' },  /* Back: restart */
     { BTN_START, K_ESC }, /* Start: menu */
     { BTN_MODE, K_ENTER } /* the button in the middle */

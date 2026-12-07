@@ -268,7 +268,8 @@ static const char *HELP_LINES[] = {
     "!Grab / drop    E  (or F, middle click)  Clear rifts   C",
     "!Restart        R      Minimap  M      Pause  Esc",
     "!Co-op          Q marks the spot you look at for your partner",
-    "~Gamepad: left stick walk/strafe, right stick turn, X/B fire, Y grab.",
+    "~Gamepad: left stick walk/strafe, right stick turn, R3 clear rifts, Y grab.",
+    "~         LB/X fire blue, RB/B fire orange. A jumps or confirms a clear.",
     "",
     "Rifts stick to WHITE panels only - dark metal makes them fizzle.",
     "Look through a rift to see where it leads. Walk in to go there.",
@@ -441,15 +442,15 @@ static void draw_win(const PlayOpts *o, const Game *g, const WinInfo *wi, bool r
     }
     snprintf(l[n++], 96, " ");
     if (ch && ch->lost)
-        snprintf(l[n++], 96, "~%.20s has left.   [Enter] back to the menu", ch->name);
+        snprintf(l[n++], 96, "~%.20s has left.   [Enter / Pad A] back to the menu", ch->name);
     else if (ch && ch->host)
-        snprintf(l[n++], 96, "~[Enter] %s   [R] play it again   [Esc] leave", o->has_next ? "next chamber" : "finish");
+        snprintf(l[n++], 96, "~[Enter / Pad A] %s   [R] play it again   [Esc] leave", o->has_next ? "next chamber" : "finish");
     else if (ch)
         snprintf(l[n++], 96, "~%.20s decides what comes next ...   [R] play it again   [Esc] leave", ch->name);
     else if (o->mode == PM_NORMAL)
-        snprintf(l[n++], 96, "~[Enter] %s  [R] retry  [V] watch replay  [Esc] menu", o->has_next ? "next level" : "menu");
+        snprintf(l[n++], 96, "~[Enter / Pad A] %s  [R] retry  [V] watch replay  [Esc] menu", o->has_next ? "next level" : "menu");
     else
-        snprintf(l[n++], 96, "~[Enter] continue   [R] %s", o->mode == PM_REPLAY ? "watch again" : "play again");
+        snprintf(l[n++], 96, "~[Enter / Pad A] continue   [R] %s", o->mode == PM_REPLAY ? "watch again" : "play again");
     for (int i = 0; i < n; i++)
         lines[i] = l[i];
     overlay_lines(o->mode == PM_REPLAY ? "REPLAY" : ch && !o->has_next ? "YOU ESCAPED TOGETHER" : "CHAMBER CLEAR", lines, n,
@@ -706,6 +707,9 @@ PlayResult play_level(const PlayOpts *o)
                     continue;
             if (release || (ev.type == EV_KEY && ev.act == 2 && tap_bits(ev.key)))
                 continue;
+            /* A jumps in play and confirms on the result screen. */
+            if ((st == ST_WON || ch.lost) && ev.type == EV_KEY && ev.gamepad && ev.key == ' ')
+                ev.key = K_ENTER;
             if (ch.lost) { /* nothing left to do here without a partner */
                 if (ev.type == EV_KEY && (ev.key == K_ENTER || ev.key == K_ESC))
                     done = true;
@@ -1072,7 +1076,7 @@ PlayResult play_level(const PlayOpts *o)
         if (ch.lost && st != ST_WON) {
             char who[96];
             snprintf(who, sizeof who, "!%s is gone - the connection ended.", ch.name);
-            const char *gone[] = { who, "Nobody escapes alone.", " ", "~[Enter] back to the menu" };
+            const char *gone[] = { who, "Nobody escapes alone.", " ", "~[Enter / Pad A] back to the menu" };
             overlay_lines("PARTNER LOST", gone, 4, C_BAD);
         }
         if (paused && o->mode != PM_REPLAY && !help)
