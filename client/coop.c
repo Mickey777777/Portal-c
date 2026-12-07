@@ -8,8 +8,9 @@
  *     version takes the cube over, and when both grab in the same instant the
  *     first player keeps it;
  *   - buttons, doors and bridges are not sent at all: both sides work them
- *     out from the same bodies and cubes, and from how far each player says
- *     its window is squeezed.
+ *     out from the same bodies and cubes, from how far each player says its
+ *     window is squeezed, and from whether it says it has the picture of an
+ *     eye plate in view (only the player knows where it is looking).
  *
  * Everything in a snapshot comes from the network, so it is checked before
  * it is allowed into the world.
@@ -26,7 +27,7 @@ void coop_snap(const Game *g, CoopSnap *s)
     s->y = g->py;
     s->z = g->pz;
     s->yaw = g->yaw;
-    s->flags = (uint8_t)((g->dead ? CS_DEAD : 0) | (g->at_exit ? CS_AT_EXIT : 0));
+    s->flags = (uint8_t)((g->dead ? CS_DEAD : 0) | (g->at_exit ? CS_AT_EXIT : 0) | (g->sight ? CS_SIGHT : 0));
     s->deaths = (uint16_t)g->deaths;
     s->shots = (uint16_t)g->shots;
     s->squeeze = g->squeeze;
@@ -80,6 +81,7 @@ bool coop_apply(Game *g, const CoopSnap *s, bool host, float ease)
     q->on = true;
     q->dead = (s->flags & CS_DEAD) != 0;
     q->at_exit = (s->flags & CS_AT_EXIT) != 0;
+    q->sight = (s->flags & CS_SIGHT) != 0 && !q->dead;
     q->deaths = s->deaths;
     q->shots = s->shots;
     q->squeeze = isfinite(s->squeeze) ? fminf(fmaxf(s->squeeze, 0.0f), 1.0f) : 0.0f;

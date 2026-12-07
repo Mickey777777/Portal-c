@@ -15,7 +15,8 @@
  * player and B = a cube.  A map with a T is a co-op chamber.  H = a cell of a
  * bridge over acid, W = a clamp plate (the squeezed window, see game.c).
  * o / u / O = a white floor / ceiling / both, which take rifts; A = a pad
- * that throws you straight up (its ceiling is white).
+ * that throws you straight up (its ceiling is white).  I = an eye plate: the
+ * paint on the walls in front of it is one picture from there (game.c).
  *
  * System calls: opendir, readdir, closedir, stat (+ open/read/write/fsync/
  *               rename through util.c)
@@ -35,6 +36,7 @@ static const char TILE_CHARS[T_COUNT] = {
     [T_PAD_S] = 'v', [T_PAD_W] = '<',  [T_COIN] = '*', [T_BUTTON2] = 'c', [T_DOOR2] = 'C',
     [T_BUTTON3] = 'y', [T_DOOR3] = 'Y', [T_BRIDGE] = 'H', [T_CLAMP] = 'W',
     [T_FLOOR_W] = 'o', [T_CEIL_W] = 'u', [T_SHAFT] = 'O', [T_PAD_UP] = 'A',
+    [T_EYE] = 'I',
 };
 static const char FACE_CHARS[4] = { 'E', 'S', 'W', 'N' };
 
