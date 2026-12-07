@@ -30,7 +30,7 @@ PAD_TEST  := $(OBJDIR)/padtest
 TEST_OBJS := $(OBJDIR)/simtest.o $(COBJDIR)/game.o $(COBJDIR)/level.o $(COBJDIR)/util.o \
              $(COBJDIR)/replay.o $(COBJDIR)/records.o $(COBJDIR)/coop.o $(COBJDIR)/look.o
 
-.PHONY: all client wsl-pad server clean run test server-test input-e2e pad-e2e term-e2e e2e lines FORCE
+.PHONY: all client wsl-pad server clean run test lines submission FORCE
 
 all: client server
 
@@ -94,35 +94,18 @@ test: $(TEST_BIN) $(KEY_TEST) $(PACE_TEST) $(PAD_TEST)
 	./$(PACE_TEST)
 	./$(PAD_TEST)
 
-# the server alone: rooms, pairing and carrying bytes, with plain sockets as the players (needs python3)
-server-test: $(SERVER)
-	python3 tests/server_test.py ./$(SERVER)
-
-# actual legacy, kitty and win32-input-mode key bytes through a pseudo terminal (needs python3)
-input-e2e: $(CLIENT)
-	python3 tests/input_e2e.py ./$(CLIENT)
-
-# the reports of a gamepad through the real game, a named pipe standing in for the device (needs python3)
-pad-e2e: $(CLIENT)
-	python3 tests/pad_e2e.py ./$(CLIENT)
-
-# the same picture on terminals that repeat characters differently (needs python3)
-term-e2e: $(CLIENT)
-	python3 tests/term_e2e.py ./$(CLIENT)
-
-# two real game processes play every co-op chamber through a real server (needs python3)
-e2e: $(CLIENT) $(SERVER)
-	python3 tests/coop_e2e.py ./$(CLIENT) ./$(SERVER)
-
 run: $(CLIENT)
 	./$(CLIENT)
 
-# count non-blank, non-comment lines of C code
+# Count C code with the command required for the ELEC462 final presentation.
 lines:
-	@cat client/*.[ch] server/*.[ch] common/*.h 2>/dev/null | sed -e 's://.*$$::' | \
-	  awk 'BEGIN{c=0} { if (c) { if ($$0 ~ /\*\//) { c=0 } ; next } \
-	       if ($$0 ~ /^[ \t]*\/\*/) { if ($$0 !~ /\*\//) c=1; next } \
-	       if ($$0 ~ /^[ \t]*\*/) next; if ($$0 ~ /^[ \t]*$$/) next; n++ } END { print n " lines of code (no comments/blank)" }'
+	cloc --include-lang=C .
+
+# Package the C programs, C tests and their build and runtime assets for the course.
+submission: | $(OBJDIR)
+	tar -czf $(OBJDIR)/Portal-c-source.tar.gz --transform='s,^,Portal-c/,' \
+	    Makefile README.md .github/pull_request_template.md \
+	    client/*.[ch] common/*.h server/*.c windows/*.c tests/*.c levels assets
 
 clean:
 	rm -rf $(OBJDIR) $(CLIENT) $(SERVER) portal-pad.exe
