@@ -1,0 +1,17 @@
+name: Thin Air
+hint: The white cube stays in the air where you leave it, and a rift sticks to its side. Hang it on the far wall, a little above the acid: your partner opens a rift on it and one on the white wall.
+par: 60
+face: E
+face2: E
+map:
+XXXXXXXXXXXXXXEEXXXXX
+X.......~~~~~~.....~X
+X.....P.~~~~~~.....~X
+X.S.....~~~~~~.....~X
+X.......~~~~~~.....~X
+XXXDXXXX~~~~~~.....~X
+#.......~~~~~~.....~X
+#.T.....~~~~~~..._.~X
+#.......~~~~~~.....~X
+X.......~~~~~~.....~X
+XXXXXXXXXXXXXXXXXXXXX
