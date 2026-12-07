@@ -282,6 +282,8 @@ static const char *HELP_LINES[] = {
     "them like your own. You leave together: both at the green exit.",
     "Clamp plate (white, co-op): stand on it and make your terminal window",
     "narrower, or its font bigger - the halves of the bridge slide together.",
+    "Eye plate (white, with an eye): from its middle the paint scattered over the",
+    "walls is one picture. Look at it - the bridge stays closed while you do.",
 };
 
 void play_help(void)
@@ -322,21 +324,28 @@ static float squeeze_of(int cols, int widest)
     return s < 0.0f ? 0.0f : s > 1.0f ? 1.0f : s;
 }
 
-/* The clamp gauge, for both players while somebody stands on a plate: the two
- * halves of the bridge as bars that grow towards each other.  It has to fit
- * into a window that was just made narrow. */
-static void draw_clamp(const Game *g, const CoopHud *ch)
+/* The bridge gauge, for both players while somebody stands on a clamp plate
+ * or an eye plate: the two halves of the bridge as bars that grow towards
+ * each other.  It has to fit into a window that was just made narrow. */
+static void draw_clamp(const Game *g, const CoopHud *ch, bool squeezes)
 {
-    int who = game_on_clamp(g);
-    if (!who || scr_h < 8)
+    int who = squeezes ? game_on_clamp(g) : 0, eye = game_on_eye(g);
+    if ((!who && !eye) || scr_h < 8)
         return;
     bool joined = g->bridge >= 1.0f;
     char cap[64], num[8];
     if (who & 1)
         snprintf(cap, sizeof cap, "%s", joined ? "joined - keep this window narrow" : "make this window narrower");
-    else
+    else if (eye & 1)
+        snprintf(cap, sizeof cap, "%s", !g->sight ? "look where the arrow on the plate points" : joined
+                                        ? "joined - keep looking at the picture" : "keep looking - the bridge is closing");
+    else if (who & 2)
         snprintf(cap, sizeof cap, joined ? "%.20s holds the bridge - cross" : g->bridge > 0.0f ? "%.20s is squeezing the bridge"
                                                                                                : "%.20s is on the clamp plate",
+                 ch->name);
+    else
+        snprintf(cap, sizeof cap, joined ? "%.20s holds the bridge - cross" : g->peer.sight ? "%.20s has the picture in view"
+                                                                                            : "%.20s is on the eye plate",
                  ch->name);
     snprintf(num, sizeof num, " %3d%% ", (int)(g->bridge * 100.0f + 0.5f));
     int bar = scr_w - 10 < 24 ? (scr_w - 10) & ~1 : 24;
@@ -558,7 +567,7 @@ PlayResult play_level(const PlayOpts *o)
     CoopSnap peer_snap;
     bool have_snap = false, said_wait = false, said_partner = false;
     const bool squeezes = coop || o->mode == PM_TEST; /* not where a run is recorded: a replay knows nothing of windows */
-    int widest = scr_w, on_plate = 0;
+    int widest = scr_w, on_plate = 0, on_eye = 0;
     uint64_t last_echo = 0;
     bool waiting_for_size = false;
     bool pending_restart = false;
@@ -859,7 +868,7 @@ PlayResult play_level(const PlayOpts *o)
             st = ST_PLAY;
             have_snap = said_wait = said_partner = false;
             widest = scr_w;
-            on_plate = 0;
+            on_plate = on_eye = 0;
             memset(&wi, 0, sizeof wi);
             if (ap.active) {
                 auto_begin(&ap, o->index);
@@ -982,17 +991,22 @@ PlayResult play_level(const PlayOpts *o)
                     said_wait = g->at_exit;
                     said_partner = g->peer.at_exit;
                 }
-                if (squeezes) {
-                    int on = game_on_clamp(g);
+                { /* the plates that move bridges: a clamp plate needs a window, an eye plate only a look */
+                    int on = squeezes ? game_on_clamp(g) : 0, eye = game_on_eye(g);
                     if ((on & 1) && !(on_plate & 1)) {
                         snprintf(toast, sizeof toast, "Clamp plate - narrow this window (or enlarge its font): the bridge halves close.");
                         toast_t = 240;
                     }
+                    if ((eye & 1) && !(on_eye & 1)) {
+                        snprintf(toast, sizeof toast, "Eye plate - look where its arrow points: the paint lines up into a bridge.");
+                        toast_t = 240;
+                    }
                     on_plate = on;
+                    on_eye = eye;
                     if ((g->fx & FX_BRIDGE) && g->bridge < 1.0f) {
                         snprintf(toast, sizeof toast, "The bridge has come apart.");
                         toast_t = 120;
-                    } else if ((g->fx & FX_BRIDGE) && !(on & 1)) {
+                    } else if ((g->fx & FX_BRIDGE) && !(on & 1) && !g->sight) {
                         snprintf(toast, sizeof toast, "The bridge is whole - cross while it is held.");
                         toast_t = 150;
                     }
@@ -1053,8 +1067,7 @@ PlayResult play_level(const PlayOpts *o)
             scr_fill(tx, 2, len, 1, ' ', 231, 52);
             scr_text(tx + 2, 2, toast, 231, 52, AT_BOLD);
         }
-        if (squeezes)
-            draw_clamp(g, &ch);
+        draw_clamp(g, &ch, squeezes);
         if (st == ST_COUNT) {
             int digit = (countdown + TICK_HZ - 1) / TICK_HZ;
             draw_big((digit < 1 ? 1 : digit > 3 ? 3 : digit) - 1, scr_w / 2 - 3, scr_h / 2 - 3, C_ORANGE);

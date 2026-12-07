@@ -30,13 +30,13 @@ static const Brush BRUSHES[] = {
     { T_COIN, "Coin" },   { B_START, "Start" }, { B_CUBE, "Cube" },
     /* co-op: more door colours and a start for the second player (keys = their map characters) */
     { T_BUTTON2, "CyanBtn" }, { T_DOOR2, "CyanDoor" }, { T_BUTTON3, "YelBtn" }, { T_DOOR3, "YelDoor" },
-    { B_START2, "Start2" }, { T_BRIDGE, "Bridge" }, { T_CLAMP, "Clamp" },
+    { B_START2, "Start2" }, { T_BRIDGE, "Bridge" }, { T_CLAMP, "Clamp" }, { T_EYE, "Eye" },
     /* white floors and ceilings take rifts; the up pad's ceiling is white (keys = their map characters) */
     { T_FLOOR_W, "WhiteFloor" }, { T_CEIL_W, "WhiteCeil" }, { T_SHAFT, "Shaft" }, { T_PAD_UP, "UpPad" },
     { T_EMPTY, "Erase" }, /* stays last */
 };
 #define NBRUSH ((int)(sizeof BRUSHES / sizeof *BRUSHES))
-static const char BRUSH_KEYS[NBRUSH + 1] = "1234567890-cCyYTHWouOA=";
+static const char BRUSH_KEYS[NBRUSH + 1] = "1234567890-cCyYTHWIouOA=";
 static const uint32_t ARROW_U[4] = { 0x2192, 0x2193, 0x2190, 0x2191 }; /* E S W N */
 static const char ARROW_A[4] = { '>', 'v', '<', '^' };
 static const int PAD_OF_FACE[4] = { T_PAD_E, T_PAD_S, T_PAD_W, T_PAD_N };
@@ -211,6 +211,7 @@ static void draw_cell(const Level *lv, int x, int y, int sx, int sy)
     case T_COIN: fg = C_GOLD; at = AT_BOLD; a = b = '*'; break;
     case T_BRIDGE: bg = 28; fg = 255; at = AT_BOLD; a = b = '='; break; /* deck over acid */
     case T_CLAMP: bg = 255; fg = 16; at = AT_BOLD; a = '>'; b = '<'; break;
+    case T_EYE: bg = 255; fg = 161; at = AT_BOLD; a = '<'; b = '>'; break; /* an eye: looks at the bridges */
     case T_FLOOR_W: bg = 248; fg = 16; a = b = glyph(0x2581, 'o'); break; /* white below */
     case T_CEIL_W: fg = 252; a = b = glyph(0x2594, 'u'); break;          /* white above */
     case T_SHAFT: bg = 248; fg = 255; at = AT_BOLD; a = b = glyph(0x2195, 'O'); break;
