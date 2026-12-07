@@ -46,10 +46,11 @@ Portal-c는 터미널에서 하는 1인칭 퍼즐 게임이에요. 주어진 포
 | 이동 | <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> | 왼쪽 스틱 |
 | 시점 조작 | 마우스 또는 방향키 | 오른쪽 스틱 |
 | 점프 | <kbd>Space</kbd> | A |
-| 파란 포탈 발사 | 왼쪽 클릭 또는 <kbd>Z</kbd> | X |
-| 주황 포탈 발사 | 오른쪽 클릭 또는 <kbd>X</kbd> | B |
+| 파란 포탈 발사 | 왼쪽 클릭 또는 <kbd>Z</kbd> | LB 또는 X |
+| 주황 포탈 발사 | 오른쪽 클릭 또는 <kbd>X</kbd> | RB 또는 B |
 | 상자 들기·놓기 | <kbd>E</kbd> | Y |
-| 포탈 둘 다 닫기 | <kbd>C</kbd> | LB |
+| 포탈 둘 다 닫기 | <kbd>C</kbd> | 오른쪽 스틱 클릭(R3) |
+| 클리어 화면에서 계속 | <kbd>Enter</kbd> | A (협동에서는 방장) |
 | 일시 정지 메뉴 | <kbd>Esc</kbd> | Start |
 
 ### 2인 멀티플레이

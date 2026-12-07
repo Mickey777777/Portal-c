@@ -16,6 +16,7 @@ import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from term_e2e import Model
 from input_e2e import BACK, FWD, GAME, MOVE, RIGHT, ROOT, TURN_LEFT, Terminal  # noqa: E402
 
 LEFT, TURN_RIGHT, JUMP, FIRE_A, FIRE_B, USE, CLEAR, LOOK_UP, LOOK_DOWN = 4, 32, 64, 128, 256, 512, 1024, 2048, 4096
@@ -26,6 +27,7 @@ FULL = 32767
 JS_BUTTON, JS_AXIS, JS_INIT = 1, 2, 0x80
 EV_SYN, EV_KEY, EV_ABS = 0, 1, 3
 ABS_X, ABS_Y, ABS_RX, ABS_RY, ABS_HAT0X, ABS_HAT0Y = 0, 1, 3, 4, 16, 17
+BTN_THUMBR = 0x13e
 BTN_A, BTN_B, BTN_X, BTN_Y, BTN_TL, BTN_TR = 0x130, 0x131, 0x133, 0x134, 0x136, 0x137
 
 
@@ -94,7 +96,8 @@ def sticks_and_buttons(t, pad, stick, button, hat, hat_one):
     t.saw(pad.report(t, hat("X", 0) + hat("Y", -hat_one)), MOVE, FWD)
     t.saw(pad.report(t, hat("Y", 0)), MOVE, 0)
 
-    for name, bit in (("A", JUMP), ("X", FIRE_A), ("B", FIRE_B), ("Y", USE), ("LB", CLEAR), ("RB", FIRE_A)):
+    for name, bit in (("A", JUMP), ("X", FIRE_A), ("B", FIRE_B), ("Y", USE),
+                      ("LB", FIRE_A), ("RB", FIRE_B), ("R3", CLEAR)):
         mark = pad.report(t, button(name, 1))
         tapped(t, mark, bit, "button %s" % name)
         pad.report(t, button(name, 0))
@@ -119,9 +122,9 @@ def unplugged(t, pad, forward):
 
 
 JS_STICK = {"LX": 0, "LY": 1, "RX": 3, "RY": 4}
-JS_BUTTONS = {"A": 0, "B": 1, "X": 2, "Y": 3, "LB": 4, "RB": 5}
+JS_BUTTONS = {"A": 0, "B": 1, "X": 2, "Y": 3, "LB": 4, "RB": 5, "R3": 10}
 EV_STICK = {"LX": ABS_X, "LY": ABS_Y, "RX": ABS_RX, "RY": ABS_RY}
-EV_BUTTONS = {"A": BTN_A, "B": BTN_B, "X": BTN_X, "Y": BTN_Y, "LB": BTN_TL, "RB": BTN_TR}
+EV_BUTTONS = {"A": BTN_A, "B": BTN_B, "X": BTN_X, "Y": BTN_Y, "LB": BTN_TL, "RB": BTN_TR, "R3": BTN_THUMBR}
 
 
 def test_joystick_device(t, pad):
@@ -220,7 +223,8 @@ def test_windows_bridge(t, bridge):
     assert t.saw(mark, MOVE, 0) - mark <= 3, "letting the stick go must stop at once"
     t.saw(bridge.report(t, "P 0 0 0 0 0 32767 32767"), LOOK, TURN_RIGHT | LOOK_UP)
     t.saw(bridge.report(t, "P 8 0 0 0 0 0 0"), MOVE | LOOK, RIGHT)
-    for word, bit in ((0x1000, JUMP), (0x4000, FIRE_A), (0x2000, FIRE_B), (0x8000, USE), (0x0100, CLEAR)):
+    for word, bit in ((0x1000, JUMP), (0x4000, FIRE_A), (0x2000, FIRE_B), (0x8000, USE),
+                      (0x0100, FIRE_A), (0x0200, FIRE_B), (0x0080, CLEAR)):
         tapped(t, bridge.report(t, "P %d 0 0 0 0 0 0" % word), bit, "button %#x" % word)
         bridge.report(t, "P 0 0 0 0 0 0 0")
         t.ticks(4)
@@ -300,9 +304,47 @@ def test_monitor(directory):
     print("--pad: says where a pad was found, what it reports and what that does")
 
 
+def test_campaign_clear(directory):
+    levels = Path(directory) / "campaign"
+    levels.mkdir()
+    for index, name in enumerate(("First chamber", "Second chamber"), 1):
+        (levels / ("%02d.lvl" % index)).write_text(
+            "name: %s\nface: E\nmap:\n######\n#S..E#\n######\n" % name)
+    pad = Device(directory, "js-pad")
+    t = Terminal(directory, args=["--levels", str(levels)], extra={"PORTAL_C_JOYSTICK": pad.path})
+
+    def expect(text):
+        t.until(lambda: any(text in "".join(cell[0] for cell in row) for row in t.screen.cells),
+                "screen did not show " + text, timeout=5)
+
+    def press_a():
+        pad.report(t, js(JS_BUTTON, 0, 1) + js(JS_BUTTON, 0, 0))
+
+    try:
+        t.screen = Model("all")
+        expect("Campaign")
+        press_a()
+        expect("CHAMBERS")
+        press_a()
+        for name, action in (("First chamber", "next level"), ("Second chamber", "watch replay")):
+            expect(name)
+            pad.report(t, js(JS_AXIS, 1, -FULL))
+            expect("CHAMBER CLEAR")
+            expect(action)
+            pad.report(t, js(JS_AXIS, 1, 0))
+            press_a()
+        expect("CHAMBERS")
+    finally:
+        t.close()
+        pad.unplug()
+    print("campaign: pad A advances to the next chamber and returns after the last one")
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="pad-e2e-", dir=ROOT) as directory:
         test_monitor(directory)
+    with tempfile.TemporaryDirectory(prefix="pad-clear-") as directory:
+        test_campaign_clear(directory)
     for mute, test in ((False, test_windows_bridge), (True, test_failed_bridge)):
         terminal = None
         with tempfile.TemporaryDirectory(prefix="pad-e2e-", dir=ROOT) as directory:

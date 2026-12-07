@@ -19,7 +19,8 @@ typedef void (*PadEmit)(int key, int act);
  *   left stick, direction pad   walk / strafe (menus: up / down)
  *   right stick                 turn, look up / down
  *   A  jump (menus: choose)     B  orange rift     X  blue rift     Y  grab
- *   LB clear rifts              RB blue rift       Back  restart    Start  menu
+ *   LB blue rift                RB orange rift    Right stick click  clear rifts
+ *   Back  restart               Start  menu
  */
 typedef struct {
     int8_t lean[6];  /* left stick x y, right stick x y, direction pad x y: -1, 0, 1 */
