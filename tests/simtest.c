@@ -22,6 +22,9 @@
  *      carrier's view - small when set down close by, big far away - stops at
  *      walls, grates, the ceiling and the partner, and presses the heavy
  *      button only when it is big
+ *  11. gaps in the floor: deadly, until a perspective cube that just fits
+ *      fills one - then it is ground, a rift sticks to it, and both go again
+ *      when the cube is picked out
  *
  * Script words:
  *   g X Y   walk to (X,Y)          t DEG    face DEG (0=east, 90=south)
@@ -767,6 +770,101 @@ static void test_persp_cube(void)
     printf("as big as it is far away; walls, grates and partners stop it; the heavy button wants it big\n");
 }
 
+/* a perspective cube, a gap in the floor three cells east of it, a white floor panel for comparison */
+static const char GAP_LVL[] = "name: gap\nface: E\nface2: E\nmap:\n"
+                              "XXXXXXXXXXXX\n"
+                              "X..........X\n"
+                              "X.S..P..g..X\n"
+                              "X..........X\n"
+                              "X.T.....o..X\n"
+                              "XXXXXXXXXXXX\n";
+
+/* put cube 0 of G down over the gap, that big, and let the world react */
+static void cube_on_gap(float size)
+{
+    Cube *c = &G.cube[0];
+    for (int i = 0; i < 90 && !c->alive; i++) /* a lost one comes back first */
+        look_tick1(0.0f, 0.0f, 0);
+    c->x = 8.4f;
+    c->y = 2.6f;
+    c->z = 0.0f;
+    c->held = c->sunk = false;
+    c->size = size;
+    G.held = -1;
+    look_tick1(0.0f, 0.0f, 0);
+}
+
+static void test_gap(void)
+{
+    printf("gap in the floor         ");
+    Level lv, back;
+    char err[96] = "", text[512];
+    CHECK(level_parse(GAP_LVL, sizeof GAP_LVL - 1, &lv, err, sizeof err) == 0, "gap level: %s", err);
+    CHECK(lv.t[2][8] == T_PIT, "'g' should be a gap in the floor");
+    size_t n = level_serialize(&lv, text, sizeof text);
+    CHECK(n > 0 && level_parse(text, n, &back, err, sizeof err) == 0 && memcmp(lv.t, back.t, sizeof lv.t) == 0,
+          "a level with a gap should survive saving and loading");
+
+    game_init(&G, &lv);
+    Cube *c = &G.cube[0];
+    G.px = 8.5f; /* a gap is no place to stand */
+    look_tick1(0.0f, 0.0f, 0);
+    CHECK(G.deaths == 1, "a player in the gap should be lost (deaths %d)", G.deaths);
+    for (int i = 0; i < 60; i++)
+        look_tick1(0.0f, 0.0f, 0);
+
+    /* too small falls through, too big stays on top, just right fills it */
+    cube_on_gap(1.0f);
+    CHECK(!c->alive && (G.fx & FX_FELL) && game_tile(&G, 8, 2) == T_PIT, "a small cube should fall down the gap");
+    cube_on_gap(3.5f);
+    CHECK(c->alive && !c->sunk && game_tile(&G, 8, 2) == T_PIT, "a cube wider than the gap should stay on top of it");
+    c->persp = false;
+    cube_on_gap(1.0f);
+    CHECK(!c->alive, "a crate should fall down the gap");
+    c->persp = true;
+    cube_on_gap(PLUG_MIN / CUBE_R - 0.02f);
+    CHECK(!c->alive, "a cube a little too small should still fall through");
+    cube_on_gap(2.2f);
+    CHECK(c->alive && c->sunk && (G.fx & FX_PLUG) && c->x == 8.5f && c->y == 2.5f, "a cube that fits should fill the gap (%d %.2f,%.2f)",
+          c->sunk, c->x, c->y);
+    CHECK(game_tile(&G, 8, 2) == T_PLUG && tile_white_floor(game_tile(&G, 8, 2)), "a filled gap should be white floor");
+
+    /* ground: you can stand on it, a cube on it is not in your way, and E without a look at it leaves it alone */
+    G.px = 8.5f;
+    G.py = 2.5f;
+    look_tick1(0.0f, 0.0f, 0);
+    look_tick1(0.0f, 0.0f, IN_USE);
+    CHECK(G.deaths == 1 && G.held == -1 && fabsf(G.px - 8.5f) < 0.01f, "a filled gap should carry you, and stay filled (deaths %d, held %d)",
+          G.deaths, G.held);
+
+    /* a rift sticks to it - and closes when the cube is picked out with a look, which leaves a gap again */
+    G.px = 6.5f;
+    float down = atan2f(-EYE_H, 2.0f);
+    look_tick1(0.0f, down, 0);
+    look_tick1(0.0f, down, IN_FIRE_A);
+    CHECK(G.p[0].on && G.p[0].nz == 1 && G.p[0].x == 8 && G.p[0].y == 2, "a rift should stick to the filled gap");
+    look_tick1(0.0f, down, IN_USE);
+    CHECK(G.held == 0 && !c->sunk, "a look and E should pick the cube out of the gap (%d)", G.held);
+    look_tick1(0.0f, 0.3f, 0);
+    CHECK(game_tile(&G, 8, 2) == T_PIT && !G.p[0].on, "without the cube it should be a gap again, and the rift closed");
+    look_tick1(0.0f, 0.3f, IN_USE);
+
+    /* the partner sees the gap filled too */
+    coop_begin(&lv, 3);
+    Cube *mine = &P[0].cube[0];
+    mine->x = 8.5f;
+    mine->y = 2.5f;
+    mine->size = 2.2f;
+    settle(12);
+    CHECK(mine->sunk && P[1].cube[0].sunk && game_tile(&P[1], 8, 2) == T_PLUG, "the partner should see the gap filled");
+    P[1].px = 8.5f;
+    P[1].py = 2.5f;
+    settle(5);
+    CHECK(P[1].deaths == 0, "... and should be able to stand on it");
+    COOP = false;
+    printf("deadly until a cube that just fits fills it: then ground, white, and gone again with the cube\n");
+}
+
 static void test_level(const char *dir, const char *outdir, const Solution *s)
 {
     char path[1024], err[128];
@@ -1364,6 +1462,7 @@ int main(int argc, char **argv)
     test_squeeze_bridge();
     test_eye_plate();
     test_persp_cube();
+    test_gap();
     test_physics();
     for (size_t i = 0; i < sizeof MUST_FAIL / sizeof *MUST_FAIL; i++)
         test_must_fail(dir, &MUST_FAIL[i]);
