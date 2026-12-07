@@ -74,7 +74,7 @@ Portal-c는 터미널에서 하는 1인칭 퍼즐 게임이에요. 주어진 포
 | Windows | [Windows Terminal](https://learn.microsoft.com/ko-kr/windows/terminal/install) **1.25 이상** |
 | macOS | [iTerm2](https://iterm2.com/downloads.html) **3.5.6 이상** 또는 [kitty](https://sw.kovidgoyal.net/kitty/binary/) **0.20.0 이상** |
 
-기본 최소 창 크기는 **가로 170열 × 세로 50행**이에요. 흰색 발판에서 창을 좁혀 다리를 잇는 협동 맵에서는 **80열 × 24행**까지 줄일 수 있어요.
+기본 최소 창 크기는 **가로 170열 × 세로 50행**이에요. 특정 기믹을 활용해야하는 맵에서는 **80열 × 24행**까지 줄일 수 있어요.
 
 ### Step 1. 빌드 도구 설치(Ubuntu 기준)
 
