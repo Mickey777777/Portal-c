@@ -20,11 +20,14 @@
  *      sees it and nowhere else
  *  10. perspective cubes: carried, a cube keeps the size it has in its
  *      carrier's view - small when set down close by, big far away - stops at
- *      walls, grates, the ceiling and the partner, and presses the heavy
- *      button only when it is big
+ *      walls, grates and the ceiling, is not set down on anybody, and presses
+ *      the heavy button only when it is big
  *  11. gaps in the floor: deadly, until a perspective cube that just fits
  *      fills one - then it is ground, a rift sticks to it, and both go again
  *      when the cube is picked out
+ *  12. rifts on cubes: a perspective cube stays in the air where it is left; a
+ *      rift sticks to the side of a big one, goes where the cube goes, lets a
+ *      player in and out, and closes when the cube gets too small
  *
  * Script words:
  *   g X Y   walk to (X,Y)          t DEG    face DEG (0=east, 90=south)
@@ -729,7 +732,7 @@ static void test_persp_cube(void)
         look_tick1(0.0f, 0.0f, 0);
     CHECK(c->alive && c->size == 1.0f && fabsf(c->x - 7.5f) < 0.01f, "the new one should have the first size (%.2f)", c->size);
 
-    /* two players: the partner sees it where it really is, as big as it really is, and is in its way */
+    /* two players: the partner sees it where it really is, as big as it really is, and can take it over */
     coop_begin(&lv, 0);
     P[0].yaw = 0.0f;
     P[0].pitch = at;
@@ -744,11 +747,16 @@ static void test_persp_cube(void)
           fabsf(seen2->size - mine->size) < 0.01f && mine->size > 2.0f,
           "the partner should see the carried cube far out and big (%.2f %.2f, size %.2f %.2f)", mine->x, seen2->x, mine->size,
           seen2->size);
-    P[1].px = 6.0f; /* the partner steps into the line of sight */
+    float far_x = mine->x; /* the partner steps into the cube: it stays where it is, but cannot be set down like that */
+    P[1].px = far_x;
     P[1].py = 2.5f;
     settle(10);
-    CHECK(mine->x + game_cube_r(mine) < 6.0f - PLAYER_R + 0.02f && game_cube_dist(mine, P[1].px, P[1].py) > PLAYER_R - 0.02f,
-          "the cube should stop in front of the partner (reaches to %.2f)", mine->x + game_cube_r(mine));
+    CHECK(fabsf(mine->x - far_x) < 0.01f, "a partner in the way should not push the carried cube about (%.2f -> %.2f)", far_x, mine->x);
+    game_tick(&P[0], &use);
+    game_tick(&P[1], &idle);
+    coop_exchange();
+    CHECK(P[0].held == 0 && (P[0].fx & FX_NO_ROOM), "the cube should not be set down on the partner");
+    P[1].px = 3.5f;
     P[1].py = 4.5f;
     settle(10);
     game_tick(&P[0], &use); /* set down far out; the partner takes it with a look from where it stands */
@@ -767,7 +775,7 @@ static void test_persp_cube(void)
     CHECK(P[1].held == 0 && P[0].cube[0].remote && P[0].cube[0].held && fabsf(P[0].cube[0].size - P[1].cube[0].size) < 0.01f,
           "the partner should take it over, size and all (%d, %.2f %.2f)", P[1].held, P[0].cube[0].size, P[1].cube[0].size);
     COOP = false;
-    printf("as big as it is far away; walls, grates and partners stop it; the heavy button wants it big\n");
+    printf("as big as it is far away; walls and grates stop it; the heavy button wants it big\n");
 }
 
 /* a perspective cube, a gap in the floor three cells east of it, a white floor panel for comparison */
@@ -865,6 +873,129 @@ static void test_gap(void)
     printf("deadly until a cube that just fits fills it: then ground, white, and gone again with the cube\n");
 }
 
+/* a perspective cube five cells east of the first start, white panels in the west wall */
+static const char RIFT_CUBE_LVL[] = "name: rift cube\nface: E\nface2: E\nmap:\n"
+                                    "XXXXXXXXXXXXXX\n"
+                                    "#............X\n"
+                                    "#.S....P.....X\n"
+                                    "#............X\n"
+                                    "X.T..........X\n"
+                                    "XXXXXXXXXXXXXX\n";
+
+/* G walks that way until a rift takes it (true) or n ticks are over */
+static bool walk_through(float yaw, int n)
+{
+    for (int i = 0; i < n; i++) {
+        look_tick1(yaw, 0.0f, IN_FWD);
+        if (G.fx & FX_TELEPORT)
+            return true;
+    }
+    return false;
+}
+
+static void test_cube_rift(void)
+{
+    printf("rifts on cubes           ");
+    Level lv;
+    char err[96] = "";
+    CHECK(level_parse(RIFT_CUBE_LVL, sizeof RIFT_CUBE_LVL - 1, &lv, err, sizeof err) == 0, "rift cube level: %s", err);
+    game_init(&G, &lv);
+    Cube *c = &G.cube[0];
+    const float west = (float)M_PI;
+
+    /* left in the air, it stays in the air */
+    look_tick1(0.0f, atan2f(CUBE_R - EYE_H, 5.0f), IN_USE);
+    look_tick1(0.0f, 0.3f, 0);
+    look_tick1(0.0f, 0.3f, IN_USE);
+    float hung = c->z;
+    for (int i = 0; i < 120; i++)
+        look_tick1(0.0f, 0.0f, 0);
+    CHECK(G.held == -1 && hung > 0.3f && c->z == hung && c->alive, "a cube left in the air should stay there (%.2f -> %.2f)", hung, c->z);
+
+    /* a small cube takes no rift; a big one takes it on the side that is hit, one to a side */
+    c->x = 7.5f;
+    c->y = 2.5f;
+    c->z = 0.0f;
+    c->rot = 0.0f;
+    c->size = 1.0f;
+    look_tick1(0.0f, -0.08f, IN_FIRE_A);
+    CHECK(!G.p[0].on && (G.fx & FX_SHOT_FAIL), "a small cube should not take a rift");
+    c->size = 3.0f;
+    look_tick1(0.0f, 0.0f, IN_FIRE_A);
+    CHECK(G.p[0].on && G.p[0].cube == 1 && G.p[0].nx == -1 && G.p[0].ny == 0, "a big cube should take a rift on the side that was hit");
+    look_tick1(0.0f, 0.0f, IN_FIRE_B);
+    CHECK(!G.p[1].on, "one side should take one rift only");
+    float fc[3], fn[3], fu[3], fr[3];
+    game_rift_frame(&G, &G.p[0], fc, fn, fu, fr);
+    CHECK(fabsf(fc[0] - (7.5f - 3.0f * CUBE_R)) < 0.001f && fabsf(fc[2] - 3.0f * CUBE_R) < 0.001f && fn[0] == -1.0f,
+          "the rift should sit in the middle of that side (%.2f, height %.2f)", fc[0], fc[2]);
+
+    /* with the other end on the white wall: in through the wall, out of the cube - and back */
+    look_tick1(west, 0.0f, IN_FIRE_B);
+    CHECK(G.p[1].on && !G.p[1].cube && G.p[1].x == 0 && G.p[1].y == 2, "the other rift should be on the white wall");
+    CHECK(walk_through(west, 120) && fabsf(G.px - (7.5f - 3.0f * CUBE_R)) < 0.05f && fabsf(G.py - 2.5f) < 0.1f,
+          "a walk into the wall rift should come out of the cube (at %.2f,%.2f)", G.px, G.py);
+    CHECK(fabsf(atan2f(sinf(G.yaw - west), cosf(G.yaw - west))) < 0.01f && G.deaths == 0, "... still walking west (yaw %.2f)", G.yaw);
+    for (int i = 0; i < 20; i++)
+        look_tick1(west, 0.0f, IN_FWD);
+    CHECK(G.px < 6.0f, "the cube should let go of whoever came out of it (at %.2f)", G.px);
+    CHECK(walk_through(0.0f, 120) && G.px < 2.0f && fabsf(G.py - 2.5f) < 0.1f,
+          "a walk into the cube's rift should come out of the wall (at %.2f,%.2f)", G.px, G.py);
+
+    /* the rift goes where the cube goes, and closes when the cube gets too small for it */
+    G.px = 3.0f;
+    G.py = 2.5f;
+    look_tick1(0.0f, 0.0f, 0);
+    look_tick1(0.0f, 0.0f, IN_USE);
+    CHECK(G.held == 0, "the cube should be picked up, rift and all");
+    look_tick1(0.2f, 0.1f, 0);
+    game_rift_frame(&G, &G.p[0], fc, fn, fu, fr);
+    CHECK(G.p[0].on && fabsf(fc[0] - (c->x + fn[0] * game_cube_r(c))) < 0.001f && fc[1] > 3.0f && fabsf(fn[0] - -cosf(0.2f)) < 0.001f &&
+          fc[2] > 1.0f, "the rift should go and turn with the cube (%.2f,%.2f, height %.2f, on %d)", fc[0], fc[1], fc[2], G.p[0].on);
+    look_tick1(0.0f, -0.9f, 0);
+    look_tick1(0.0f, -0.9f, 0);
+    CHECK(game_cube_r(c) < RIFT_CUBE_MIN && !G.p[0].on && G.p[1].on, "a cube made small should lose its rift (half-width %.2f)", game_cube_r(c));
+    look_tick1(0.0f, 0.0f, 0);
+    look_tick1(0.0f, 0.0f, IN_USE);
+
+    /* a cube over your head is not in your way */
+    c->x = 6.5f;
+    c->y = 2.5f;
+    c->size = 2.0f;
+    c->z = 1.1f;
+    G.px = 5.0f;
+    for (int i = 0; i < 60; i++)
+        look_tick1(0.0f, 0.0f, IN_FWD);
+    CHECK(G.px > 7.5f, "you should walk under a cube that hangs high (at %.2f)", G.px);
+    c->z = 0.0f;
+    G.px = 5.0f;
+    for (int i = 0; i < 60; i++)
+        look_tick1(0.0f, 0.0f, IN_FWD);
+    CHECK(G.px < 6.2f, "... but not through one on the floor (at %.2f)", G.px);
+
+    /* two players: the partner sees the rift on the cube, and it is the partner's way through as well */
+    coop_begin(&lv, 3);
+    P[0].cube[0].size = 3.0f;
+    TickInput fire_a = { IN_FIRE_A, true, 0.0f, 0.0f }, fire_b = { IN_FIRE_B, true, west, 0.0f }, idle = { 0, false, 0.0f, 0.0f };
+    settle(8);
+    game_tick(&P[0], &fire_a);
+    game_tick(&P[1], &idle);
+    coop_exchange();
+    game_tick(&P[0], &fire_b);
+    game_tick(&P[1], &idle);
+    coop_exchange();
+    settle(8);
+    CHECK(P[1].p[2].on && P[1].p[2].cube == 1 && P[1].p[2].nx == -1 && P[1].p[3].on && !P[1].p[3].cube,
+          "the partner should see the rift on the cube (%d, cube %d)", P[1].p[2].on, P[1].p[2].cube);
+    P[1].py = 2.5f; /* the partner walks into the wall rift */
+    ACT = 1;
+    for (int i = 0; i < 120 && !(P[1].fx & FX_TELEPORT); i++)
+        tick(IN_FWD, true, west);
+    CHECK(fabsf(P[1].px - (7.5f - 3.0f * CUBE_R)) < 0.05f, "the partner should come out of the cube too (at %.2f)", P[1].px);
+    COOP = false;
+    printf("a cube stays in the air; a rift on its side goes with it and is a way in and out\n");
+}
+
 static void test_level(const char *dir, const char *outdir, const Solution *s)
 {
     char path[1024], err[128];
@@ -926,8 +1057,8 @@ static void test_physics(void)
     lv.sy = 5;
     game_init(&G, &lv);
     /* blue on the west wall in front of the player, orange on the north wall */
-    G.p[0] = (Portal){ true, 0, 5, 1, 0, 0, 0, 0 };
-    G.p[1] = (Portal){ true, 7, 0, 0, 1, 0, 0, 0 };
+    G.p[0] = (Portal){ true, 0, 5, 1, 0, 0, 0, 0, 0 };
+    G.p[1] = (Portal){ true, 7, 0, 0, 1, 0, 0, 0, 0 };
     G.yaw = (float)M_PI;
     G.vx = -8.0f; /* fast, as if launched */
     G.ground = false;
@@ -1027,23 +1158,23 @@ static void test_flat_rifts(void)
     CHECK(game_trace_shot(&G, G.px, G.py, EYE_H, 0.0f, 0.95f, &h) && h.x == 3 && h.y == 3 && h.nz == -1,
           "a shot up at the shaft should hit its ceiling (%d,%d nz %d)", h.x, h.y, h.nz);
     CHECK(!game_trace_shot(&G, G.px, G.py, EYE_H, (float)M_PI_2, -0.54f, &h), "a plain floor must not take a rift");
-    G.p[0] = (Portal){ true, 3, 3, 0, 0, 1, 1, 0 };
-    G.p[1] = (Portal){ true, 0, 3, 1, 0, 0, 0, 0 };
+    G.p[0] = (Portal){ true, 3, 3, 0, 0, 1, 1, 0, 0 };
+    G.p[1] = (Portal){ true, 0, 3, 1, 0, 0, 0, 0, 0 };
     /* down into the floor at 31 degrees: out of the wall tilted up just as much, onto the ceiling near it */
     CHECK(!game_trace_shot(&G, G.px, G.py, EYE_H, 0.0f, -0.54f, &h) && h.ix > 1.0f && h.ix < 2.0f && h.iz > WALL_H - 0.01f,
           "a shot into the floor rift should come out of the wall rift (ended at %.2f,%.2f,%.2f)", h.ix, h.iy, h.iz);
 
     /* into a wall rift at eye height, out of the floor rift a third of a cell from its middle, straight up */
-    G.p[0] = (Portal){ true, 0, 1, 1, 0, 0, 0, 0 };
-    G.p[1] = (Portal){ true, 3, 1, 0, 0, 1, 1, 0 };
+    G.p[0] = (Portal){ true, 0, 1, 1, 0, 0, 0, 0, 0 };
+    G.p[1] = (Portal){ true, 3, 1, 0, 0, 1, 1, 0, 0 };
     CHECK(!game_trace_shot(&G, 2.5f, 1.5f, EYE_H, (float)M_PI, 0.0f, &h) && fabsf(h.ix - 3.18f) < 0.02f &&
               fabsf(h.iy - 1.5f) < 0.02f && h.iz > WALL_H - 0.01f,
           "a shot into the wall rift should go up out of the floor rift (ended at %.2f,%.2f,%.2f)", h.ix, h.iy, h.iz);
 
     /* a fall into a floor rift comes out of the wall as a flight, a little upwards, facing where it goes */
     game_init(&G, &lv);
-    G.p[0] = (Portal){ true, 3, 3, 0, 0, 1, 1, 0 };
-    G.p[1] = (Portal){ true, 0, 3, 1, 0, 0, 0, 0 };
+    G.p[0] = (Portal){ true, 3, 3, 0, 0, 1, 1, 0, 0 };
+    G.p[1] = (Portal){ true, 0, 3, 1, 0, 0, 0, 0, 0 };
     G.px = 3.5f;
     G.py = 3.5f;
     G.yaw = 2.0f;
@@ -1068,7 +1199,7 @@ static void test_flat_rifts(void)
     game_init(&G, &lv);
     G.px = 2.6f; /* off the middle: the rift draws you in */
     G.py = 3.4f;
-    G.p[1] = (Portal){ true, 3, 3, 0, 0, -1, 0, -1 };
+    G.p[1] = (Portal){ true, 3, 3, 0, 0, -1, 0, -1, 0 };
     G.yaw = (float)M_PI_2;
     TickInput fire = { IN_FIRE_A, true, 0.0f, -0.9f }; /* the floor rift takes the ceiling rift's top, not the shot's */
     game_tick(&G, &fire);
@@ -1097,8 +1228,8 @@ static void test_flat_rifts(void)
 
     /* an up pad under a ceiling rift: up and out of the wall, fast */
     game_init(&G, &lv);
-    G.p[0] = (Portal){ true, 6, 3, 0, 0, -1, 1, 0 };
-    G.p[1] = (Portal){ true, 0, 1, 1, 0, 0, 0, 0 };
+    G.p[0] = (Portal){ true, 6, 3, 0, 0, -1, 1, 0, 0 };
+    G.p[1] = (Portal){ true, 0, 1, 1, 0, 0, 0, 0, 0 };
     G.px = 6.1f; /* stepped on near its edge */
     G.py = 3.8f;
     n = ticks_to_teleport(60);
@@ -1117,8 +1248,8 @@ static void test_flat_rifts(void)
 
     /* walking into a wall rift that comes out of a floor: up out of it, and back */
     game_init(&G, &lv);
-    G.p[0] = (Portal){ true, 0, 5, 1, 0, 0, 0, 0 };
-    G.p[1] = (Portal){ true, 3, 1, 0, 0, 1, 1, 0 };
+    G.p[0] = (Portal){ true, 0, 5, 1, 0, 0, 0, 0, 0 };
+    G.p[1] = (Portal){ true, 3, 1, 0, 0, 1, 1, 0, 0 };
     G.px = 1.5f;
     G.py = 5.5f;
     G.yaw = (float)M_PI;
@@ -1135,8 +1266,8 @@ static void test_flat_rifts(void)
     CoopSnap snap;
     memset(&snap, 0, sizeof snap);
     snap.x = snap.y = 2.5f;
-    snap.p[0] = (Portal){ true, 3, 3, 0, 0, -1, 0, 1 };
-    snap.p[1] = (Portal){ true, 3, 3, 1, 0, 1, 1, 0 }; /* a wall and a floor at once: nonsense */
+    snap.p[0] = (Portal){ true, 3, 3, 0, 0, -1, 0, 1, 0 };
+    snap.p[1] = (Portal){ true, 3, 3, 1, 0, 1, 1, 0, 0 }; /* a wall and a floor at once: nonsense */
     coop_apply(q, &snap, false, 1.0f);
     CHECK(q->p[2].on && q->p[2].nz == -1 && q->p[2].uy == 1, "the partner's ceiling rift should arrive");
     CHECK(!q->p[3].on, "a rift that is both on a wall and on a floor must be turned off");
@@ -1463,6 +1594,7 @@ int main(int argc, char **argv)
     test_eye_plate();
     test_persp_cube();
     test_gap();
+    test_cube_rift();
     test_physics();
     for (size_t i = 0; i < sizeof MUST_FAIL / sizeof *MUST_FAIL; i++)
         test_must_fail(dir, &MUST_FAIL[i]);

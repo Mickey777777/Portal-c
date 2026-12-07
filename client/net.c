@@ -130,7 +130,7 @@ static size_t pack_snap(uint8_t *b, uint8_t round, const CoopSnap *s)
     putf(b + 10, s->y);
     putf(b + 14, s->z);
     put32(b + 18, (uint32_t)(int32_t)lroundf(s->yaw * 10000.0f));
-    for (int k = 0; k < 2; k++) { /* on:1 top:2 face:3 (0..3 a wall's normal, 4 floor, 5 ceiling), x, y */
+    for (int k = 0; k < 2; k++) { /* on:1 top:2 face:3 (0..3 a wall's normal, 4 floor, 5 ceiling, 6 on a cube), x, y */
         const Portal *p = &s->p[k];
         uint8_t *q = b + 22 + k * 3;
         int face = p->nz > 0 ? 4 : p->nz < 0 ? 5 : 0, top = 0;
@@ -140,9 +140,9 @@ static size_t pack_snap(uint8_t *b, uint8_t round, const CoopSnap *s)
             if (DIRS[d][0] == p->ux && DIRS[d][1] == p->uy)
                 top = d;
         }
-        q[0] = (uint8_t)((p->on ? 0x80 : 0) | top << 3 | face);
-        q[1] = (uint8_t)p->x;
-        q[2] = (uint8_t)p->y;
+        q[0] = (uint8_t)((p->on ? 0x80 : 0) | top << 3 | (p->cube ? 6 : face));
+        q[1] = (uint8_t)(p->cube ? p->cube - 1 : p->x); /* on a cube: the cube, and the side (as a wall's normal) */
+        q[2] = (uint8_t)(p->cube ? face : p->y);
     }
     int nc = s->ncube < MAX_CUBES ? s->ncube : MAX_CUBES;
     b[28] = (uint8_t)nc;
@@ -179,10 +179,13 @@ static bool unpack_snap(const uint8_t *b, size_t len, uint8_t *round, CoopSnap *
         const uint8_t *q = b + 22 + k * 3;
         int face = q[0] & 7, top = (q[0] >> 3) & 3;
         if (face < 4)
-            s->p[k] = (Portal){ (q[0] & 0x80) != 0, q[1], q[2], DIRS[face][0], DIRS[face][1], 0, 0, 0 };
-        else /* face 6 and 7 are not faces: coop_apply turns such a rift off */
+            s->p[k] = (Portal){ (q[0] & 0x80) != 0, q[1], q[2], DIRS[face][0], DIRS[face][1], 0, 0, 0, 0 };
+        else if (face == 6) /* on a perspective cube: which cube, and which of its four sides */
+            s->p[k] = (Portal){ (q[0] & 0x80) != 0, RIFT_NO_CELL, RIFT_NO_CELL, DIRS[q[2] & 3][0], DIRS[q[2] & 3][1], 0, 0, 0,
+                                q[1] + 1 };
+        else /* face 7 is not a face: coop_apply turns such a rift off */
             s->p[k] = (Portal){ (q[0] & 0x80) != 0, q[1], q[2], 0, 0, face == 4 ? 1 : face == 5 ? -1 : 0,
-                                DIRS[top][0], DIRS[top][1] };
+                                DIRS[top][0], DIRS[top][1], 0 };
     }
     s->ncube = b[28];
     s->squeeze = (float)b[29] / 255.0f;

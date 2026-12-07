@@ -39,6 +39,11 @@
 #define HEAVY_SIZE    2.5f                     /* what a heavy button asks for */
 #define PLUG_MIN      0.40f                    /* half-width of a cube that fills a gap in the floor: at least ... */
 #define PLUG_MAX      0.58f                    /* ... and at most (a gap is one cell, half-width 0.5) */
+/* A rift sticks to a side of a perspective cube that is big enough, and goes
+ * where the cube goes.  It is an oval as wide and as tall as the side allows. */
+#define RIFT_CUBE_MIN 0.50f                    /* half-width of the smallest cube that takes a rift */
+#define RIFT_CUBE_A   0.62f                    /* half-width of the oval, in half-widths of the cube */
+#define RIFT_CUBE_ZR  0.86f                    /* ... and its half-height */
 
 enum {
     T_EMPTY,
@@ -117,13 +122,25 @@ typedef struct {
     int nx, ny; /* outward normal of the face  */
     int nz;     /* +1 on the floor of the cell, -1 on its ceiling, 0 on a wall  */
     int ux, uy; /* floor / ceiling: which way its top points (the way it was shot) */
+    int cube;   /* 1 + the perspective cube it is on (0: on the level).  Then nx, ny is the normal
+                 * of one of the cube's four sides in the cube's own frame, and x, y is no cell. */
 } Portal;
+
+#define RIFT_NO_CELL (-9) /* x and y of a rift on a cube */
+
+/* Not on a wall of the level: on a floor, a ceiling or a cube.  Going into or
+ * out of such a rift is a turn in three dimensions, not one round the vertical. */
+static inline bool rift_free(const Portal *p)
+{
+    return p->nz != 0 || p->cube != 0;
+}
 
 /* What a shot hit: the face, and where. */
 typedef struct {
     int x, y, nx, ny, nz; /* cell and outward normal, as in Portal (x = -1: a plain floor or ceiling) */
     int ux, uy;           /* floor / ceiling: the way the shot flew, the top of a rift put there */
     float ix, iy, iz;     /* impact point */
+    int cube;             /* 1 + the perspective cube it hit, as in Portal */
 } ShotHit;
 
 typedef struct {
@@ -261,8 +278,9 @@ void  game_face_center(const Portal *p, float *cx, float *cy);
 void  game_portal_xform(const Game *g, int from, float *x, float *y, float *dx, float *dy);
 float game_portal_angle(const Game *g, int from);
 /* A rift in space: middle of its face c, outward normal n, its top up, and
- * right = up x n.  Floor and ceiling rifts lie flat, wall rifts stand. */
-void  game_rift_frame(const Portal *p, float c[3], float n[3], float up[3], float right[3]);
+ * right = up x n.  Floor and ceiling rifts lie flat, wall rifts stand, and
+ * one on a cube stands wherever the cube is, turned as the cube is turned. */
+void  game_rift_frame(const Game *g, const Portal *p, float c[3], float n[3], float up[3], float right[3]);
 /* into rift `from`, out of the other end, in three dimensions: a point (may
  * be NULL) and a direction (may be NULL) */
 void  game_portal_xform3(const Game *g, int from, float p[3], float d[3]);

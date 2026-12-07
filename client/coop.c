@@ -52,7 +52,7 @@ static bool sane(const Game *g, float x, float y, float z)
 
 static bool same_face(const Portal *a, const Portal *b)
 {
-    return a->x == b->x && a->y == b->y && a->nx == b->nx && a->ny == b->ny && a->nz == b->nz;
+    return a->x == b->x && a->y == b->y && a->nx == b->nx && a->ny == b->ny && a->nz == b->nz && a->cube == b->cube;
 }
 
 bool coop_apply(Game *g, const CoopSnap *s, bool host, float ease)
@@ -95,8 +95,11 @@ bool coop_apply(Game *g, const CoopSnap *s, bool host, float ease)
         bool unit = (r.nx == 0) != (r.ny == 0) && r.nx >= -1 && r.nx <= 1 && r.ny >= -1 && r.ny <= 1 && r.nz == 0;
         bool flat = r.nx == 0 && r.ny == 0 && (r.nz == 1 || r.nz == -1) && (r.ux == 0) != (r.uy == 0) &&
                     r.ux >= -1 && r.ux <= 1 && r.uy >= -1 && r.uy <= 1; /* on a floor or a ceiling */
-        if (r.on && ((!unit && !flat) || r.x < 0 || r.y < 0 || r.x >= g->lv.w || r.y >= g->lv.h))
+        bool cubic = unit && r.cube > 0 && r.cube <= g->ncube && g->cube[r.cube - 1].persp; /* on a side of a cube */
+        if (r.on && (r.cube ? !cubic : (!unit && !flat) || r.x < 0 || r.y < 0 || r.x >= g->lv.w || r.y >= g->lv.h))
             r.on = false;
+        if (r.cube)
+            r.x = r.y = RIFT_NO_CELL;
         for (int j = 0; r.on && j < 2; j++) {
             if (!g->p[j].on || !same_face(&g->p[j], &r))
                 continue;
