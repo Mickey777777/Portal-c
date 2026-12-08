@@ -214,11 +214,9 @@ sequenceDiagram
 
 ## 테스트와 기여
 
-수업 제출용 C 소스 묶음은 `make submission`으로 만들어요. 결과는 `build/Portal-c-source.tar.gz`에 저장돼요. 압축을 푼 뒤 `cd Portal-c`에서 `make`와 `make test`를 실행할 수 있어요.
-
-`make test`는 네 가지 C 테스트를 실행해요. 캠페인 10개의 리플레이가 원래 플레이와 같은 틱에 끝나는지, 2인 시뮬레이션에서 협동 9개를 모두 풀 수 있는지 확인해요. 키보드 상태 처리, 화면 출력 속도 조절, 게임패드 입력도 검사해요.
-
-발표용 C 코드 줄 수는 `make lines`로 확인해요. Ubuntu에서는 `sudo apt install cloc`로 집계 도구를 설치해요. 과제 지정 명령인 `cloc --include-lang=C .`는 저장소 전체에서 C로 분류된 파일의 주석과 빈 줄을 제외해요. 게임과 서버, Windows 패드 도우미와 테스트는 C로 작성했어요.
+| 명령 | 확인할 내용 |
+|---|---|
+| `make test` | 캠페인·멀티플레이 스테이지를 자동으로 플레이하고 포탈 물리, 리플레이 재현, 입력과 화질 조절을 확인해요. |
 
 작업 브랜치는 `main`에서 만들고 이름은 `Prefix/kebab-case` 형식으로 지어요. 커밋 제목은 Conventional Commits 형식을 따라요. PR을 열기 전에 `make`와 `make test`가 통과하는지 확인해요. [PR 양식](.github/pull_request_template.md)
 
