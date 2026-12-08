@@ -9,7 +9,7 @@
  *   q        ping                                        R   restart the chamber (once)
  *   s PCT    wait until this window is squeezed PCT percent: a script cannot drag the
  *            edge of a window, so it asks for that with a line "squeeze CHAMBER PCT"
- *            in the log, and whoever runs it resizes the terminal (tests/coop_e2e.py)
+ *            in the log so the caller can resize the terminal
  *   b        wait until the halves of the bridge have met
  *   c X Y    wait until a cube is near (X,Y), on the floor or in the air, carried by nobody
  * PORTAL_C_AUTOLOG names a file that gets a line per cleared chamber.
