@@ -15,7 +15,7 @@
 | 2025005847 | 2025013139 |
 | <img src="https://github.com/Mickey777777.png?size=320" width="144" height="144" alt="박우현 GitHub 프로필 사진"> | <img src="https://github.com/tjsdn9138.png?size=320" width="144" height="144" alt="김선우 GitHub 프로필 사진"> |
 | **개발 총괄** | **Windows 환경 개발 · QA · 발표** |
-| 포탈 물리와 터미널 렌더링, 2인 협동 통신, 입력 처리와 테스트 구현을 주도했어요. | Windows 환경에서 게임을 개발·테스트하고, 플레이 피드백 정리와 최종 발표를 맡았어요. |
+| 포탈 물리와 터미널 렌더링, 2인 협동 통신, 입력 처리와 테스트를 구현했어요. | Windows 환경에서 게임을 개발·테스트하고, 플레이 피드백 정리와 최종 발표를 맡았어요. |
 
 </div>
 
